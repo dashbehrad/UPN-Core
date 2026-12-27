@@ -57,6 +57,11 @@ install_from_source() {
   apt-get install -y -qq curl git ca-certificates build-essential pkg-config libssl-dev >/dev/null
 
   if ! command -v go >/dev/null 2>&1; then
+    echo "Installing Go via apt..."
+    apt-get install -y -qq golang-go >/dev/null || true
+  fi
+
+  if ! command -v go >/dev/null 2>&1; then
     local arch go_arch go_ver
     arch="$(uname -m)"
     case "${arch}" in
@@ -72,14 +77,21 @@ install_from_source() {
     fi
 
     echo "Installing ${go_ver}..."
-    curl -fsSL "https://go.dev/dl/${go_ver}.linux-${go_arch}.tar.gz" -o "${WORK_DIR}/go.tar.gz"
+    if ! curl -fsSL "https://dl.google.com/go/${go_ver}.linux-${go_arch}.tar.gz" -o "${WORK_DIR}/go.tar.gz"; then
+      curl -fsSL "https://go.dev/dl/${go_ver}.linux-${go_arch}.tar.gz" -o "${WORK_DIR}/go.tar.gz"
+    fi
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "${WORK_DIR}/go.tar.gz"
     export PATH="/usr/local/go/bin:${PATH}"
   fi
 
   if ! command -v cargo >/dev/null 2>&1; then
-    echo "Installing Rust toolchain..."
+    echo "Installing Rust toolchain via apt..."
+    apt-get install -y -qq cargo rustc >/dev/null || true
+  fi
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "Installing Rust toolchain via rustup..."
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
     # shellcheck disable=SC1091
     source "${HOME}/.cargo/env"
