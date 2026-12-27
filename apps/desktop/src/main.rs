@@ -53,7 +53,6 @@ struct UpnDesktopApp {
 enum Message {
     Tick,
     Navigate(Page),
-    SelectLanguage(Language),
     Connect,
     Disconnect,
     CancelConnect,
@@ -96,7 +95,7 @@ impl UpnDesktopApp {
         };
         let app = Self {
             page,
-            lang: Language::FaIr, // Mandatory Persian default on first installation
+            lang: Language::EnUs,
             ipc: IpcClient::default_paths(),
             status: StatusSnapshot::default(),
             metrics: MetricsSnapshot::default(),
@@ -151,10 +150,6 @@ impl UpnDesktopApp {
                 }
             }
             Message::Navigate(p) => self.page = p,
-            Message::SelectLanguage(l) => {
-                // Switching language must not disconnect the VPN.
-                self.lang = l;
-            }
             Message::Connect => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
@@ -319,7 +314,6 @@ impl UpnDesktopApp {
                 &self.dns_pv6,
                 &self.dns_sv6,
                 &self.prefs,
-                Message::SelectLanguage,
                 Message::SelectMode,
                 Message::ToggleDnsCustom,
                 Message::DnsPv4,

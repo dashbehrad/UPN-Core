@@ -35,10 +35,12 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Prepare Windows dist directory
+      - name: Prepare Windows dist directory & app icon
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "packaging/windows/dist" | Out-Null
+          python -m pip install --quiet pillow
+          python -c "from PIL import Image; img = Image.open('assets/upn-logo.png'); sizes = [(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)]; img.save('assets/upn-logo.ico', format='ICO', sizes=sizes); img.save('packaging/windows/dist/upn-logo.ico', format='ICO', sizes=sizes)"
 
       - name: Build Go Core Daemon (upnd.exe)
         working-directory: core/go

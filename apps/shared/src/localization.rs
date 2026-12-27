@@ -2,16 +2,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
-    #[serde(rename = "fa-IR")]
-    FaIr,
     #[serde(rename = "en-US")]
     EnUs,
 }
 
 impl Default for Language {
-    /// Persian (fa-IR) is the mandatory default language on first installation.
     fn default() -> Self {
-        Self::FaIr
+        Self::EnUs
     }
 }
 
@@ -24,21 +21,18 @@ pub enum TextDirection {
 impl Language {
     pub fn direction(self) -> TextDirection {
         match self {
-            Language::FaIr => TextDirection::Rtl,
             Language::EnUs => TextDirection::Ltr,
         }
     }
 
     pub fn code(self) -> &'static str {
         match self {
-            Language::FaIr => "fa-IR",
             Language::EnUs => "en-US",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Language::FaIr => "فارسی",
             Language::EnUs => "English",
         }
     }
@@ -60,98 +54,8 @@ impl Localizer {
 
     pub fn t(self, key: &str) -> &'static str {
         match self.lang {
-            Language::FaIr => fa_ir(key),
             Language::EnUs => en_us(key),
         }
-    }
-}
-
-fn fa_ir(key: &str) -> &'static str {
-    match key {
-        "app.title" => "UPN — شبکه خصوصی امن",
-        "nav.home" => "خانه",
-        "nav.configs" => "کانفیگ‌ها",
-        "nav.settings" => "تنظیمات",
-        "nav.diagnostics" => "عیب‌یابی",
-        "nav.about" => "درباره",
-        "status.disconnected" => "قطع شده",
-        "status.connecting" => "در حال اتصال...",
-        "status.connected" => "متصل",
-        "status.reconnecting" => "در حال اتصال مجدد...",
-        "status.disconnecting" => "در حال قطع اتصال...",
-        "status.error" => "خطا در اتصال",
-        "action.connect" => "اتصال",
-        "action.disconnect" => "قطع اتصال",
-        "action.cancel" => "لغو",
-        "action.import" => "افزودن کانفیگ",
-        "action.paste" => "جای‌گذاری",
-        "action.import_file" => "وارد کردن فایل .upn",
-        "action.import_clipboard" => "وارد کردن از کلیپ‌بورد",
-        "action.export" => "خروجی امن",
-        "action.copy" => "کپی",
-        "action.delete" => "حذف",
-        "action.confirm_delete" => "تایید حذف پروفایل",
-        "action.select" => "انتخاب",
-        "action.save" => "ذخیره",
-        "action.run_diagnostics" => "اجرای عیب‌یابی",
-        "action.check_updates" => "بررسی به‌روزرسانی",
-        "home.selected_profile" => "پروفایل فعال",
-        "home.no_profile" => "پروفایلی انتخاب نشده است",
-        "home.endpoint" => "نشانی سرور",
-        "home.peer_id" => "شناسه همتا",
-        "home.transport" => "انتقال فعال",
-        "home.mode" => "حالت اتصال",
-        "home.exit_node" => "گره خروجی",
-        "home.metrics" => "اطلاعات شبکه",
-        "home.ping" => "پینگ / RTT",
-        "home.download" => "سرعت دانلود",
-        "home.upload" => "سرعت آپلود",
-        "home.duration" => "مدت نشست",
-        "home.packet_loss" => "اتلاف بسته",
-        "home.unavailable" => "در دسترس نیست",
-        "configs.title" => "مدیریت کانفیگ‌ها",
-        "configs.search" => "جستجوی پروفایل...",
-        "configs.uri_placeholder" => "لینک upn://v1/... را اینجا جای‌گذاری کنید",
-        "configs.password_prompt" => "رمز عبور پیکربندی",
-        "configs.fingerprint" => "اثر انگشت SHA-256",
-        "configs.active_badge" => "فعال",
-        "configs.cannot_delete_active" => "امکان حذف پروفایل فعال وجود ندارد",
-        "settings.title" => "تنظیمات",
-        "settings.dns" => "تنظیمات DNS",
-        "settings.dns_auto" => "خودکار",
-        "settings.dns_custom" => "سفارشی",
-        "settings.dns_primary_v4" => "DNS اصلی IPv4",
-        "settings.dns_secondary_v4" => "DNS دوم IPv4",
-        "settings.dns_primary_v6" => "DNS اصلی IPv6",
-        "settings.dns_secondary_v6" => "DNS دوم IPv6",
-        "settings.dns_effective" => "DNS فعال کنونی",
-        "settings.language" => "زبان برنامه",
-        "settings.mode" => "حالت اتصال",
-        "settings.mode_proxy" => "پراکسی سیستم",
-        "settings.mode_tun" => "حالت TUN",
-        "settings.mode_proxy_note" => "حالت پراکسی سیستم فقط برنامه‌هایی را هدایت می‌کند که از پراکسی سیستم پشتیبانی می‌کنند و همه ترافیک UDP را تونل نمی‌کند.",
-        "settings.startup" => "اجرا هنگام راه‌اندازی ویندوز",
-        "settings.minimize_tray" => "کوچک‌سازی به سینی سیستم",
-        "settings.auto_reconnect" => "اتصال مجدد خودکار",
-        "settings.start_minimized" => "شروع در حالت کوچک‌شده",
-        "settings.kill_switch" => "کلید قطع اضطراری (Kill Switch)",
-        "error.core_not_running" => "هسته UPN در حال اجرا نیست",
-        "error.core_version_mismatch" => "ناسازگاری نسخه پروتکل هسته UPN",
-        "error.permission_denied" => "دسترسی مجاز نیست؛ دسترسی مدیر سیستم لازم است",
-        "error.tunnel_driver_missing" => "درایور رسمی Wintun یافت نشد",
-        "error.tunnel_init_failed" => "راه‌اندازی آداپتور TUN ناموفق بود",
-        "error.invalid_configuration" => "پیکربندی نامعتبر است",
-        "error.decryption_failed" => "رمزگشایی ناموفق بود؛ رمز عبور نادرست یا فایل مخدوش است",
-        "error.unsupported_version" => "نسخه پیکربندی پشتیبانی نمی‌شود",
-        "error.transport_unavailable" => "بستر انتقال در دسترس نیست",
-        "error.server_unreachable" => "سرور در دسترس نیست",
-        "error.port_in_use" => "پورت انتخاب‌شده در حال استفاده است",
-        "error.dns_failed" => "اعمال تنظیمات DNS ناموفق بود",
-        "error.route_failed" => "تنظیم مسیرهای شبکه ناموفق بود",
-        "error.proxy_failed" => "تنظیم پراکسی سیستم ناموفق بود",
-        "error.ipc_failed" => "ارتباط با هسته UPN برقرار نشد",
-        "error.io" => "خطای سیستم یا ورودی/خروجی",
-        _ => "نامشخص",
     }
 }
 

@@ -178,7 +178,7 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         Line::from(format!("{}: {}", loc.t("settings.language"), app.lang.display_name())),
         Line::from(format!("{}: {:?}", loc.t("settings.mode"), app.status.mode)),
         Line::from(format!("{}: {} / {}", loc.t("settings.dns_effective"), app.dns.effective.primary_v4, app.dns.effective.secondary_v4)),
-        Line::from("Press L to switch language (fa-IR / en-US), M to switch mode (System Proxy / TUN)."),
+        Line::from("Press M to switch mode (System Proxy / TUN)."),
     ];
     let p = Paragraph::new(lines).block(
         Block::default()

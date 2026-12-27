@@ -5,6 +5,7 @@ AppVersion=1.0.0
 DefaultDirName={autopf}\UPN
 DefaultGroupName=UPN
 OutputBaseFilename=UPN-Setup-1.0.0-x64
+SetupIconFile=dist\upn-logo.ico
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible

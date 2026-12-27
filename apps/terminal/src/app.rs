@@ -61,7 +61,7 @@ impl TuiApp {
 
         Self {
             tab: TuiTab::Dashboard,
-            lang: Language::FaIr, // Mandatory Persian default
+            lang: Language::EnUs,
             is_server_mode: server_mode,
             status: StatusSnapshot::default(),
             metrics: MetricsSnapshot::default(),
@@ -80,10 +80,7 @@ impl TuiApp {
     }
 
     pub fn toggle_language(&mut self) {
-        self.lang = match self.lang {
-            Language::FaIr => Language::EnUs,
-            Language::EnUs => Language::FaIr,
-        };
+        self.lang = Language::EnUs;
     }
 
     pub fn next_mode(&self) -> ConnectionMode {

@@ -1,6 +1,6 @@
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length};
-use upn_shared::{ConnectionMode, DnsState, Language, Localizer};
+use upn_shared::{ConnectionMode, DnsState, Localizer};
 
 use crate::theme::{align_for, card_style, ltr_isolate, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY};
 
@@ -34,7 +34,6 @@ pub fn view<'a, Message: Clone + 'a>(
     p_v6: &'a str,
     s_v6: &'a str,
     prefs: &'a AppPreferences,
-    on_select_lang: impl Fn(Language) -> Message + 'a,
     on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
     on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
     on_pv4: impl Fn(String) -> Message + 'a,
@@ -49,22 +48,6 @@ pub fn view<'a, Message: Clone + 'a>(
     on_toggle_kill_switch: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
     let align = align_for(loc.dir());
-
-    let lang_card = container(
-        column![
-            text(loc.t("settings.language")).size(16).color(TEXT_PRIMARY),
-            row![
-                button(text("فارسی")).on_press(on_select_lang(Language::FaIr)),
-                button(text("English")).on_press(on_select_lang(Language::EnUs)),
-            ]
-            .spacing(10),
-        ]
-        .align_x(align)
-        .spacing(10),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .style(card_style);
 
     let mode_card = container(
         column![
@@ -134,7 +117,6 @@ pub fn view<'a, Message: Clone + 'a>(
     scrollable(
         column![
             text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
-            lang_card,
             mode_card,
             dns_card,
             extra_card,
