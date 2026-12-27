@@ -137,7 +137,7 @@ pub fn view<'a, Message: Clone + 'a>(
         text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
         mode_card,
         dns_card,
-        app_card,
+        extra_card,
     ]
     .align_x(align)
     .spacing(12);
