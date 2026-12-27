@@ -105,10 +105,8 @@ install_from_source() {
   fi
 }
 
-if [[ ! -x "${INSTALL_BIN_DIR}/upnd" || ! -x "${INSTALL_BIN_DIR}/upn" ]]; then
-  if ! install_native_release; then
-    install_from_source
-  fi
+if ! install_native_release; then
+  install_from_source
 fi
 
 echo "Launching UPN server setup wizard..."

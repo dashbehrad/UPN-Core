@@ -82,16 +82,24 @@ upn gui                     # Launch the graphical interface
 
 ### Server Administration (Ubuntu / Debian)
 
-**One-click install** (downloads, builds, installs `upnd`/`upn` and the `systemd` service, then launches the interactive setup wizard):
+**One-click install / update** (installs or updates native `upnd`/`upn` binaries and the `systemd` service, then launches the 3-step interactive setup wizard):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dashbehrad/UPN-Core/main/server/installer/install.sh | sudo bash
+curl -fsSL "https://raw.githubusercontent.com/dashbehrad/UPN-Core/main/server/installer/install.sh?$(date +%s)" | sudo bash
 ```
 
 Or run the installer manually from a local clone:
 
 ```bash
 sudo bash server/installer/install.sh
+```
+
+**Clean uninstall / reinstall**:
+
+```bash
+sudo systemctl disable --now upn-server 2>/dev/null || true
+sudo rm -rf /usr/local/bin/upn /usr/local/bin/upnd /etc/upn /etc/systemd/system/upn-server.service
+sudo systemctl daemon-reload
 ```
 
 Additional server commands:
