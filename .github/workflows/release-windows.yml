@@ -84,7 +84,4 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
-            packaging/windows/Output/*.exe
-            packaging/windows/dist/upn-desktop.exe
-            packaging/windows/dist/upn.exe
-            packaging/windows/dist/upnd.exe
+            packaging/windows/Output/UPN-Setup-x64.exe

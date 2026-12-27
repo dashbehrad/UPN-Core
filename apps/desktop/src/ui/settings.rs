@@ -2,7 +2,10 @@ use iced::widget::{button, checkbox, column, container, row, scrollable, text, t
 use iced::{Element, Length};
 use upn_shared::{ConnectionMode, DnsState, Localizer};
 
-use crate::theme::{align_for, card_style, ltr_isolate, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    align_for, card_style, input_style, ltr_isolate, primary_button_style, secondary_button_style,
+    STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
+};
 
 pub struct AppPreferences {
     pub launch_at_startup: bool,
@@ -53,9 +56,21 @@ pub fn view<'a, Message: Clone + 'a>(
         column![
             text(loc.t("settings.mode")).size(16).color(TEXT_PRIMARY),
             row![
-                button(text(loc.t("settings.mode_proxy")))
+                button(text(loc.t("settings.mode_proxy")).size(14))
+                    .padding([9, 18])
+                    .style(if current_mode == ConnectionMode::SystemProxy {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
                     .on_press(on_select_mode(ConnectionMode::SystemProxy)),
-                button(text(loc.t("settings.mode_tun")))
+                button(text(loc.t("settings.mode_tun")).size(14))
+                    .padding([9, 18])
+                    .style(if current_mode == ConnectionMode::Tun {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
                     .on_press(on_select_mode(ConnectionMode::Tun)),
             ]
             .spacing(10),
@@ -86,11 +101,14 @@ pub fn view<'a, Message: Clone + 'a>(
                 .size(13)
                 .color(TEXT_MUTED),
             checkbox(loc.t("settings.dns_custom"), dns_mode_custom).on_toggle(on_toggle_dns_custom),
-            text_input(loc.t("settings.dns_primary_v4"), p_v4).on_input(on_pv4).padding(8),
-            text_input(loc.t("settings.dns_secondary_v4"), s_v4).on_input(on_sv4).padding(8),
-            text_input(loc.t("settings.dns_primary_v6"), p_v6).on_input(on_pv6).padding(8),
-            text_input(loc.t("settings.dns_secondary_v6"), s_v6).on_input(on_sv6).padding(8),
-            button(text(loc.t("action.save"))).on_press(on_save_dns),
+            text_input(loc.t("settings.dns_primary_v4"), p_v4).on_input(on_pv4).style(input_style).padding(10),
+            text_input(loc.t("settings.dns_secondary_v4"), s_v4).on_input(on_sv4).style(input_style).padding(10),
+            text_input(loc.t("settings.dns_primary_v6"), p_v6).on_input(on_pv6).style(input_style).padding(10),
+            text_input(loc.t("settings.dns_secondary_v6"), s_v6).on_input(on_sv6).style(input_style).padding(10),
+            button(text(loc.t("action.save")).size(14))
+                .padding([10, 22])
+                .style(primary_button_style)
+                .on_press(on_save_dns),
         ]
         .align_x(align)
         .spacing(8),

@@ -2,7 +2,11 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input}
 use iced::{Element, Length};
 use upn_shared::{Localizer, ProfileSummary};
 
-use crate::theme::{align_for, card_style, ltr_isolate, ACCENT_CYAN, STATUS_ERROR, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{
+    align_for, badge_style, card_style, danger_button_style, input_style, ltr_isolate,
+    primary_button_style, secondary_button_style, ACCENT_CYAN, STATUS_ERROR, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
 
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
@@ -28,22 +32,28 @@ pub fn view<'a, Message: Clone + 'a>(
             text(loc.t("action.import")).size(16).color(TEXT_PRIMARY),
             text_input(loc.t("configs.uri_placeholder"), uri_input)
                 .on_input(on_uri_change)
+                .style(input_style)
                 .padding(10),
             text_input(loc.t("configs.password_prompt"), password_input)
                 .secure(true)
                 .on_input(on_password_change)
+                .style(input_style)
                 .padding(10),
-            button(text(loc.t("action.import"))).on_press(on_import),
+            button(text(loc.t("action.import")).size(14))
+                .padding([10, 20])
+                .style(primary_button_style)
+                .on_press(on_import),
         ]
         .align_x(align)
         .spacing(10),
     )
-    .padding(16)
+    .padding(18)
     .width(Length::Fill)
     .style(card_style);
 
     let search_bar = text_input(loc.t("configs.search"), search_query)
         .on_input(on_search)
+        .style(input_style)
         .padding(10);
 
     let q = search_query.to_lowercase();
@@ -60,7 +70,10 @@ pub fn view<'a, Message: Clone + 'a>(
         let fp = ltr_isolate(&p.fingerprint_sha256);
 
         let mut actions = row![
-            button(text(loc.t("action.select"))).on_press(on_select(p.profile_id.clone())),
+            button(text(loc.t("action.select")).size(13))
+                .padding([7, 16])
+                .style(primary_button_style)
+                .on_press(on_select(p.profile_id.clone())),
         ]
         .spacing(8);
 
@@ -68,13 +81,22 @@ pub fn view<'a, Message: Clone + 'a>(
             if pending_delete_id == Some(p.profile_id.as_str()) {
                 actions = actions
                     .push(
-                        button(text(loc.t("action.confirm_delete")))
+                        button(text(loc.t("action.confirm_delete")).size(13))
+                            .padding([7, 14])
+                            .style(danger_button_style)
                             .on_press(on_confirm_delete(p.profile_id.clone())),
                     )
-                    .push(button(text(loc.t("action.cancel"))).on_press(on_cancel_delete.clone()));
+                    .push(
+                        button(text(loc.t("action.cancel")).size(13))
+                            .padding([7, 14])
+                            .style(secondary_button_style)
+                            .on_press(on_cancel_delete.clone()),
+                    );
             } else {
                 actions = actions.push(
-                    button(text(loc.t("action.delete")))
+                    button(text(loc.t("action.delete")).size(13))
+                        .padding([7, 14])
+                        .style(secondary_button_style)
                         .on_press(on_request_delete(p.profile_id.clone())),
                 );
             }
@@ -85,14 +107,15 @@ pub fn view<'a, Message: Clone + 'a>(
                 row![
                     text(&p.profile_name).size(16).color(TEXT_PRIMARY),
                     if p.active {
-                        text(format!(" [{}]", loc.t("configs.active_badge")))
-                            .size(13)
-                            .color(ACCENT_CYAN)
+                        container(text(loc.t("configs.active_badge")).size(11).color(ACCENT_CYAN))
+                            .padding([2, 8])
+                            .style(badge_style(ACCENT_CYAN))
+                            .into()
                     } else {
-                        text("").size(13)
+                        iced::Element::from(text("").size(11))
                     }
                 ]
-                .spacing(6),
+                .spacing(8),
                 text(format!("{}: {}", loc.t("home.endpoint"), ep))
                     .size(13)
                     .color(TEXT_MUTED),
