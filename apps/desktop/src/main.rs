@@ -17,7 +17,32 @@ use upn_shared::{
 use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
 
+fn ensure_daemon_running() {
+    let exe_name = if cfg!(windows) { "upnd.exe" } else { "upnd" };
+    let candidate = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(exe_name)))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(exe_name));
+
+    let mut cmd = std::process::Command::new(candidate);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let _ = cmd.spawn();
+}
+
 pub fn main() -> iced::Result {
+    ensure_daemon_running();
+
     let initial_uri = std::env::args()
         .nth(1)
         .filter(|a| upn_shared::configuration::is_upn_uri(a));
@@ -83,6 +108,7 @@ enum Message {
         Result<Vec<ProfileSummary>, String>,
         Result<DnsState, String>,
     ),
+    ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
 }
 
@@ -172,11 +198,28 @@ impl UpnDesktopApp {
                 );
             }
             Message::SelectMode(mode) => {
+                self.status.mode = mode;
+                self.feedback = None;
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.set_mode(mode).await.map(|_| ()).map_err(|e| e.to_string()) },
-                    Message::ActionResult,
+                    async move {
+                        let res = ipc.set_mode(mode).await.map_err(|e| e.to_string());
+                        (mode, res)
+                    },
+                    |(m, res)| Message::ModeResult(m, res),
                 );
+            }
+            Message::ModeResult(_requested, res) => {
+                match res {
+                    Ok(snapshot) => {
+                        self.status = snapshot;
+                        self.feedback = None;
+                    }
+                    Err(err) => {
+                        self.feedback = Some(err);
+                    }
+                }
+                return Task::done(Message::Tick);
             }
             Message::RunDiagnostics => {
                 let ipc = self.ipc.clone();
@@ -314,6 +357,7 @@ impl UpnDesktopApp {
                 &self.dns_pv6,
                 &self.dns_sv6,
                 &self.prefs,
+                self.feedback.as_deref(),
                 Message::SelectMode,
                 Message::ToggleDnsCustom,
                 Message::DnsPv4,

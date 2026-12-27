@@ -3,8 +3,8 @@ use iced::{Element, Length};
 use upn_shared::{ConnectionMode, DnsState, Localizer};
 
 use crate::theme::{
-    align_for, card_style, input_style, ltr_isolate, primary_button_style, secondary_button_style,
-    STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
+    align_for, badge_style, card_style, input_style, ltr_isolate, primary_button_style,
+    secondary_button_style, STATUS_ERROR, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 pub struct AppPreferences {
@@ -37,6 +37,7 @@ pub fn view<'a, Message: Clone + 'a>(
     p_v6: &'a str,
     s_v6: &'a str,
     prefs: &'a AppPreferences,
+    feedback: Option<&'a str>,
     on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
     on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
     on_pv4: impl Fn(String) -> Message + 'a,
@@ -132,16 +133,23 @@ pub fn view<'a, Message: Clone + 'a>(
     .width(Length::Fill)
     .style(card_style);
 
-    scrollable(
-        column![
-            text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
-            mode_card,
-            dns_card,
-            extra_card,
-        ]
-        .align_x(align)
-        .spacing(14),
-    )
-    .height(Length::Fill)
-    .into()
+    let mut root = column![
+        text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
+        mode_card,
+        dns_card,
+        app_card,
+    ]
+    .align_x(align)
+    .spacing(12);
+
+    if let Some(msg) = feedback {
+        root = root.push(
+            container(text(msg).size(13).color(STATUS_ERROR))
+                .padding(12)
+                .width(Length::Fill)
+                .style(badge_style(STATUS_ERROR)),
+        );
+    }
+
+    scrollable(root).into()
 }
