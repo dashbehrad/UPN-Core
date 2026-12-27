@@ -25,3 +25,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# rust & go build artifacts
+/target
+**/*.rs.bk
+*.exe
+

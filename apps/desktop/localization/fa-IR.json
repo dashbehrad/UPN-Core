@@ -1,0 +1,25 @@
+{
+  "locale": "fa-IR",
+  "direction": "rtl",
+  "app_title": "UPN — شبکه خصوصی امن",
+  "nav": {
+    "home": "خانه",
+    "configs": "کانفیگ‌ها",
+    "settings": "تنظیمات"
+  },
+  "status": {
+    "disconnected": "قطع شده",
+    "connecting": "در حال اتصال...",
+    "connected": "متصل",
+    "reconnecting": "در حال اتصال مجدد...",
+    "disconnecting": "در حال قطع اتصال...",
+    "error": "خطا در اتصال"
+  },
+  "actions": {
+    "connect": "اتصال",
+    "disconnect": "قطع اتصال",
+    "cancel": "لغو",
+    "import": "افزودن کانفیگ",
+    "save": "ذخیره"
+  }
+}

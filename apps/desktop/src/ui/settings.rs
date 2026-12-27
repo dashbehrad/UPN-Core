@@ -1,0 +1,147 @@
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
+use iced::{Element, Length};
+use upn_shared::{ConnectionMode, DnsState, Language, Localizer};
+
+use crate::theme::{align_for, card_style, ltr_isolate, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY};
+
+pub struct AppPreferences {
+    pub launch_at_startup: bool,
+    pub minimize_to_tray: bool,
+    pub auto_reconnect: bool,
+    pub start_minimized: bool,
+    pub kill_switch: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            launch_at_startup: false,
+            minimize_to_tray: true,
+            auto_reconnect: true,
+            start_minimized: false,
+            kill_switch: false,
+        }
+    }
+}
+
+pub fn view<'a, Message: Clone + 'a>(
+    loc: Localizer,
+    current_mode: ConnectionMode,
+    dns_state: &'a DnsState,
+    dns_mode_custom: bool,
+    p_v4: &'a str,
+    s_v4: &'a str,
+    p_v6: &'a str,
+    s_v6: &'a str,
+    prefs: &'a AppPreferences,
+    on_select_lang: impl Fn(Language) -> Message + 'a,
+    on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
+    on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
+    on_pv4: impl Fn(String) -> Message + 'a,
+    on_sv4: impl Fn(String) -> Message + 'a,
+    on_pv6: impl Fn(String) -> Message + 'a,
+    on_sv6: impl Fn(String) -> Message + 'a,
+    on_save_dns: Message,
+    on_toggle_startup: impl Fn(bool) -> Message + 'a,
+    on_toggle_tray: impl Fn(bool) -> Message + 'a,
+    on_toggle_reconnect: impl Fn(bool) -> Message + 'a,
+    on_toggle_start_min: impl Fn(bool) -> Message + 'a,
+    on_toggle_kill_switch: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    let align = align_for(loc.dir());
+
+    let lang_card = container(
+        column![
+            text(loc.t("settings.language")).size(16).color(TEXT_PRIMARY),
+            row![
+                button(text("فارسی")).on_press(on_select_lang(Language::FaIr)),
+                button(text("English")).on_press(on_select_lang(Language::EnUs)),
+            ]
+            .spacing(10),
+        ]
+        .align_x(align)
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
+    let mode_card = container(
+        column![
+            text(loc.t("settings.mode")).size(16).color(TEXT_PRIMARY),
+            row![
+                button(text(loc.t("settings.mode_proxy")))
+                    .on_press(on_select_mode(ConnectionMode::SystemProxy)),
+                button(text(loc.t("settings.mode_tun")))
+                    .on_press(on_select_mode(ConnectionMode::Tun)),
+            ]
+            .spacing(10),
+            if current_mode == ConnectionMode::SystemProxy {
+                text(loc.t("settings.mode_proxy_note")).size(12).color(STATUS_WARNING)
+            } else {
+                text("").size(12)
+            },
+        ]
+        .align_x(align)
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
+    let effective_dns = ltr_isolate(&format!(
+        "v4: {} / {} | v6: {}",
+        dns_state.effective.primary_v4,
+        dns_state.effective.secondary_v4,
+        dns_state.effective.primary_v6
+    ));
+
+    let dns_card = container(
+        column![
+            text(loc.t("settings.dns")).size(16).color(TEXT_PRIMARY),
+            text(format!("{}: {}", loc.t("settings.dns_effective"), effective_dns))
+                .size(13)
+                .color(TEXT_MUTED),
+            checkbox(loc.t("settings.dns_custom"), dns_mode_custom).on_toggle(on_toggle_dns_custom),
+            text_input(loc.t("settings.dns_primary_v4"), p_v4).on_input(on_pv4).padding(8),
+            text_input(loc.t("settings.dns_secondary_v4"), s_v4).on_input(on_sv4).padding(8),
+            text_input(loc.t("settings.dns_primary_v6"), p_v6).on_input(on_pv6).padding(8),
+            text_input(loc.t("settings.dns_secondary_v6"), s_v6).on_input(on_sv6).padding(8),
+            button(text(loc.t("action.save"))).on_press(on_save_dns),
+        ]
+        .align_x(align)
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
+    let extra_card = container(
+        column![
+            checkbox(loc.t("settings.startup"), prefs.launch_at_startup).on_toggle(on_toggle_startup),
+            checkbox(loc.t("settings.minimize_tray"), prefs.minimize_to_tray).on_toggle(on_toggle_tray),
+            checkbox(loc.t("settings.auto_reconnect"), prefs.auto_reconnect).on_toggle(on_toggle_reconnect),
+            checkbox(loc.t("settings.start_minimized"), prefs.start_minimized).on_toggle(on_toggle_start_min),
+            checkbox(loc.t("settings.kill_switch"), prefs.kill_switch).on_toggle(on_toggle_kill_switch),
+        ]
+        .align_x(align)
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
+    scrollable(
+        column![
+            text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
+            lang_card,
+            mode_card,
+            dns_card,
+            extra_card,
+        ]
+        .align_x(align)
+        .spacing(14),
+    )
+    .height(Length::Fill)
+    .into()
+}

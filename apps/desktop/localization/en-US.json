@@ -1,0 +1,25 @@
+{
+  "locale": "en-US",
+  "direction": "ltr",
+  "app_title": "UPN — Ultimate Private Network",
+  "nav": {
+    "home": "Home",
+    "configs": "Configurations",
+    "settings": "Settings"
+  },
+  "status": {
+    "disconnected": "Disconnected",
+    "connecting": "Connecting...",
+    "connected": "Connected",
+    "reconnecting": "Reconnecting...",
+    "disconnecting": "Disconnecting...",
+    "error": "Connection Error"
+  },
+  "actions": {
+    "connect": "Connect",
+    "disconnect": "Disconnect",
+    "cancel": "Cancel",
+    "import": "Import Configuration",
+    "save": "Save"
+  }
+}

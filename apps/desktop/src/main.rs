@@ -1,0 +1,348 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod theme;
+mod ui;
+
+use std::time::Duration;
+
+use iced::widget::{column, container};
+use iced::{Element, Length, Task, Theme};
+use upn_shared::configuration::import_from_uri;
+use upn_shared::ipc::IpcClient;
+use upn_shared::{
+    ConnectionMode, DnsConfig, DnsState, Language, Localizer, MetricsSnapshot, ProfileSummary,
+    StatusSnapshot,
+};
+
+use crate::ui::settings::AppPreferences;
+use crate::ui::Page;
+
+pub fn main() -> iced::Result {
+    let initial_uri = std::env::args()
+        .nth(1)
+        .filter(|a| upn_shared::configuration::is_upn_uri(a));
+
+    iced::application("UPN", UpnDesktopApp::update, UpnDesktopApp::view)
+        .theme(|_| Theme::Dark)
+        .subscription(UpnDesktopApp::subscription)
+        .run_with(move || UpnDesktopApp::new(initial_uri))
+}
+
+struct UpnDesktopApp {
+    page: Page,
+    lang: Language,
+    ipc: IpcClient,
+    status: StatusSnapshot,
+    metrics: MetricsSnapshot,
+    profiles: Vec<ProfileSummary>,
+    dns_state: DnsState,
+    dns_mode_custom: bool,
+    dns_pv4: String,
+    dns_sv4: String,
+    dns_pv6: String,
+    dns_sv6: String,
+    search_query: String,
+    uri_input: String,
+    password_input: String,
+    pending_delete_id: Option<String>,
+    feedback: Option<String>,
+    prefs: AppPreferences,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tick,
+    Navigate(Page),
+    SelectLanguage(Language),
+    Connect,
+    Disconnect,
+    CancelConnect,
+    SelectMode(ConnectionMode),
+    RunDiagnostics,
+    SearchChanged(String),
+    UriChanged(String),
+    PasswordChanged(String),
+    ImportProfile,
+    SelectProfile(String),
+    RequestDelete(String),
+    ConfirmDelete(String),
+    CancelDelete,
+    ToggleDnsCustom(bool),
+    DnsPv4(String),
+    DnsSv4(String),
+    DnsPv6(String),
+    DnsSv6(String),
+    SaveDns,
+    ToggleStartup(bool),
+    ToggleTray(bool),
+    ToggleReconnect(bool),
+    ToggleStartMin(bool),
+    ToggleKillSwitch(bool),
+    Polled(
+        Result<StatusSnapshot, String>,
+        Result<MetricsSnapshot, String>,
+        Result<Vec<ProfileSummary>, String>,
+        Result<DnsState, String>,
+    ),
+    ActionResult(Result<(), String>),
+}
+
+impl UpnDesktopApp {
+    fn new(initial_uri: Option<String>) -> (Self, Task<Message>) {
+        let page = if initial_uri.is_some() {
+            Page::Configs
+        } else {
+            Page::Home
+        };
+        let app = Self {
+            page,
+            lang: Language::FaIr, // Mandatory Persian default on first installation
+            ipc: IpcClient::default_paths(),
+            status: StatusSnapshot::default(),
+            metrics: MetricsSnapshot::default(),
+            profiles: Vec::new(),
+            dns_state: DnsState::default(),
+            dns_mode_custom: false,
+            dns_pv4: String::new(),
+            dns_sv4: String::new(),
+            dns_pv6: String::new(),
+            dns_sv6: String::new(),
+            search_query: String::new(),
+            uri_input: initial_uri.unwrap_or_default(),
+            password_input: String::new(),
+            pending_delete_id: None,
+            feedback: None,
+            prefs: AppPreferences::default(),
+        };
+        (app, Task::done(Message::Tick))
+    }
+
+    fn subscription(&self) -> iced::Subscription<Message> {
+        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        let st = ipc.get_status().await.map_err(|e| e.to_string());
+                        let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
+                        let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
+                        let dn = ipc.get_dns().await.map_err(|e| e.to_string());
+                        (st, mt, pr, dn)
+                    },
+                    |(st, mt, pr, dn)| Message::Polled(st, mt, pr, dn),
+                );
+            }
+            Message::Polled(st, mt, pr, dn) => {
+                if let Ok(s) = st {
+                    self.status = s;
+                }
+                if let Ok(m) = mt {
+                    self.metrics = m;
+                }
+                if let Ok(p) = pr {
+                    self.profiles = p;
+                }
+                if let Ok(d) = dn {
+                    self.dns_state = d;
+                }
+            }
+            Message::Navigate(p) => self.page = p,
+            Message::SelectLanguage(l) => {
+                // Switching language must not disconnect the VPN.
+                self.lang = l;
+            }
+            Message::Connect => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.connect(None).await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::Disconnect => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.disconnect().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::CancelConnect => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.cancel_connect().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::SelectMode(mode) => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.set_mode(mode).await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::RunDiagnostics => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.run_diagnostics().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::SearchChanged(q) => self.search_query = q,
+            Message::UriChanged(u) => self.uri_input = u,
+            Message::PasswordChanged(p) => self.password_input = p,
+            Message::ImportProfile => {
+                match import_from_uri(&self.uri_input, &self.password_input) {
+                    Ok(prof) => {
+                        let ipc = self.ipc.clone();
+                        self.uri_input.clear();
+                        self.password_input.clear();
+                        self.feedback = None;
+                        return Task::perform(
+                            async move {
+                                ipc.import_profile(&prof)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::ActionResult,
+                        );
+                    }
+                    Err(e) => {
+                        let loc = Localizer::new(self.lang);
+                        self.feedback = Some(format!("{}: {}", loc.t(e.message_key()), e));
+                    }
+                }
+            }
+            Message::SelectProfile(id) => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.select_profile(&id)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionResult,
+                );
+            }
+            Message::RequestDelete(id) => self.pending_delete_id = Some(id),
+            Message::CancelDelete => self.pending_delete_id = None,
+            Message::ConfirmDelete(id) => {
+                self.pending_delete_id = None;
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.remove_profile(&id).await.map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::ToggleDnsCustom(v) => self.dns_mode_custom = v,
+            Message::DnsPv4(v) => self.dns_pv4 = v,
+            Message::DnsSv4(v) => self.dns_sv4 = v,
+            Message::DnsPv6(v) => self.dns_pv6 = v,
+            Message::DnsSv6(v) => self.dns_sv6 = v,
+            Message::SaveDns => {
+                let cfg = DnsConfig {
+                    mode: if self.dns_mode_custom { "custom" } else { "auto" }.into(),
+                    primary_v4: self.dns_pv4.clone(),
+                    secondary_v4: self.dns_sv4.clone(),
+                    primary_v6: self.dns_pv6.clone(),
+                    secondary_v6: self.dns_sv6.clone(),
+                };
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.set_dns(&cfg).await.map(|_| ()).map_err(|e| e.to_string()) },
+                    Message::ActionResult,
+                );
+            }
+            Message::ToggleStartup(v) => self.prefs.launch_at_startup = v,
+            Message::ToggleTray(v) => self.prefs.minimize_to_tray = v,
+            Message::ToggleReconnect(v) => self.prefs.auto_reconnect = v,
+            Message::ToggleStartMin(v) => self.prefs.start_minimized = v,
+            Message::ToggleKillSwitch(v) => self.prefs.kill_switch = v,
+            Message::ActionResult(res) => {
+                if let Err(err) = res {
+                    self.feedback = Some(err);
+                } else {
+                    self.feedback = None;
+                }
+                return Task::done(Message::Tick);
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let loc = Localizer::new(self.lang);
+        let nav = ui::nav::view(self.page, loc, Message::Navigate);
+
+        let active_profile = self.profiles.iter().find(|p| p.active);
+
+        let body: Element<'_, Message> = match self.page {
+            Page::Home => ui::home::view(
+                loc,
+                &self.status,
+                &self.metrics,
+                active_profile,
+                Message::Connect,
+                Message::Disconnect,
+                Message::CancelConnect,
+                Message::Navigate(Page::Configs),
+                Message::RunDiagnostics,
+            ),
+            Page::Configs => ui::configs::view(
+                loc,
+                &self.profiles,
+                &self.search_query,
+                &self.uri_input,
+                &self.password_input,
+                self.pending_delete_id.as_deref(),
+                self.feedback.as_deref(),
+                Message::SearchChanged,
+                Message::UriChanged,
+                Message::PasswordChanged,
+                Message::ImportProfile,
+                Message::SelectProfile,
+                Message::RequestDelete,
+                Message::ConfirmDelete,
+                Message::CancelDelete,
+            ),
+            Page::Settings => ui::settings::view(
+                loc,
+                self.status.mode,
+                &self.dns_state,
+                self.dns_mode_custom,
+                &self.dns_pv4,
+                &self.dns_sv4,
+                &self.dns_pv6,
+                &self.dns_sv6,
+                &self.prefs,
+                Message::SelectLanguage,
+                Message::SelectMode,
+                Message::ToggleDnsCustom,
+                Message::DnsPv4,
+                Message::DnsSv4,
+                Message::DnsPv6,
+                Message::DnsSv6,
+                Message::SaveDns,
+                Message::ToggleStartup,
+                Message::ToggleTray,
+                Message::ToggleReconnect,
+                Message::ToggleStartMin,
+                Message::ToggleKillSwitch,
+            ),
+        };
+
+        container(column![nav, container(body).padding(20).height(Length::Fill)])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::BG_PRIMARY)),
+                text_color: Some(theme::TEXT_PRIMARY),
+                ..Default::default()
+            })
+            .into()
+    }
+}

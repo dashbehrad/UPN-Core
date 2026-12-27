@@ -1,0 +1,232 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::time::timeout;
+
+use crate::error::{Result, UpnError};
+use crate::models::{
+    CanonicalProfile, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
+    MetricsSnapshot, ModeInfo, ProfileSummary, StatusSnapshot,
+};
+
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Serialize)]
+struct IpcRequest<'a> {
+    request_id: String,
+    protocol_version: u32,
+    auth_token: &'a str,
+    operation: &'a str,
+    payload: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcError {
+    code: String,
+    #[allow(dead_code)]
+    message_key: String,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IpcResponse {
+    #[allow(dead_code)]
+    request_id: String,
+    #[allow(dead_code)]
+    protocol_version: u32,
+    success: bool,
+    result: Option<Value>,
+    error: Option<IpcError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IpcClient {
+    socket_path: PathBuf,
+    token_path: PathBuf,
+}
+
+impl IpcClient {
+    pub fn new(socket_path: PathBuf, token_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            token_path,
+        }
+    }
+
+    pub fn default_paths() -> Self {
+        #[cfg(windows)]
+        let socket_path = PathBuf::from(r"\\.\pipe\upn-core-v1");
+        #[cfg(not(windows))]
+        let socket_path = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            PathBuf::from(xdg).join("upn").join("upnd.sock")
+        } else {
+            PathBuf::from("/tmp/upn-core-v1.sock")
+        };
+
+        let token_path = socket_path
+            .parent()
+            .map(|p| p.join("upn-ipc.token"))
+            .unwrap_or_else(|| PathBuf::from("upn-ipc.token"));
+
+        Self::new(socket_path, token_path)
+    }
+
+    fn load_token(&self) -> Result<String> {
+        let raw = std::fs::read_to_string(&self.token_path)
+            .map_err(|_| UpnError::CoreNotRunning)?;
+        let tok = raw.trim().to_string();
+        if tok.len() < 64 {
+            return Err(UpnError::PermissionDenied("invalid IPC token".into()));
+        }
+        Ok(tok)
+    }
+
+    async fn call<T: DeserializeOwned>(&self, operation: &str, payload: Value) -> Result<T> {
+        let token = self.load_token()?;
+        let req = IpcRequest {
+            request_id: format!("req-{}", rand::random::<u64>()),
+            protocol_version: IPC_PROTOCOL_VERSION,
+            auth_token: &token,
+            operation,
+            payload,
+        };
+        let mut encoded = serde_json::to_vec(&req)
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        encoded.push(b'\n');
+
+        let line = timeout(DEFAULT_TIMEOUT, self.send_and_recv(encoded))
+            .await
+            .map_err(|_| UpnError::IPCConnectionFailed("IPC request timed out".into()))??;
+
+        let resp: IpcResponse = serde_json::from_str(&line)
+            .map_err(|e| UpnError::IPCConnectionFailed(format!("invalid IPC response: {e}")))?;
+
+        if !resp.success {
+            if let Some(err) = resp.error {
+                return Err(UpnError::from_ipc_code(&err.code, err.detail));
+            }
+            return Err(UpnError::IPCConnectionFailed("unknown IPC error".into()));
+        }
+        let val = resp.result.unwrap_or(Value::Null);
+        serde_json::from_value(val)
+            .map_err(|e| UpnError::IPCConnectionFailed(format!("decode result: {e}")))
+    }
+
+    #[cfg(not(windows))]
+    async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
+        use tokio::net::UnixStream;
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(|_| UpnError::CoreNotRunning)?;
+        stream
+            .write_all(&encoded)
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        Ok(line)
+    }
+
+    #[cfg(windows)]
+    async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let mut client = ClientOptions::new()
+            .open(&self.socket_path)
+            .map_err(|_| UpnError::CoreNotRunning)?;
+        client
+            .write_all(&encoded)
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        Ok(line)
+    }
+
+    pub async fn get_status(&self) -> Result<StatusSnapshot> {
+        self.call("get_status", json!({})).await
+    }
+
+    pub async fn connect(&self, profile_id: Option<&str>) -> Result<StatusSnapshot> {
+        self.call("connect", json!({ "profile_id": profile_id.unwrap_or("") }))
+            .await
+    }
+
+    pub async fn disconnect(&self) -> Result<StatusSnapshot> {
+        self.call("disconnect", json!({})).await
+    }
+
+    pub async fn cancel_connect(&self) -> Result<StatusSnapshot> {
+        self.call("cancel_connect", json!({})).await
+    }
+
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>> {
+        self.call("list_profiles", json!({})).await
+    }
+
+    pub async fn import_profile(&self, profile: &CanonicalProfile) -> Result<ProfileSummary> {
+        self.call("import_profile", json!({ "profile": profile })).await
+    }
+
+    pub async fn remove_profile(&self, profile_id: &str) -> Result<()> {
+        let _: Value = self
+            .call("remove_profile", json!({ "profile_id": profile_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn select_profile(&self, profile_id: &str) -> Result<StatusSnapshot> {
+        self.call("select_profile", json!({ "profile_id": profile_id }))
+            .await
+    }
+
+    pub async fn get_metrics(&self) -> Result<MetricsSnapshot> {
+        self.call("get_metrics", json!({})).await
+    }
+
+    pub async fn set_dns(&self, dns: &DnsConfig) -> Result<DnsState> {
+        self.call("set_dns", serde_json::to_value(dns).unwrap_or(json!({})))
+            .await
+    }
+
+    pub async fn get_dns(&self) -> Result<DnsState> {
+        self.call("get_dns", json!({})).await
+    }
+
+    pub async fn set_mode(&self, mode: ConnectionMode) -> Result<StatusSnapshot> {
+        self.call("set_mode", json!({ "mode": mode })).await
+    }
+
+    pub async fn get_mode(&self) -> Result<ModeInfo> {
+        self.call("get_mode", json!({})).await
+    }
+
+    pub async fn run_diagnostics(&self) -> Result<Vec<DiagnosticCheck>> {
+        self.call("run_diagnostics", json!({})).await
+    }
+
+    pub async fn get_core_version(&self) -> Result<CoreVersionInfo> {
+        self.call("get_core_version", json!({})).await
+    }
+}

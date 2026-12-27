@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
+mkdir -p /etc/upn/certs
+chown -R upn:upn /etc/upn
+chmod 0750 /etc/upn
+systemctl daemon-reload || true

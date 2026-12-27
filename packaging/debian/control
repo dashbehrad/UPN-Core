@@ -1,0 +1,9 @@
+Package: upn
+Version: 1.0.0
+Section: net
+Priority: optional
+Architecture: amd64
+Maintainer: UPN Network <ops@upn.example>
+Description: UPN — Ultimate Private Network (Go Core + Rust CLI/TUI)
+ Provides upnd (Go VPN Core daemon) and upn (Rust CLI & Ratatui TUI)
+ for Ubuntu and Debian systems.

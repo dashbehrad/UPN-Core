@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/shared",
+    "apps/terminal",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["UPN Network"]
+
+[workspace.dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+iced = { version = "0.13", features = ["tokio", "advanced"] }
+rand = "0.8"
+ratatui = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+uuid = { version = "1.11", features = ["v4"] }
+zeroize = { version = "1.8", features = ["derive"] }
