@@ -9,6 +9,21 @@ import (
 )
 
 func (s *Server) ListenAndServe(pipePath string) error {
+	mutexName, err := windows.UTF16PtrFromString(`Local\UPNCoreDaemonMutex`)
+	if err == nil {
+		hMutex, mErr := windows.CreateMutex(nil, false, mutexName)
+		if mErr == windows.ERROR_ALREADY_EXISTS {
+			if hMutex != 0 {
+				_ = windows.CloseHandle(hMutex)
+			}
+			// Another upnd.exe instance is already serving the Named Pipe.
+			return nil
+		}
+		if hMutex != 0 {
+			defer windows.CloseHandle(hMutex)
+		}
+	}
+
 	pipeName, err := windows.UTF16PtrFromString(pipePath)
 	if err != nil {
 		return err

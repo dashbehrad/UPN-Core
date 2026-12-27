@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
+mod tray;
 mod ui;
 
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use iced::widget::{column, container};
@@ -49,6 +51,7 @@ pub fn main() -> iced::Result {
 
     iced::application("UPN", UpnDesktopApp::update, UpnDesktopApp::view)
         .theme(|_| Theme::Dark)
+        .exit_on_close_request(false)
         .subscription(UpnDesktopApp::subscription)
         .run_with(move || UpnDesktopApp::new(initial_uri))
 }
@@ -72,11 +75,15 @@ struct UpnDesktopApp {
     pending_delete_id: Option<String>,
     feedback: Option<String>,
     prefs: AppPreferences,
+    tray_rx: Receiver<tray::TrayCommand>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    TrayPoll,
+    WindowCloseRequested(iced::window::Id),
+    ProfilesUpdated(Result<Vec<ProfileSummary>, String>),
     Navigate(Page),
     Connect,
     Disconnect,
@@ -138,16 +145,53 @@ impl UpnDesktopApp {
             pending_delete_id: None,
             feedback: None,
             prefs: AppPreferences::default(),
+            tray_rx: tray::spawn_tray(),
         };
         (app, Task::done(Message::Tick))
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+        iced::Subscription::batch([
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
+            iced::time::every(Duration::from_millis(250)).map(|_| Message::TrayPoll),
+            iced::window::close_requests().map(Message::WindowCloseRequested),
+        ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::TrayPoll => {
+                while let Ok(cmd) = self.tray_rx.try_recv() {
+                    match cmd {
+                        tray::TrayCommand::Show => {
+                            return iced::window::get_latest().and_then(|id| {
+                                Task::batch([
+                                    iced::window::change_mode(id, iced::window::Mode::Windowed),
+                                    iced::window::gain_focus(id),
+                                ])
+                            });
+                        }
+                        tray::TrayCommand::Exit => {
+                            return iced::exit();
+                        }
+                    }
+                }
+            }
+            Message::WindowCloseRequested(id) => {
+                if self.prefs.minimize_to_tray {
+                    return iced::window::change_mode(id, iced::window::Mode::Hidden);
+                }
+                return iced::window::close(id);
+            }
+            Message::ProfilesUpdated(res) => match res {
+                Ok(list) => {
+                    self.profiles = list;
+                    self.feedback = None;
+                }
+                Err(e) => {
+                    self.feedback = Some(e);
+                }
+            },
             Message::Tick => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
@@ -242,10 +286,10 @@ impl UpnDesktopApp {
                             async move {
                                 ipc.import_profile(&prof)
                                     .await
-                                    .map(|_| ())
-                                    .map_err(|e| e.to_string())
+                                    .map_err(|e| e.to_string())?;
+                                ipc.list_profiles().await.map_err(|e| e.to_string())
                             },
-                            Message::ActionResult,
+                            Message::ProfilesUpdated,
                         );
                     }
                     Err(e) => {
