@@ -24,17 +24,76 @@ const (
 )
 
 type LocalProxy struct {
-	mu       sync.Mutex
-	listener net.Listener
-	addr     string
-	running  bool
-	rxBytes  atomic.Uint64
-	txBytes  atomic.Uint64
-	cancel   context.CancelFunc
+	mu               sync.Mutex
+	listener         net.Listener
+	addr             string
+	running          bool
+	upstreamEndpoint string
+	serverPeerID     string
+	clientID         string
+	rxBytes          atomic.Uint64
+	txBytes          atomic.Uint64
+	cancel           context.CancelFunc
 }
 
 func NewLocalProxy() *LocalProxy {
 	return &LocalProxy{}
+}
+
+func (p *LocalProxy) SetUpstream(endpoint, serverPeerID, clientID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upstreamEndpoint = endpoint
+	p.serverPeerID = serverPeerID
+	p.clientID = clientID
+}
+
+func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
+	p.mu.Lock()
+	endpoint := p.upstreamEndpoint
+	peerID := p.serverPeerID
+	clientID := p.clientID
+	p.mu.Unlock()
+
+	dialer := &net.Dialer{Timeout: 8 * time.Second}
+	if endpoint == "" {
+		return dialer.DialContext(ctx, "tcp", target)
+	}
+
+	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	header := fmt.Sprintf("UPN1 %s %s %s\n", peerID, clientID, target)
+	if _, err := conn.Write([]byte(header)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var respBuf [128]byte
+	var respLen int
+	one := make([]byte, 1)
+	for respLen < len(respBuf) {
+		n, rerr := conn.Read(one)
+		if rerr != nil || n == 0 {
+			_ = conn.Close()
+			if rerr != nil {
+				return nil, rerr
+			}
+			return nil, errors.New("upstream closed before tunnel handshake")
+		}
+		if one[0] == '\n' {
+			break
+		}
+		respBuf[respLen] = one[0]
+		respLen++
+	}
+	resp := strings.TrimSpace(string(respBuf[:respLen]))
+	if !strings.HasPrefix(resp, "OK") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream rejected tunnel: %s", resp)
+	}
+	return conn, nil
 }
 
 func (p *LocalProxy) Start(bindAddr string) (string, error) {
@@ -170,8 +229,7 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, client net.Conn, br *bufi
 	port := binary.BigEndian.Uint16(portBytes)
 	target := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	upstream, err := p.dialUpstream(ctx, target)
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -189,27 +247,97 @@ func (p *LocalProxy) handleHTTPConnect(ctx context.Context, client net.Conn, br 
 		return
 	}
 	parts := strings.Fields(strings.TrimSpace(line))
-	if len(parts) < 2 || strings.ToUpper(parts[0]) != "CONNECT" {
-		_, _ = client.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\n\r\n"))
+	if len(parts) < 2 {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
 		return
 	}
+
+	method := strings.ToUpper(parts[0])
+	if method == "CONNECT" {
+		for {
+			hdr, err := br.ReadString('\n')
+			if err != nil || hdr == "\r\n" || hdr == "\n" {
+				break
+			}
+		}
+		upstream, err := p.dialUpstream(ctx, parts[1])
+		if err != nil {
+			_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+			return
+		}
+		defer upstream.Close()
+		if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			return
+		}
+		p.relay(client, br, upstream)
+		return
+	}
+
+	// Support plain HTTP requests (GET/POST/etc.) sent via Windows System Proxy.
+	rawURL := parts[1]
+	targetHost := ""
+	pathPart := rawURL
+	if rest, ok := strings.CutPrefix(rawURL, "http://"); ok {
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			targetHost = rest[:idx]
+			pathPart = rest[idx:]
+		} else {
+			targetHost = rest
+			pathPart = "/"
+		}
+	}
+	var headers []string
 	for {
 		hdr, err := br.ReadString('\n')
 		if err != nil || hdr == "\r\n" || hdr == "\n" {
 			break
 		}
+		trimmed := strings.TrimRight(hdr, "\r\n")
+		if strings.HasPrefix(strings.ToLower(trimmed), "proxy-connection:") {
+			continue
+		}
+		if targetHost == "" && strings.HasPrefix(strings.ToLower(trimmed), "host:") {
+			targetHost = strings.TrimSpace(trimmed[5:])
+		}
+		headers = append(headers, trimmed)
 	}
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	upstream, err := dialer.DialContext(ctx, "tcp", parts[1])
+	if targetHost == "" {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+		return
+	}
+	if !strings.Contains(targetHost, ":") {
+		targetHost = net.JoinHostPort(targetHost, "80")
+	}
+	upstream, err := p.dialUpstream(ctx, targetHost)
 	if err != nil {
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
 	defer upstream.Close()
-	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+
+	proto := "HTTP/1.1"
+	if len(parts) >= 3 {
+		proto = parts[2]
+	}
+	reqHead := fmt.Sprintf("%s %s %s\r\n%s\r\n\r\n", parts[0], pathPart, proto, strings.Join(headers, "\r\n"))
+	if _, err := upstream.Write([]byte(reqHead)); err != nil {
 		return
 	}
+	p.txBytes.Add(uint64(len(reqHead)))
 	p.relay(client, br, upstream)
+}
+
+type countingWriter struct {
+	w       io.Writer
+	counter *atomic.Uint64
+}
+
+func (cw *countingWriter) Write(b []byte) (int, error) {
+	n, err := cw.w.Write(b)
+	if n > 0 {
+		cw.counter.Add(uint64(n))
+	}
+	return n, err
 }
 
 func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn) {
@@ -217,13 +345,11 @@ func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstream, br)
-		p.txBytes.Add(uint64(n))
+		_, _ = io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(client, upstream)
-		p.rxBytes.Add(uint64(n))
+		_, _ = io.Copy(&countingWriter{w: client, counter: &p.rxBytes}, upstream)
 	}()
 	wg.Wait()
 }

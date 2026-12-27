@@ -214,6 +214,7 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 			return
 		}
 	} else {
+		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
 			c.failConnect(err.Error())

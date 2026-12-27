@@ -61,6 +61,7 @@ func Enable(proxyAddr string) error {
 	if err := k.SetStringValue("ProxyServer", proxyAddr); err != nil {
 		return err
 	}
+	_ = k.SetStringValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;192.168.*;<local>")
 	notifyWinInet()
 	return nil
 }

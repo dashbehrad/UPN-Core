@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +13,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
@@ -21,10 +25,91 @@ import (
 const CoreVersion = "1.0.0"
 
 type serverFileConfig struct {
-	QuicPort   *uint16 `json:"quic_port"`
-	TcpTlsPort *uint16 `json:"tcp_tls_port"`
-	WsPort     *uint16 `json:"ws_port"`
-	RelayPort  *uint16 `json:"relay_port"`
+	QuicPort     *uint16 `json:"quic_port"`
+	TcpTlsPort   *uint16 `json:"tcp_tls_port"`
+	WsPort       *uint16 `json:"ws_port"`
+	RelayPort    *uint16 `json:"relay_port"`
+	ServerPeerID string  `json:"server_peer_id"`
+}
+
+type clientRecord struct {
+	ClientID string `json:"client_id"`
+	Revoked  bool   `json:"revoked"`
+}
+
+func isAuthorizedClient(clientsPath, clientID string) bool {
+	if clientID == "" {
+		return false
+	}
+	raw, err := os.ReadFile(clientsPath)
+	if err != nil {
+		return false
+	}
+	var recs []clientRecord
+	if err := json.Unmarshal(raw, &recs); err != nil {
+		return false
+	}
+	for _, r := range recs {
+		if r.ClientID == clientID && !r.Revoked {
+			return true
+		}
+	}
+	return false
+}
+
+func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string) {
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+	parts := strings.Fields(strings.TrimSpace(line))
+	if len(parts) != 4 || parts[0] != "UPN1" {
+		_, _ = c.Write([]byte("ERR invalid_header\n"))
+		return
+	}
+	peerID, clientID, target := parts[1], parts[2], parts[3]
+	if expectedPeerID != "" && peerID != expectedPeerID {
+		_, _ = c.Write([]byte("ERR invalid_peer\n"))
+		return
+	}
+	if !isAuthorizedClient(clientsPath, clientID) {
+		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
+		return
+	}
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	remote, err := dialer.Dial("tcp", target)
+	if err != nil {
+		_, _ = c.Write([]byte("ERR dial_failed\n"))
+		return
+	}
+	defer remote.Close()
+
+	if _, err := c.Write([]byte("OK\n")); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(remote, br)
+		if tc, ok := remote.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(c, remote)
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
 }
 
 func startServerListeners(cfgPath string) {
@@ -38,6 +123,7 @@ func startServerListeners(cfgPath string) {
 		log.Printf("warning: invalid server config %s: %v", cfgPath, err)
 		return
 	}
+	clientsPath := filepath.Join(filepath.Dir(cfgPath), "clients.json")
 
 	listenTCP := func(port uint16, label string) {
 		addr := fmt.Sprintf("0.0.0.0:%d", port)
@@ -53,10 +139,7 @@ func startServerListeners(cfgPath string) {
 				if err != nil {
 					return
 				}
-				go func(c net.Conn) {
-					defer c.Close()
-					_, _ = io.Copy(io.Discard, c)
-				}(conn)
+				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath)
 			}
 		}()
 	}
@@ -81,7 +164,6 @@ func startServerListeners(cfgPath string) {
 				}
 			}()
 		}
-		// Also accept TCP health probes on the primary endpoint port.
 		listenTCP(*cfg.QuicPort, "primary")
 	}
 	if cfg.TcpTlsPort != nil && *cfg.TcpTlsPort > 0 {
