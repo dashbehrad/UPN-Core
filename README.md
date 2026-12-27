@@ -104,6 +104,10 @@ upn server revoke-client <client_id>
 upn server uninstall
 ```
 
+## Acknowledgements
+
+Thanks to [github.com/DrAlanK/Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows).
+
 ## License
 
-Licensed under the **Apache-2.0** License.
+Licensed under the [Apache-2.0](LICENSE) License.
