@@ -127,20 +127,24 @@ public class UpnVpnService extends VpnService {
         Socket sock = new Socket();
         ParcelFileDescriptor pfd = null;
         try {
-            if (!protect(sock)) {
-                throw new IOException("Could not protect the tunnel socket from the VPN.");
-            }
             synchronized (lock) {
                 socket = sock;
             }
             Endpoint endpoint = parseEndpoint(profile.endpoint);
-            sock.setTcpNoDelay(true);
-            sock.setKeepAlive(true);
             InetSocketAddress address = new InetSocketAddress(endpoint.host, endpoint.port);
             if (address.isUnresolved()) {
                 throw new UnknownHostException("Cannot resolve server host " + endpoint.host);
             }
+            sock.setTcpNoDelay(true);
+            sock.setKeepAlive(true);
+            boolean protectedOk = protectSocket(sock);
             sock.connect(address, 10000);
+            if (!protectedOk) {
+                protectedOk = protectSocket(sock);
+            }
+            if (!protectedOk) {
+                throw new IOException("Could not protect the tunnel socket from the VPN.");
+            }
             int rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
             sock.setSoTimeout(10000);
 
@@ -540,6 +544,33 @@ public class UpnVpnService extends VpnService {
             throw new IOException("Server endpoint has no host.");
         }
         return new Endpoint(host, port);
+    }
+
+    private boolean protectSocket(Socket sock) {
+        try {
+            if (protect(sock)) {
+                return true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "protect(Socket) failed: " + e.getMessage());
+        }
+        ParcelFileDescriptor dup = null;
+        try {
+            dup = ParcelFileDescriptor.fromSocket(sock);
+            if (dup != null && protect(dup.getFd())) {
+                return true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "protect(int) failed: " + e.getMessage());
+        } finally {
+            if (dup != null) {
+                try {
+                    dup.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return false;
     }
 
     private static String readLine(InputStream in, int maxLength) throws IOException {
