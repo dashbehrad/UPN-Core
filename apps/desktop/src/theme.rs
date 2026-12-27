@@ -177,7 +177,7 @@ pub fn status_color(state: ConnectionState) -> Color {
 }
 
 pub fn ltr_isolate(val: &str) -> String {
-    format!("\u{2066}{val}\u{2069}")
+    val.to_string()
 }
 
 pub fn align_for(dir: TextDirection) -> Alignment {
