@@ -30,3 +30,11 @@ Root: HKCR; Subkey: "upn\shell\open\command"; ValueType: string; ValueName: ""; 
 ; Register .upn file association
 Root: HKCR; Subkey: ".upn"; ValueType: string; ValueName: ""; ValueData: "UPNConfigFile"; Flags: uninsdeletekey
 Root: HKCR; Subkey: "UPNConfigFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\upn-desktop.exe"" ""%1"""
+
+[Run]
+Filename: "{app}\upnd.exe"; Flags: nowait runhidden
+Filename: "{app}\upn-desktop.exe"; Description: "Launch UPN"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "taskkill.exe"; Parameters: "/F /IM upn-desktop.exe"; Flags: runhidden; RunOnceId: "KillDesktop"
+Filename: "taskkill.exe"; Parameters: "/F /IM upnd.exe"; Flags: runhidden; RunOnceId: "KillCore"

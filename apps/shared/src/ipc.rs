@@ -60,13 +60,18 @@ impl IpcClient {
     pub fn default_paths() -> Self {
         #[cfg(windows)]
         let socket_path = PathBuf::from(r"\\.\pipe\upn-core-v1");
+        #[cfg(windows)]
+        let token_path = std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("UPN").join("upn-ipc.token"))
+            .unwrap_or_else(|| std::env::temp_dir().join("upn-ipc.token"));
+
         #[cfg(not(windows))]
         let socket_path = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             PathBuf::from(xdg).join("upn").join("upnd.sock")
         } else {
             PathBuf::from("/tmp/upn-core-v1.sock")
         };
-
+        #[cfg(not(windows))]
         let token_path = socket_path
             .parent()
             .map(|p| p.join("upn-ipc.token"))

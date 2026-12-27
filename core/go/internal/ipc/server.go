@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -67,6 +68,16 @@ func DefaultSocketPath() string {
 	return "/tmp/upn-core-v1.sock"
 }
 
+func DefaultTokenPath() string {
+	if runtime.GOOS == "windows" {
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			return filepath.Join(local, "UPN", "upn-ipc.token")
+		}
+		return filepath.Join(os.TempDir(), "upn-ipc.token")
+	}
+	return filepath.Join(filepath.Dir(DefaultSocketPath()), "upn-ipc.token")
+}
+
 func (s *Server) ListenAndServeUnix(socketPath string) error {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
 		return err
@@ -105,7 +116,7 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) handleConn(conn net.Conn) {
+func (s *Server) handleConn(conn io.ReadWriteCloser) {
 	defer conn.Close()
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)

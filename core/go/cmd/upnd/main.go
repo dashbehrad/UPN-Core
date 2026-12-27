@@ -36,7 +36,7 @@ func loadOrCreateToken(tokenPath string) (string, error) {
 
 func main() {
 	socketPath := flag.String("socket", ipc.DefaultSocketPath(), "IPC socket or named pipe path")
-	tokenPath := flag.String("token-file", filepath.Join(filepath.Dir(ipc.DefaultSocketPath()), "upn-ipc.token"), "IPC authentication token file")
+	tokenPath := flag.String("token-file", ipc.DefaultTokenPath(), "IPC authentication token file")
 	flag.Parse()
 
 	tok, err := loadOrCreateToken(*tokenPath)
@@ -57,7 +57,7 @@ func main() {
 	}()
 
 	log.Printf("upnd %s listening on %s", CoreVersion, *socketPath)
-	if err := srv.ListenAndServeUnix(*socketPath); err != nil {
+	if err := srv.ListenAndServe(*socketPath); err != nil {
 		log.Fatalf("IPC server error: %v", err)
 	}
 }
