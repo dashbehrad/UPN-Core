@@ -1,0 +1,347 @@
+//go:build linux
+
+package servervpn
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	tunDevicePath = "/dev/net/tun"
+	tunSetIFF     = 0x400454ca
+	ifFFlagTun    = 0x0001
+	ifFFlagNoPi   = 0x1000
+)
+
+// Config describes the server-side TUN device used by the UPN2 raw IPv4 tunnel.
+type Config struct {
+	Interface string
+	Subnet    string
+	MTU       int
+	DNS       string
+}
+
+type tunDevice interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	Close() error
+}
+
+// RawServer owns a shared L3 TUN device that NATs client IP packets to the
+// internet. Each connected client is identified by its assigned IPv4 address.
+type RawServer struct {
+	cfg      Config
+	tun      tunDevice
+	tunMu    sync.Mutex
+	gateway  [4]byte
+	prefix   int
+	poolFrom uint32
+	poolSize uint32
+	nextIP   uint32
+
+	mu       sync.Mutex
+	clients  map[[4]byte]*rawClient
+	reserved map[[4]byte]bool
+}
+
+type rawClient struct {
+	send     chan []byte
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+func New(cfg Config) (*RawServer, error) {
+	if cfg.Interface == "" {
+		cfg.Interface = "upn-srv0"
+	}
+	if cfg.MTU <= 0 {
+		cfg.MTU = 1380
+	}
+	if cfg.DNS == "" {
+		cfg.DNS = "1.1.1.1"
+	}
+	if cfg.Subnet == "" {
+		cfg.Subnet = "10.77.0.0/24"
+	}
+	ip, ipnet, err := net.ParseCIDR(cfg.Subnet)
+	if err != nil {
+		return nil, fmt.Errorf("invalid subnet %q: %w", cfg.Subnet, err)
+	}
+	base4 := ip.To4()
+	net4 := ipnet.IP.To4()
+	if base4 == nil || net4 == nil {
+		return nil, fmt.Errorf("subnet %q is not IPv4", cfg.Subnet)
+	}
+	ones, bits := ipnet.Mask.Size()
+	if bits != 32 || ones > 30 {
+		return nil, fmt.Errorf("subnet %q is too small", cfg.Subnet)
+	}
+	base := binary.BigEndian.Uint32(net4)
+	size := uint32(1) << uint(32-ones)
+	broadcast := base + size - 1
+	gateway := base + 1
+	poolFrom := base + 2
+	poolLast := broadcast - 1
+	if poolLast < poolFrom {
+		return nil, fmt.Errorf("subnet %q has no usable client addresses", cfg.Subnet)
+	}
+
+	tun, err := createTun(cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	s := &RawServer{
+		cfg:      cfg,
+		tun:      tun,
+		prefix:   ones,
+		poolFrom: poolFrom,
+		poolSize: poolLast - poolFrom + 1,
+		nextIP:   poolFrom,
+		clients:  make(map[[4]byte]*rawClient),
+		reserved: make(map[[4]byte]bool),
+	}
+	binary.BigEndian.PutUint32(s.gateway[:], gateway)
+
+	if err := s.configure(gateway); err != nil {
+		_ = tun.Close()
+		return nil, err
+	}
+	go s.readLoop()
+	return s, nil
+}
+
+func createTun(name string) (*os.File, error) {
+	f, err := os.OpenFile(tunDevicePath, os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", tunDevicePath, err)
+	}
+	var ifr struct {
+		Name  [16]byte
+		Flags uint16
+		_     [22]byte
+	}
+	copy(ifr.Name[:], name)
+	ifr.Flags = ifFFlagTun | ifFFlagNoPi
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(tunSetIFF), uintptr(unsafe.Pointer(&ifr)))
+	runtime.KeepAlive(&ifr)
+	if errno != 0 {
+		_ = f.Close()
+		return nil, fmt.Errorf("TUNSETIFF %s: %w", name, errno)
+	}
+	return f, nil
+}
+
+func runCmd(name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	// ProtectSystem=strict leaves /run read-only in the systemd unit; keep the
+	// xtables lock file inside the writable state directory.
+	cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE=/run/upn/xtables.lock")
+	out, err := cmd.CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
+	if err != nil {
+		return trimmed, fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "), err, trimmed)
+	}
+	return trimmed, nil
+}
+
+func (s *RawServer) configure(gateway uint32) error {
+	gw := fmt.Sprintf("%d.%d.%d.%d", byte(gateway>>24), byte(gateway>>16), byte(gateway>>8), byte(gateway))
+	addr := gw + "/" + strconv.Itoa(s.prefix)
+	if _, err := runCmd("ip", "addr", "replace", addr, "dev", s.cfg.Interface); err != nil {
+		return err
+	}
+	if _, err := runCmd("ip", "link", "set", "dev", s.cfg.Interface, "mtu", strconv.Itoa(s.cfg.MTU), "up"); err != nil {
+		return err
+	}
+	enableForwarding()
+	s.setupNAT()
+	log.Printf("upn: raw tunnel interface %s up (%s, mtu %d, dns %s)", s.cfg.Interface, addr, s.cfg.MTU, s.cfg.DNS)
+	return nil
+}
+
+func enableForwarding() {
+	const path = "/proc/sys/net/ipv4/ip_forward"
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) == "1" {
+		return
+	}
+	if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil {
+		log.Printf("upn: warning: cannot enable IPv4 forwarding: %v", err)
+	}
+}
+
+func (s *RawServer) setupNAT() {
+	subnet := s.cfg.Subnet
+	if _, err := exec.LookPath("iptables"); err == nil {
+		if _, err := runCmd("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", subnet, "-j", "MASQUERADE"); err != nil {
+			if _, err := runCmd("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-j", "MASQUERADE"); err != nil {
+				log.Printf("upn: warning: iptables masquerade failed: %v", err)
+			}
+		}
+		if _, err := runCmd("iptables", "-C", "FORWARD", "-s", subnet, "-j", "ACCEPT"); err != nil {
+			if _, err := runCmd("iptables", "-I", "FORWARD", "1", "-s", subnet, "-j", "ACCEPT"); err != nil {
+				log.Printf("upn: warning: iptables forward rule failed: %v", err)
+			}
+		}
+		if _, err := runCmd("iptables", "-C", "FORWARD", "-d", subnet, "-j", "ACCEPT"); err != nil {
+			if _, err := runCmd("iptables", "-I", "FORWARD", "1", "-d", subnet, "-j", "ACCEPT"); err != nil {
+				log.Printf("upn: warning: iptables forward rule failed: %v", err)
+			}
+		}
+		return
+	}
+	if _, err := exec.LookPath("nft"); err == nil {
+		_, _ = runCmd("nft", "add", "table", "ip", "upn_nat")
+		_, _ = runCmd("nft", "add", "chain", "ip", "upn_nat", "post", "{ type nat hook postrouting priority srcnat ; }")
+		_, _ = runCmd("nft", "flush", "chain", "ip", "upn_nat", "post")
+		if _, err := runCmd("nft", "add", "rule", "ip", "upn_nat", "post", "ip", "saddr", subnet, "masquerade"); err != nil {
+			log.Printf("upn: warning: nft masquerade failed: %v", err)
+		}
+		return
+	}
+	log.Printf("upn: warning: neither iptables nor nft found; NAT for %s is not configured", subnet)
+}
+
+func (s *RawServer) readLoop() {
+	buf := make([]byte, 65535)
+	for {
+		n, err := s.tun.Read(buf)
+		if err != nil {
+			if !errors.Is(err, os.ErrClosed) {
+				log.Printf("upn: raw tunnel read error: %v", err)
+			}
+			return
+		}
+		if n < 20 || buf[0]>>4 != 4 {
+			continue
+		}
+		var dst [4]byte
+		copy(dst[:], buf[16:20])
+		s.mu.Lock()
+		c := s.clients[dst]
+		s.mu.Unlock()
+		if c == nil {
+			continue
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+		select {
+		case c.send <- pkt:
+		default:
+		}
+	}
+}
+
+// Reserve allocates a client IPv4 address and marks it as in use.
+func (s *RawServer) Reserve() ([4]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := uint32(0); i < s.poolSize; i++ {
+		cand := s.poolFrom + ((s.nextIP - s.poolFrom + i) % s.poolSize)
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], cand)
+		if _, used := s.clients[b]; used {
+			continue
+		}
+		if s.reserved[b] {
+			continue
+		}
+		s.reserved[b] = true
+		s.nextIP = s.poolFrom + ((cand - s.poolFrom + 1) % s.poolSize)
+		return b, nil
+	}
+	return [4]byte{}, errors.New("no free client addresses")
+}
+
+// Release frees a previously reserved client address.
+func (s *RawServer) Release(ip [4]byte) {
+	s.mu.Lock()
+	delete(s.reserved, ip)
+	delete(s.clients, ip)
+	s.mu.Unlock()
+}
+
+// Handle relays framed IP packets between conn and the shared TUN device until
+// the connection closes.
+func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
+	c := &rawClient{
+		send: make(chan []byte, 512),
+		done: make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.clients[ip] = c
+	s.mu.Unlock()
+	defer func() {
+		c.doneOnce.Do(func() { close(c.done) })
+		s.mu.Lock()
+		delete(s.clients, ip)
+		s.mu.Unlock()
+	}()
+
+	go func() {
+		for {
+			select {
+			case pkt := <-c.send:
+				frame := make([]byte, 2+len(pkt))
+				binary.BigEndian.PutUint16(frame[:2], uint16(len(pkt)))
+				copy(frame[2:], pkt)
+				if _, err := conn.Write(frame); err != nil {
+					_ = conn.Close()
+					return
+				}
+			case <-c.done:
+				return
+			}
+		}
+	}()
+
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		plen := int(binary.BigEndian.Uint16(hdr[:]))
+		if plen < 20 {
+			return
+		}
+		pkt := make([]byte, plen)
+		if _, err := io.ReadFull(br, pkt); err != nil {
+			return
+		}
+		if pkt[0]>>4 != 4 {
+			continue
+		}
+		s.tunMu.Lock()
+		_, err := s.tun.Write(pkt)
+		s.tunMu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *RawServer) Info() (int, string) {
+	return s.cfg.MTU, s.cfg.DNS
+}
+
+func (s *RawServer) Close() error {
+	return s.tun.Close()
+}
+
+// FormatIPv4 renders a 4-byte address as dotted quad.
+func FormatIPv4(b [4]byte) string {
+	return net.IPv4(b[0], b[1], b[2], b[3]).String()
+}

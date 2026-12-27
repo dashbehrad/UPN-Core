@@ -23,7 +23,8 @@ UPN-Core/
 ├── apps/
 │   ├── shared/              # Shared Rust crate (config, crypto, IPC client, localization, models)
 │   ├── desktop/             # Desktop GUI client (iced)
-│   └── terminal/            # CLI & TUI (clap + ratatui) + server management wizard
+│   ├── terminal/            # CLI & TUI (clap + ratatui) + server management wizard
+│   └── android/             # Android VPN client (Java, VpnService + UPN2 raw IPv4 tunnel)
 ├── protocol/
 │   ├── configuration/v1.md  # upn://v1/ encrypted URI & canonical JSON specification
 │   └── ipc/v1.md            # Local IPC v1 transport, auth, and operations specification
@@ -111,6 +112,42 @@ upn server add-client <name>
 upn server revoke-client <client_id>
 upn server uninstall
 ```
+
+## Android App (`apps/android`)
+
+The Android client (`network.upn.android`, version **1.0.0**) creates a real system VPN
+with Android's `VpnService` and tunnels all device IPv4 traffic to your UPN server over
+the **UPN2** raw-IPv4-over-TCP protocol.
+
+### Requirements
+
+- Android 8.0+ (API 26+)
+- UPN server running `upnd` **v1.0.0 or newer** (UPN2 tunnel mode). Update the server
+  binary from the latest release, then `sudo systemctl restart upn-server`. The server
+  creates an `upn-srv0` TUN device, enables IPv4 forwarding, and configures NAT
+  (`iptables` or `nftables`) for the server subnet (`10.88.0.0/24`).
+- The prebuilt APK is attached to the `v1.0.0` GitHub release as `UPN-Android-v1.0.0.apk`.
+
+### Setup
+
+1. Install `UPN-Android-v1.0.0.apk` on the device (allow install from unknown sources).
+2. Open UPN, go to **Configurations**, paste your `upn://v1/...` configuration URI and
+   the export password you set during `upn server install`, then tap **Import profile**.
+   Alternatively add a profile manually with the server endpoint, Peer ID, and Client ID.
+3. Return to **Home** and tap **Connect**, then accept Android's VPN request.
+4. The Home screen shows the VPN IP assigned by the server, the server's public exit IP,
+   throughput, ping, and session duration.
+
+### Build from source
+
+```bash
+cd apps/android
+gradle assembleDebug        # debug APK
+gradle assembleRelease      # release APK (set UPN_KEYSTORE_PATH, UPN_KEYSTORE_PASSWORD,
+                            # UPN_KEY_ALIAS, UPN_KEY_PASSWORD to sign it)
+```
+
+The release workflow builds and signs the APK automatically on tags.
 
 ## Acknowledgements
 

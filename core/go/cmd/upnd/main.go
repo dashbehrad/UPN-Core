@@ -20,16 +20,20 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
+	"github.com/upn-network/upn/core/go/internal/servervpn"
 )
 
 const CoreVersion = "1.0.0"
 
 type serverFileConfig struct {
-	QuicPort     *uint16 `json:"quic_port"`
-	TcpTlsPort   *uint16 `json:"tcp_tls_port"`
-	WsPort       *uint16 `json:"ws_port"`
-	RelayPort    *uint16 `json:"relay_port"`
-	ServerPeerID string  `json:"server_peer_id"`
+	QuicPort     *uint16  `json:"quic_port"`
+	TcpTlsPort   *uint16  `json:"tcp_tls_port"`
+	WsPort       *uint16  `json:"ws_port"`
+	RelayPort    *uint16  `json:"relay_port"`
+	ServerPeerID string   `json:"server_peer_id"`
+	IPv4Subnet   string   `json:"ipv4_subnet"`
+	MTU          uint16   `json:"mtu"`
+	DNSResolvers []string `json:"dns_resolvers"`
 }
 
 type clientRecord struct {
@@ -57,7 +61,9 @@ func isAuthorizedClient(clientsPath, clientID string) bool {
 	return false
 }
 
-func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string) {
+type rawTunnelGetter func() (*servervpn.RawServer, error)
+
+func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter) {
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(c)
@@ -67,6 +73,14 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string) {
 		return
 	}
 	parts := strings.Fields(strings.TrimSpace(line))
+	if len(parts) == 0 {
+		_, _ = c.Write([]byte("ERR invalid_header\n"))
+		return
+	}
+	if parts[0] == "UPN2" {
+		handleRawTunnelConn(c, br, parts, expectedPeerID, clientsPath, getRaw)
+		return
+	}
 	if len(parts) != 4 || parts[0] != "UPN1" {
 		_, _ = c.Write([]byte("ERR invalid_header\n"))
 		return
@@ -112,6 +126,46 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string) {
 	wg.Wait()
 }
 
+// handleRawTunnelConn upgrades an authenticated UPN2 connection into a raw IPv4
+// tunnel: the server assigns a VPN address, NATs client packets to the internet
+// and relays return traffic back over the same TCP stream.
+func handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, expectedPeerID, clientsPath string, getRaw rawTunnelGetter) {
+	if len(parts) != 3 {
+		_, _ = c.Write([]byte("ERR invalid_header\n"))
+		return
+	}
+	peerID, clientID := parts[1], parts[2]
+	if expectedPeerID != "" && peerID != expectedPeerID {
+		_, _ = c.Write([]byte("ERR invalid_peer\n"))
+		return
+	}
+	if !isAuthorizedClient(clientsPath, clientID) {
+		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
+		return
+	}
+	rawSrv, err := getRaw()
+	if err != nil {
+		log.Printf("warning: raw tunnel unavailable: %v", err)
+		_, _ = c.Write([]byte("ERR tunnel_unavailable\n"))
+		return
+	}
+	ip, err := rawSrv.Reserve()
+	if err != nil {
+		_, _ = c.Write([]byte("ERR pool_exhausted\n"))
+		return
+	}
+	defer rawSrv.Release(ip)
+
+	mtu, dns := rawSrv.Info()
+	reply := fmt.Sprintf("OK %s %d %s\n", servervpn.FormatIPv4(ip), mtu, dns)
+	if _, err := c.Write([]byte(reply)); err != nil {
+		return
+	}
+	log.Printf("upnd raw tunnel client %s connected as %s", clientID, servervpn.FormatIPv4(ip))
+	rawSrv.Handle(c, br, ip)
+	log.Printf("upnd raw tunnel client %s disconnected", clientID)
+}
+
 func startServerListeners(cfgPath string) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -124,6 +178,30 @@ func startServerListeners(cfgPath string) {
 		return
 	}
 	clientsPath := filepath.Join(filepath.Dir(cfgPath), "clients.json")
+
+	vpnCfg := servervpn.Config{
+		Interface: "upn-srv0",
+		Subnet:    cfg.IPv4Subnet,
+		MTU:       int(cfg.MTU),
+	}
+	if len(cfg.DNSResolvers) > 0 {
+		vpnCfg.DNS = cfg.DNSResolvers[0]
+	}
+	var rawMu sync.Mutex
+	var rawSrv *servervpn.RawServer
+	getRaw := func() (*servervpn.RawServer, error) {
+		rawMu.Lock()
+		defer rawMu.Unlock()
+		if rawSrv != nil {
+			return rawSrv, nil
+		}
+		srv, err := servervpn.New(vpnCfg)
+		if err != nil {
+			return nil, err
+		}
+		rawSrv = srv
+		return rawSrv, nil
+	}
 
 	listenTCP := func(port uint16, label string) {
 		addr := fmt.Sprintf("0.0.0.0:%d", port)
@@ -139,7 +217,7 @@ func startServerListeners(cfgPath string) {
 				if err != nil {
 					return
 				}
-				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath)
+				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath, getRaw)
 			}
 		}()
 	}

@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystorePath = System.getenv('UPN_KEYSTORE_PATH')
+
+android {
+    namespace 'network.upn.android'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'network.upn.android'
+        minSdk 26
+        targetSdk 34
+        versionCode 10000
+        versionName '1.0.0'
+    }
+
+    if (keystorePath) {
+        signingConfigs {
+            release {
+                storeFile file(keystorePath)
+                storePassword System.getenv('UPN_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('UPN_KEY_ALIAS')
+                keyPassword System.getenv('UPN_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (keystorePath) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            applicationIdSuffix '.debug'
+            versionNameSuffix '-debug'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+}

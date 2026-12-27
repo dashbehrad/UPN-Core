@@ -75,6 +75,15 @@ install_native_release() {
   if curl -fsSL "${raw_url}/server/service/upn-server.service" -o "${WORK_DIR}/upn-server.service"; then
     install -m 0644 "${WORK_DIR}/upn-server.service" /etc/systemd/system/upn-server.service
     systemctl daemon-reload
+    systemctl try-restart upn-server >/dev/null 2>&1 || true
+  fi
+
+  # UPN2 raw tunnel mode needs the ip tool and a NAT backend on the server.
+  if ! command -v ip >/dev/null 2>&1; then
+    (apt-get update -qq && apt-get install -y -qq iproute2) >/dev/null 2>&1 || true
+  fi
+  if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+    (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || true
   fi
 
   return 0
