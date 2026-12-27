@@ -85,11 +85,16 @@ upn gui                     # Launch the graphical interface
 
 #### Server Administration (Ubuntu / Debian)
 
-Run the pre-flight script as `root`, then complete setup with the interactive wizard:
+**One-click install** (downloads, builds, installs `upnd`/`upn` and the `systemd` service, then launches the interactive setup wizard):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dashbehrad/UPN-Core/main/server/installer/install.sh | sudo bash
+```
+
+Or run the installer manually from a local clone:
 
 ```bash
 sudo bash server/installer/install.sh
-sudo upn server install
 ```
 
 Additional server commands:
@@ -211,13 +216,22 @@ upn gui                     # باز کردن رابط گرافیکی
 
 #### مدیریت سرور (اوبونتو / دبیان)
 
-ابتدا اسکریپت پیش‌نیاز را با دسترسی `root` اجرا کنید و سپس ویزارد نصب را تکمیل نمایید:
+**نصب تک‌کلیکی** (دریافت سورس، ساخت و نصب `upnd` و `upn`، نصب سرویس `systemd` و اجرای خودکار ویزارد تنظیمات):
+
+</div>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dashbehrad/UPN-Core/main/server/installer/install.sh | sudo bash
+```
+
+<div dir="rtl">
+
+یا اجرای دستی اسکریپت از مخزن محلی:
 
 </div>
 
 ```bash
 sudo bash server/installer/install.sh
-sudo upn server install
 ```
 
 <div dir="rtl">
