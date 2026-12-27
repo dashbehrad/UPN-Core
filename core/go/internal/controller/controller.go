@@ -11,6 +11,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
 	"github.com/upn-network/upn/core/go/internal/profile"
+	"github.com/upn-network/upn/core/go/internal/sysproxy"
 	"github.com/upn-network/upn/core/go/transport"
 	"github.com/upn-network/upn/core/go/tunnel"
 )
@@ -213,8 +214,13 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 			return
 		}
 	} else {
-		if _, err := c.proxy.Start("127.0.0.1:0"); err != nil {
+		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
+		if err != nil {
 			c.failConnect(err.Error())
+			return
+		}
+		if err := sysproxy.Enable(proxyAddr); err != nil {
+			c.failConnect(fmt.Sprintf("failed to set system proxy: %v", err))
 			return
 		}
 	}
@@ -251,6 +257,7 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 }
 
 func (c *Controller) failConnect(reason string) {
+	_ = sysproxy.Disable()
 	_ = c.proxy.Stop()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
@@ -294,6 +301,7 @@ func (c *Controller) Disconnect() error {
 	c.mu.Unlock()
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
+	_ = sysproxy.Disable()
 	_ = c.proxy.Stop()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()

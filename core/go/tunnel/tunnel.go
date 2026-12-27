@@ -39,14 +39,6 @@ func NewManager() *Manager {
 	}
 }
 
-func checkPrivileged() bool {
-	if runtime.GOOS == "windows" {
-		// On Windows, privileged service or elevated token check is performed via Win32 API.
-		return os.Getenv("UPN_PRIVILEGED_SERVICE") == "1"
-	}
-	return os.Geteuid() == 0
-}
-
 func checkWintunAvailable() bool {
 	if runtime.GOOS != "windows" {
 		_, err := os.Stat("/dev/net/tun")
