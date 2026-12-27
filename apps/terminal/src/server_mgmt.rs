@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -103,10 +103,16 @@ pub fn prompt_hidden_password(label: &str) -> io::Result<String> {
     io::stdout().flush()?;
     enable_raw_mode()?;
     let mut pass = String::new();
-    loop {
+    let res = loop {
         if let Event::Key(k) = event::read()? {
+            if k.kind == KeyEventKind::Release {
+                continue;
+            }
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                break Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
             match k.code {
-                KeyCode::Enter => break,
+                KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n') => break Ok(pass),
                 KeyCode::Backspace => {
                     pass.pop();
                 }
@@ -114,10 +120,36 @@ pub fn prompt_hidden_password(label: &str) -> io::Result<String> {
                 _ => {}
             }
         }
-    }
-    disable_raw_mode()?;
+    };
+    let _ = disable_raw_mode();
     println!();
-    Ok(pass)
+    res
+}
+
+fn detect_default_interface() -> String {
+    if let Ok(out) = Command::new("sh")
+        .args(["-c", "ip route show default 2>/dev/null | awk '{print $5; exit}'"])
+        .output()
+    {
+        let iface = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !iface.is_empty() {
+            return iface;
+        }
+    }
+    "eth0".to_string()
+}
+
+fn detect_public_ip() -> Option<String> {
+    if let Ok(out) = Command::new("sh")
+        .args(["-c", "hostname -I 2>/dev/null | awk '{print $1}'"])
+        .output()
+    {
+        let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !ip.is_empty() {
+            return Some(ip);
+        }
+    }
+    None
 }
 
 fn prompt_port(label: &str, default_port: u16, used: &[u16]) -> io::Result<u16> {
@@ -160,115 +192,78 @@ pub fn run_install_wizard() -> Result<(), String> {
         return Err("Root privileges are required to run `upn server install`.".into());
     }
 
-    println!("\n=== UPN Server Installation Wizard (10 Steps) ===");
-    // Step 1: Server Identity
-    let display_name = prompt("Step 1/10 - Server display name", Some("UPN Gateway")).map_err(|e| e.to_string())?;
-    let public_endpoint = prompt("Public IP or domain", None).map_err(|e| e.to_string())?;
+    println!("\n=== UPN Server Setup (3 Steps) ===");
+    println!("Press Enter to accept defaults in [brackets].\n");
+
+    // Step 1/3: Server Endpoint & Ports
+    let detected_ip = detect_public_ip();
+    let public_endpoint = prompt("Step 1/3 - Public IP or domain", detected_ip.as_deref())
+        .map_err(|e| e.to_string())?;
     if public_endpoint.is_empty() {
         return Err("Public IP or domain is required.".into());
     }
-    let network_interface = prompt("Network interface", Some("eth0")).map_err(|e| e.to_string())?;
-    let role = prompt("Server role (gateway/relay/exit)", Some("gateway")).map_err(|e| e.to_string())?;
 
-    // Step 2 & 3: Transports & Ports
-    let mut transports = Vec::new();
     let mut used_ports = Vec::new();
-    let mut quic_port = None;
-    let mut tcp_tls_port = None;
-    let mut ws_port = None;
-    let mut relay_port = None;
+    let quic_p = prompt_port("QUIC UDP port", 8443, &used_ports).map_err(|e| e.to_string())?;
+    used_ports.push(quic_p);
+    let tcp_p = prompt_port("TCP/TLS port", 443, &used_ports).map_err(|e| e.to_string())?;
+    used_ports.push(tcp_p);
 
-    if prompt("Enable QUIC/UDP transport? (y/n)", Some("y")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y") {
-        let p = prompt_port("QUIC UDP port", 8443, &used_ports).map_err(|e| e.to_string())?;
-        used_ports.push(p);
-        quic_port = Some(p);
-        transports.push("quic".into());
-    }
-    if prompt("Enable TCP/TLS transport? (y/n)", Some("y")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y") {
-        let p = prompt_port("TCP/TLS port", 443, &used_ports).map_err(|e| e.to_string())?;
-        used_ports.push(p);
-        tcp_tls_port = Some(p);
-        transports.push("tcp_tls".into());
-    }
-    if prompt("Enable WebSocket/TLS transport? (y/n)", Some("n")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y") {
-        let p = prompt_port("WebSocket port", 8080, &used_ports).map_err(|e| e.to_string())?;
-        used_ports.push(p);
-        ws_port = Some(p);
-        transports.push("ws_tls".into());
-    }
-    if prompt("Enable Relay listener? (y/n)", Some("n")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y") {
-        let p = prompt_port("Relay port", 3478, &used_ports).map_err(|e| e.to_string())?;
-        used_ports.push(p);
-        relay_port = Some(p);
-        transports.push("relay".into());
-    }
-    if transports.is_empty() {
-        return Err("At least one transport must be enabled.".into());
+    // Step 2/3: Firewall & Systemd Service
+    println!(
+        "\nStep 2/3 - Configuring firewall (ports {:?}) and systemd service...",
+        used_ports
+    );
+    if !prompt("Apply firewall rules and start service? (y/n)", Some("y"))
+        .map_err(|e| e.to_string())?
+        .eq_ignore_ascii_case("y")
+    {
+        return Err("Setup cancelled by user.".into());
     }
 
-    // Step 4: TLS
-    let domain = prompt("Step 4/10 - Public TLS domain", Some(&public_endpoint)).map_err(|e| e.to_string())?;
-    let tls_cert_path = prompt("Existing TLS certificate path", Some("/etc/upn/certs/fullchain.pem")).map_err(|e| e.to_string())?;
-    let tls_key_path = prompt("Existing TLS private key path", Some("/etc/upn/certs/privkey.pem")).map_err(|e| e.to_string())?;
-
-    // Step 5: VPN Network
-    let ipv4_subnet = prompt("Step 5/10 - Private VPN IPv4 subnet", Some("10.88.0.0/24")).map_err(|e| e.to_string())?;
-    let ipv6_subnet = prompt("Optional IPv6 subnet", Some("fd88::/64")).map_err(|e| e.to_string())?;
-    let dns_raw = prompt("DNS resolvers (comma-separated)", Some("1.1.1.1,9.9.9.9")).map_err(|e| e.to_string())?;
-    let dns_resolvers: Vec<String> = dns_raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    let mtu: u16 = prompt("MTU", Some("1380")).map_err(|e| e.to_string())?.parse().unwrap_or(1380);
-    let max_peers: u32 = prompt("Max authorized peers", Some("250")).map_err(|e| e.to_string())?.parse().unwrap_or(250);
-    let exit_node_enabled = prompt("Enable Exit Node? (y/n)", Some("y")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y");
-
-    // Step 6: Security
-    let admin_identity = prompt("Step 6/10 - Initial administrator identity", Some("admin")).map_err(|e| e.to_string())?;
-
-    // Step 7: Firewall
-    println!("Step 7/10 - Planned firewall changes (UFW/nftables): allow ports {:?}", used_ports);
-    if !prompt("Apply these firewall rules? (y/n)", Some("y")).map_err(|e| e.to_string())?.eq_ignore_ascii_case("y") {
-        return Err("Firewall confirmation declined; installation aborted cleanly.".into());
-    }
-
-    // Step 8: Write config & create systemd service
     fs::create_dir_all("/etc/upn").map_err(|e| e.to_string())?;
     let cfg = ServerConfig {
-        display_name,
-        public_endpoint,
-        network_interface,
-        role,
-        transports,
-        quic_port,
-        tcp_tls_port,
-        ws_port,
-        relay_port,
-        domain,
-        tls_cert_path,
-        tls_key_path,
-        ipv4_subnet,
-        ipv6_subnet,
-        dns_resolvers,
-        mtu,
-        max_peers,
-        exit_node_enabled,
-        admin_identity,
+        display_name: "UPN Gateway".to_string(),
+        public_endpoint: public_endpoint.clone(),
+        network_interface: detect_default_interface(),
+        role: "gateway".to_string(),
+        transports: vec!["quic".into(), "tcp_tls".into()],
+        quic_port: Some(quic_p),
+        tcp_tls_port: Some(tcp_p),
+        ws_port: None,
+        relay_port: None,
+        domain: public_endpoint,
+        tls_cert_path: "/etc/upn/certs/fullchain.pem".to_string(),
+        tls_key_path: "/etc/upn/certs/privkey.pem".to_string(),
+        ipv4_subnet: "10.88.0.0/24".to_string(),
+        ipv6_subnet: "fd88::/64".to_string(),
+        dns_resolvers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+        mtu: 1380,
+        max_peers: 250,
+        exit_node_enabled: true,
+        admin_identity: "admin".to_string(),
         server_peer_id: format!("peer-{}", Uuid::new_v4()),
     };
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(SERVER_CONFIG_PATH, json).map_err(|e| e.to_string())?;
-    fs::write(FIREWALL_LOG_PATH, serde_json::to_string(&used_ports).unwrap()).map_err(|e| e.to_string())?;
+    fs::write(FIREWALL_LOG_PATH, serde_json::to_string(&used_ports).unwrap())
+        .map_err(|e| e.to_string())?;
 
-    // Step 9: Verification
-    println!("Step 9/10 - Verifying configuration and systemd unit...");
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
+    let _ = Command::new("systemctl")
+        .args(["enable", "--now", "upn-server"])
+        .status();
 
-    // Step 10: Generate initial client configuration
-    println!("Step 10/10 - Generating initial client configuration...");
-    let client_name = prompt("Initial client name", Some("client-behrad")).map_err(|e| e.to_string())?;
-    let password = prompt_hidden_password("Enter export password for client config").map_err(|e| e.to_string())?;
+    // Step 3/3: Initial Client Profile
+    println!("\nStep 3/3 - Generating initial client configuration...");
+    let client_name =
+        prompt("Client name", Some("client-1")).map_err(|e| e.to_string())?;
+    let password = prompt_hidden_password("Export password for client config")
+        .map_err(|e| e.to_string())?;
     let uri = create_and_register_client(&cfg, &client_name, &password)?;
     let out_file = format!("{client_name}.upn");
     fs::write(&out_file, &uri).map_err(|e| e.to_string())?;
-    println!("Saved client configuration to {out_file}");
+    println!("\nSaved client configuration to {out_file}");
     println!("URI: {uri}");
     Ok(())
 }
