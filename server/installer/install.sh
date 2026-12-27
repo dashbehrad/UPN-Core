@@ -109,11 +109,11 @@ if ! install_native_release; then
   install_from_source
 fi
 
-echo "Launching UPN server setup wizard..."
 if [[ -t 0 ]]; then
+  echo "Launching UPN server setup wizard..."
   "${INSTALL_BIN_DIR}/upn" server install
-elif [[ -r /dev/tty ]]; then
-  "${INSTALL_BIN_DIR}/upn" server install </dev/tty
 else
-  echo "UPN binaries installed to ${INSTALL_BIN_DIR}. Run 'sudo upn server install' in an interactive terminal to complete configuration."
+  echo ""
+  echo "UPN binaries installed to ${INSTALL_BIN_DIR}."
+  echo "Next step: run 'sudo upn server install' to complete the 3-step setup."
 fi
