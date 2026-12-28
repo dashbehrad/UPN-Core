@@ -13,25 +13,30 @@ import (
 // pipeSecurityAttributes builds a protected DACL that grants access only to
 // the current user, SYSTEM and Administrators, so other local accounts cannot
 // connect to the privileged Core pipe.
-func pipeSecurityAttributes() (*windows.SecurityAttributes, func(), error) {
+//
+// The SACL adds a Medium mandatory integrity label. Without it, a pipe created
+// by an elevated upnd (for example started as administrator or by the
+// installer) inherits the creator's High integrity level, and Mandatory
+// Integrity Control rejects connections from the normal, non-elevated desktop
+// app with access denied.
+func pipeSecurityAttributes() (*windows.SecurityAttributes, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	sddl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;GA;;;SY)(A;;GA;;;BA)", user.User.Sid.String())
+	sddl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)", user.User.Sid.String())
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	attrs := &windows.SecurityAttributes{
+	// The descriptor returned by SecurityDescriptorFromString lives on the Go
+	// heap and is kept alive through attrs for the lifetime of the listener; it
+	// must not be passed to LocalFree.
+	return &windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 		InheritHandle:      0,
-	}
-	release := func() {
-		_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
-	}
-	return attrs, release, nil
+	}, nil
 }
 
 func (s *Server) ListenAndServe(pipePath string) error {
@@ -54,11 +59,10 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	if err != nil {
 		return err
 	}
-	attrs, releaseAttrs, err := pipeSecurityAttributes()
+	attrs, err := pipeSecurityAttributes()
 	if err != nil {
 		return fmt.Errorf("build named pipe security descriptor: %w", err)
 	}
-	defer releaseAttrs()
 
 	for {
 		h, err := windows.CreateNamedPipe(

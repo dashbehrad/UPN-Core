@@ -151,9 +151,15 @@ impl IpcClient {
     #[cfg(windows)]
     async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let mut client = ClientOptions::new()
-            .open(&self.socket_path)
-            .map_err(|_| UpnError::CoreNotRunning)?;
+        let mut client =
+            ClientOptions::new()
+                .open(&self.socket_path)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => UpnError::PermissionDenied(
+                        "UPN Core IPC access was denied; run UPN as the same user".into(),
+                    ),
+                    _ => UpnError::CoreNotRunning,
+                })?;
         client
             .write_all(&encoded)
             .await
