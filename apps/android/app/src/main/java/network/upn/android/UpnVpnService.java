@@ -454,7 +454,7 @@ public class UpnVpnService extends VpnService {
                     continue;
                 }
                 try {
-                    byte[] addr = InetAddress.getByName(line.substring(0, slash)).getAddress();
+                    InetAddress addr = InetAddress.getByName(line.substring(0, slash));
                     int len = Integer.parseInt(line.substring(slash + 1));
                     list.add(new android.net.IpPrefix(addr, len));
                 } catch (Exception ignored) {
