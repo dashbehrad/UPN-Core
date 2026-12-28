@@ -58,6 +58,9 @@ func Validate(cfg Config) error {
 		if err != nil || !addr.Is4() {
 			return fmt.Errorf("%w: invalid IPv4 address %q", ErrInvalidDNSAddress, s)
 		}
+		if !usableResolver(addr) {
+			return fmt.Errorf("%w: %q is not a usable unicast resolver address", ErrInvalidDNSAddress, s)
+		}
 	}
 	for _, s := range []string{cfg.PrimaryV6, cfg.SecondaryV6} {
 		if s == "" {
@@ -67,8 +70,39 @@ func Validate(cfg Config) error {
 		if err != nil || !addr.Is6() {
 			return fmt.Errorf("%w: invalid IPv6 address %q", ErrInvalidDNSAddress, s)
 		}
+		if !usableResolver(addr) {
+			return fmt.Errorf("%w: %q is not a usable unicast resolver address", ErrInvalidDNSAddress, s)
+		}
+	}
+	if cfg.SecondaryV4 != "" && cfg.SecondaryV4 == cfg.PrimaryV4 {
+		return fmt.Errorf("%w: secondary IPv4 DNS must differ from primary", ErrInvalidDNSAddress)
+	}
+	if cfg.SecondaryV6 != "" && cfg.SecondaryV6 == cfg.PrimaryV6 {
+		return fmt.Errorf("%w: secondary IPv6 DNS must differ from primary", ErrInvalidDNSAddress)
 	}
 	return nil
+}
+
+// usableResolver rejects addresses that cannot act as a remote DNS resolver
+// (unspecified, loopback, link-local, multicast, broadcast, CGNAT).
+func usableResolver(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 0 || b[0] == 127 || b[0] >= 224 {
+			return false
+		}
+		if b[0] == 169 && b[1] == 254 {
+			return false
+		}
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) Set(cfg Config, connected bool) error {

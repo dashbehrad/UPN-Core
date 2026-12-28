@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/controller"
@@ -42,12 +43,18 @@ type Response struct {
 	Error           *StructuredError `json:"error,omitempty"`
 }
 
+const (
+	maxAuthFailures    = 5
+	maxConcurrentConns = 64
+)
+
 type Server struct {
 	ctrl      *controller.Controller
 	authToken string
 	version   string
 	listener  net.Listener
 	mu        sync.Mutex
+	slots     chan struct{}
 }
 
 func NewServer(ctrl *controller.Controller, authToken string, coreVersion string) *Server {
@@ -55,6 +62,7 @@ func NewServer(ctrl *controller.Controller, authToken string, coreVersion string
 		ctrl:      ctrl,
 		authToken: authToken,
 		version:   coreVersion,
+		slots:     make(chan struct{}, maxConcurrentConns),
 	}
 }
 
@@ -65,7 +73,9 @@ func DefaultSocketPath() string {
 	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
 		return filepath.Join(xdg, "upn", "upnd.sock")
 	}
-	return "/tmp/upn-core-v1.sock"
+	// Fall back to a per-user private directory instead of a predictable
+	// world-writable /tmp path.
+	return filepath.Join(os.TempDir(), fmt.Sprintf("upn-%d", os.Getuid()), "upnd.sock")
 }
 
 func DefaultTokenPath() string {
@@ -79,10 +89,26 @@ func DefaultTokenPath() string {
 }
 
 func (s *Server) ListenAndServeUnix(socketPath string) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
+	dir := filepath.Dir(socketPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	_ = os.Remove(socketPath)
+	if err := secureTokenDir(dir); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(socketPath); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to replace non-socket path %s", socketPath)
+		}
+		// Refuse to steal the socket of a live daemon; only remove stale ones.
+		if conn, derr := net.DialTimeout("unix", socketPath, 300*time.Millisecond); derr == nil {
+			_ = conn.Close()
+			return fmt.Errorf("another upnd instance is already listening on %s", socketPath)
+		}
+		_ = os.Remove(socketPath)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return err
@@ -103,7 +129,16 @@ func (s *Server) ListenAndServeUnix(socketPath string) error {
 			}
 			continue
 		}
-		go s.handleConn(conn)
+		select {
+		case s.slots <- struct{}{}:
+			go func() {
+				defer func() { <-s.slots }()
+				s.handleConn(conn)
+			}()
+		default:
+			// Too many local clients; reject instead of spawning unbounded goroutines.
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -121,6 +156,7 @@ func (s *Server) handleConn(conn io.ReadWriteCloser) {
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	enc := json.NewEncoder(conn)
+	authFailures := 0
 
 	for scanner.Scan() {
 		var req Request
@@ -142,12 +178,16 @@ func (s *Server) handleConn(conn io.ReadWriteCloser) {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(req.AuthToken), []byte(s.authToken)) != 1 {
+			authFailures++
 			_ = enc.Encode(Response{
 				RequestID:       req.RequestID,
 				ProtocolVersion: ProtocolVersion,
 				Success:         false,
 				Error:           &StructuredError{Code: "PermissionDenied", MessageKey: "error.permission_denied"},
 			})
+			if authFailures >= maxAuthFailures {
+				return
+			}
 			continue
 		}
 

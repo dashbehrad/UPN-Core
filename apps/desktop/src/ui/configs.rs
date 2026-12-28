@@ -8,6 +8,7 @@ use crate::theme::{
     TEXT_PRIMARY,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
     profiles: &'a [ProfileSummary],
@@ -69,12 +70,10 @@ pub fn view<'a, Message: Clone + 'a>(
             .unwrap_or_default();
         let fp = ltr_isolate(&p.fingerprint_sha256);
 
-        let mut actions = row![
-            button(text(loc.t("action.select")).size(13))
-                .padding([7, 16])
-                .style(primary_button_style)
-                .on_press(on_select(p.profile_id.clone())),
-        ]
+        let mut actions = row![button(text(loc.t("action.select")).size(13))
+            .padding([7, 16])
+            .style(primary_button_style)
+            .on_press(on_select(p.profile_id.clone())),]
         .spacing(8);
 
         if !p.active {
@@ -107,10 +106,14 @@ pub fn view<'a, Message: Clone + 'a>(
                 row![
                     text(&p.profile_name).size(16).color(TEXT_PRIMARY),
                     if p.active {
-                        container(text(loc.t("configs.active_badge")).size(11).color(ACCENT_CYAN))
-                            .padding([2, 8])
-                            .style(badge_style(ACCENT_CYAN))
-                            .into()
+                        container(
+                            text(loc.t("configs.active_badge"))
+                                .size(11)
+                                .color(ACCENT_CYAN),
+                        )
+                        .padding([2, 8])
+                        .style(badge_style(ACCENT_CYAN))
+                        .into()
                     } else {
                         iced::Element::from(text("").size(11))
                     }

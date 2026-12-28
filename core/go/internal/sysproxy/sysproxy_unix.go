@@ -2,10 +2,16 @@
 
 package sysproxy
 
-func Enable(_ string) error {
-	return nil
-}
+// noopBackend keeps system-proxy management inert on platforms where UPN
+// does not modify OS proxy configuration yet.
+type noopBackend struct{}
 
-func Disable() error {
-	return nil
-}
+func newPlatformBackend() backend { return noopBackend{} }
+
+func (noopBackend) Read() (snapshot, error)     { return snapshot{}, nil }
+func (noopBackend) Apply(string) error          { return nil }
+func (noopBackend) Restore(snapshot) error      { return nil }
+func (noopBackend) Notify()                     {}
+func (noopBackend) ReadBackup() ([]byte, error) { return nil, errNoBackup }
+func (noopBackend) WriteBackup([]byte) error    { return nil }
+func (noopBackend) DeleteBackup() error         { return nil }

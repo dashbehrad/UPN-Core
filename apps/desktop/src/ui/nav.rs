@@ -32,14 +32,15 @@ pub fn view<'a, Message: Clone + 'a>(
 
     for (page, label) in items {
         let is_active = page == active;
-        let btn = button(
-            text(label)
-                .size(14)
-                .color(if is_active { ACCENT_CYAN } else { TEXT_MUTED }),
-        )
-        .padding([8, 16])
-        .style(nav_button_style(is_active))
-        .on_press(on_select(page));
+        let btn =
+            button(
+                text(label)
+                    .size(14)
+                    .color(if is_active { ACCENT_CYAN } else { TEXT_MUTED }),
+            )
+            .padding([8, 16])
+            .style(nav_button_style(is_active))
+            .on_press(on_select(page));
         nav_row = nav_row.push(btn);
     }
 

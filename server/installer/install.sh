@@ -5,17 +5,155 @@ REPO_SLUG="${UPN_REPO_SLUG:-dashbehrad/UPN-Core}"
 REPO_URL="${UPN_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
 REPO_BRANCH="${UPN_REPO_BRANCH:-main}"
 INSTALL_BIN_DIR="/usr/local/bin"
+SERVICE_PATH="/etc/systemd/system/upn-server.service"
 WORK_DIR=""
+BACKUP_DIR=""
+declare -a INSTALL_TARGETS=()
+
+if [[ -n "${UPN_RELEASE_TAG:-}" ]]; then
+  RELEASE_ASSET_BASE="${UPN_RELEASE_BASE_URL:-https://github.com/${REPO_SLUG}/releases/download/${UPN_RELEASE_TAG}}"
+else
+  RELEASE_ASSET_BASE="${UPN_RELEASE_BASE_URL:-https://github.com/${REPO_SLUG}/releases/latest/download}"
+fi
 
 cleanup() {
   if [[ -n "${WORK_DIR}" && -d "${WORK_DIR}" ]]; then
     rm -rf "${WORK_DIR}"
   fi
+  if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
+    rm -rf "${BACKUP_DIR}"
+  fi
 }
 trap cleanup EXIT
 
+rollback_install() {
+  local entry dest backup
+  if [[ ${#INSTALL_TARGETS[@]} -eq 0 ]]; then
+    return 0
+  fi
+  for entry in "${INSTALL_TARGETS[@]}"; do
+    dest="${entry%%|*}"
+    backup="${entry#*|}"
+    if [[ -n "${backup}" && -f "${backup}" ]]; then
+      cp -p "${backup}" "${dest}"
+    else
+      rm -f "${dest}"
+    fi
+  done
+  INSTALL_TARGETS=()
+  echo "Installation failed; UPN-owned files were rolled back." >&2
+}
+
+# Atomically install a verified file. The previous file is kept in BACKUP_DIR
+# so a failure later in the same run restores the system to its prior state.
+install_file_atomic() {
+  local src="$1" dest="$2" mode="$3"
+  local backup="" tmp
+  if [[ -z "${BACKUP_DIR}" ]]; then
+    BACKUP_DIR="$(mktemp -d /tmp/upn-install-backup.XXXXXX)"
+  fi
+  if [[ -e "${dest}" ]]; then
+    backup="${BACKUP_DIR}/$(printf '%s' "${dest}" | tr '/' '_')"
+    cp -p "${dest}" "${backup}"
+  fi
+  tmp="${dest}.upn-new.$$"
+  install -m "${mode}" "${src}" "${tmp}"
+  mv -f "${tmp}" "${dest}"
+  INSTALL_TARGETS+=("${dest}|${backup}")
+}
+
+verify_asset() {
+  local file="$1" name="$2" manifest="$3"
+  local expected actual
+  expected="$(awk -v n="${name}" '$2 == n { print $1; exit }' "${manifest}")"
+  if [[ -z "${expected}" ]]; then
+    echo "Error: ${name} is not listed in the release checksums manifest." >&2
+    return 1
+  fi
+  actual="$(sha256sum "${file}" | awk '{ print $1 }')"
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "Error: checksum mismatch for ${name} (expected ${expected}, got ${actual})." >&2
+    return 1
+  fi
+  echo "Verified ${name} (sha256 ${actual:0:16}...)"
+}
+
+# Optional detached signature over checksums.txt. Enable by providing a URL to
+# an armored public key in UPN_RELEASE_GPG_KEY; the release asset must include
+# checksums.txt.sig.
+verify_manifest_signature() {
+  local manifest="$1"
+  if [[ -z "${UPN_RELEASE_GPG_KEY:-}" ]]; then
+    echo "Note: checksums.txt signature verification not configured (UPN_RELEASE_GPG_KEY unset)."
+    return 0
+  fi
+  if ! command -v gpg >/dev/null 2>&1; then
+    echo "Error: UPN_RELEASE_GPG_KEY is set but gpg is not installed." >&2
+    return 1
+  fi
+  local sig="${WORK_DIR}/checksums.txt.sig" keyring="${WORK_DIR}/upn-release-key.gpg"
+  if ! curl -fsSL "${RELEASE_ASSET_BASE}/checksums.txt.sig" -o "${sig}"; then
+    echo "Error: release signature checksums.txt.sig is missing." >&2
+    return 1
+  fi
+  if [[ "${UPN_RELEASE_GPG_KEY}" == http*://* ]]; then
+    curl -fsSL "${UPN_RELEASE_GPG_KEY}" -o "${keyring}"
+  else
+    cp "${UPN_RELEASE_GPG_KEY}" "${keyring}"
+  fi
+  gpg --batch --yes --no-default-keyring --keyring "${keyring}" --import "${keyring}" >/dev/null 2>&1 \
+    || { echo "Error: failed to import release signing key." >&2; return 1; }
+  if ! gpg --batch --yes --no-default-keyring --keyring "${keyring}" --verify "${sig}" "${manifest}" >/dev/null 2>&1; then
+    echo "Error: checksums.txt signature verification failed." >&2
+    return 1
+  fi
+  echo "Verified checksums.txt signature."
+}
+
+# ---------------------------------------------------------------------------
+# Bootstrap authenticity: refuse piped execution and verify this script when
+# it was downloaded outside of a git checkout.
+# ---------------------------------------------------------------------------
+SELF_PATH="${BASH_SOURCE[0]:-}"
+if [[ -z "${SELF_PATH}" || ! -f "${SELF_PATH}" ]]; then
+  cat >&2 <<'EOF'
+Error: refusing to run an unverified piped installer (curl ... | sudo bash).
+
+Use the verified release flow instead:
+  1. Download the installer and checksums manifest for a release tag:
+       curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/install.sh
+       curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/checksums.txt
+  2. Verify the installer:
+       sha256sum --ignore-missing -c checksums.txt
+  3. Review it, then run:
+       sudo bash install.sh
+EOF
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${SELF_PATH}")" && pwd)"
+if ! git -C "${SCRIPT_DIR}/../.." rev-parse --git-dir >/dev/null 2>&1; then
+  if [[ "${UPN_SKIP_SELF_CHECK:-0}" != "1" ]]; then
+    SELF_MANIFEST="$(mktemp /tmp/upn-installer-manifest.XXXXXX)"
+    if ! curl -fsSL "${RELEASE_ASSET_BASE}/checksums.txt" -o "${SELF_MANIFEST}"; then
+      rm -f "${SELF_MANIFEST}"
+      echo "Error: could not fetch the release checksum manifest to verify this installer." >&2
+      echo "Download a release installer together with checksums.txt, or set UPN_SKIP_SELF_CHECK=1 only if you trust this copy." >&2
+      exit 1
+    fi
+    if ! verify_asset "${SELF_PATH}" "install.sh" "${SELF_MANIFEST}"; then
+      rm -f "${SELF_MANIFEST}"
+      echo "Error: installer does not match the published release checksum. Aborting." >&2
+      exit 1
+    fi
+    rm -f "${SELF_MANIFEST}"
+  else
+    echo "Warning: installer self-verification skipped by UPN_SKIP_SELF_CHECK=1." >&2
+  fi
+fi
+
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "Error: UPN server installer must be run as root (try: curl -fsSL ... | sudo bash)." >&2
+  echo "Error: UPN server installer must be run as root (try: sudo bash install.sh)." >&2
   exit 1
 fi
 
@@ -49,35 +187,16 @@ case "$(uname -m)" in
   *) echo "Error: Unsupported architecture '$(uname -m)'." >&2; exit 1 ;;
 esac
 
-id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
-mkdir -p /etc/upn/certs
-chown -R upn:upn /etc/upn
-chmod 0750 /etc/upn
-
 echo "Pre-flight checks passed for ${DISTRO_ID} ${VERSION_ID:-unknown} (${UPN_ARCH})."
 
-install_native_release() {
-  WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
-  local base_url="https://github.com/${REPO_SLUG}/releases/latest/download"
-  local raw_url="https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}"
+install_service_unit() {
+  local unit_src="$1"
+  install_file_atomic "${unit_src}" "${SERVICE_PATH}" 0644
+  systemctl daemon-reload
+  systemctl try-restart upn-server >/dev/null 2>&1 || true
+}
 
-  echo "Downloading native Linux binaries (${UPN_ARCH})..."
-  if ! curl -fsSL "${base_url}/upnd-linux-${UPN_ARCH}" -o "${WORK_DIR}/upnd"; then
-    return 1
-  fi
-  if ! curl -fsSL "${base_url}/upn-linux-${UPN_ARCH}" -o "${WORK_DIR}/upn"; then
-    return 1
-  fi
-
-  install -m 0755 "${WORK_DIR}/upnd" "${INSTALL_BIN_DIR}/upnd"
-  install -m 0755 "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn"
-
-  if curl -fsSL "${raw_url}/server/service/upn-server.service" -o "${WORK_DIR}/upn-server.service"; then
-    install -m 0644 "${WORK_DIR}/upn-server.service" /etc/systemd/system/upn-server.service
-    systemctl daemon-reload
-    systemctl try-restart upn-server >/dev/null 2>&1 || true
-  fi
-
+ensure_runtime_tools() {
   # UPN2 raw tunnel mode needs the ip tool and a NAT backend on the server.
   if ! command -v ip >/dev/null 2>&1; then
     (apt-get update -qq && apt-get install -y -qq iproute2) >/dev/null 2>&1 || true
@@ -85,14 +204,57 @@ install_native_release() {
   if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
     (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || true
   fi
+}
 
+install_native_release() {
+  WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
+  local manifest="${WORK_DIR}/checksums.txt"
+
+  echo "Fetching release checksum manifest..."
+  if ! curl -fsSL "${RELEASE_ASSET_BASE}/checksums.txt" -o "${manifest}"; then
+    echo "No published checksum manifest found; falling back to building from source." >&2
+    return 1
+  fi
+  verify_manifest_signature "${manifest}" || return 1
+
+  local upnd_asset="upnd-linux-${UPN_ARCH}"
+  local upn_asset="upn-linux-${UPN_ARCH}"
+
+  echo "Downloading native Linux release binaries (${UPN_ARCH})..."
+  curl -fsSL "${RELEASE_ASSET_BASE}/${upnd_asset}" -o "${WORK_DIR}/upnd" || {
+    echo "Error: failed to download ${upnd_asset}." >&2
+    exit 1
+  }
+  curl -fsSL "${RELEASE_ASSET_BASE}/${upn_asset}" -o "${WORK_DIR}/upn" || {
+    echo "Error: failed to download ${upn_asset}." >&2
+    exit 1
+  }
+  curl -fsSL "${RELEASE_ASSET_BASE}/upn-server.service" -o "${WORK_DIR}/upn-server.service" || {
+    echo "Error: failed to download upn-server.service." >&2
+    exit 1
+  }
+
+  # Nothing on the system is modified until every asset has been verified.
+  verify_asset "${WORK_DIR}/upnd" "${upnd_asset}" "${manifest}" || exit 1
+  verify_asset "${WORK_DIR}/upn" "${upn_asset}" "${manifest}" || exit 1
+  verify_asset "${WORK_DIR}/upn-server.service" "upn-server.service" "${manifest}" || exit 1
+
+  id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
+  mkdir -p /etc/upn/certs
+  chown -R upn:upn /etc/upn
+  chmod 0750 /etc/upn
+
+  install_file_atomic "${WORK_DIR}/upnd" "${INSTALL_BIN_DIR}/upnd" 0755
+  install_file_atomic "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn" 0755
+  install_service_unit "${WORK_DIR}/upn-server.service"
+  ensure_runtime_tools
   return 0
 }
 
 install_from_source() {
   WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
 
-  echo "Prebuilt release not found; building native binaries from source via apt..."
+  echo "Building native binaries from source via apt..."
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq curl git ca-certificates build-essential pkg-config libssl-dev golang-go cargo rustc >/dev/null
@@ -100,27 +262,43 @@ install_from_source() {
   echo "Cloning UPN-Core (${REPO_BRANCH})..."
   git clone --depth=1 --single-branch --branch "${REPO_BRANCH}" "${REPO_URL}" "${WORK_DIR}/src"
 
+  id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
+  mkdir -p /etc/upn/certs
+  chown -R upn:upn /etc/upn
+  chmod 0750 /etc/upn
+
   echo "Building upnd (Go Core)..."
-  (cd "${WORK_DIR}/src/core/go" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "${INSTALL_BIN_DIR}/upnd" ./cmd/upnd)
-  chmod 0755 "${INSTALL_BIN_DIR}/upnd"
+  (cd "${WORK_DIR}/src/core/go" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "${WORK_DIR}/upnd" ./cmd/upnd)
 
   echo "Building upn (CLI/TUI)..."
   (cd "${WORK_DIR}/src" && cargo build --release --package upn-terminal)
-  install -m 0755 "${WORK_DIR}/src/target/release/upn" "${INSTALL_BIN_DIR}/upn"
+  install -m 0755 "${WORK_DIR}/src/target/release/upn" "${WORK_DIR}/upn"
 
+  install_file_atomic "${WORK_DIR}/upnd" "${INSTALL_BIN_DIR}/upnd" 0755
+  install_file_atomic "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn" 0755
   if [[ -f "${WORK_DIR}/src/server/service/upn-server.service" ]]; then
-    install -m 0644 "${WORK_DIR}/src/server/service/upn-server.service" /etc/systemd/system/upn-server.service
-    systemctl daemon-reload
+    install_service_unit "${WORK_DIR}/src/server/service/upn-server.service"
   fi
+  ensure_runtime_tools
 }
 
+on_err() {
+  local rc=$?
+  trap - ERR
+  rollback_install
+  exit "${rc}"
+}
+trap on_err ERR
+
 if ! install_native_release; then
-  install_from_source
+  install_from_source || fail_install
 fi
 
 if [[ -t 0 ]]; then
   echo "Launching UPN server setup wizard..."
-  "${INSTALL_BIN_DIR}/upn" server install
+  if ! "${INSTALL_BIN_DIR}/upn" server install; then
+    echo "Warning: server setup wizard did not complete. Binaries remain installed; rerun 'sudo upn server install'." >&2
+  fi
 else
   echo ""
   echo "UPN binaries installed to ${INSTALL_BIN_DIR}."

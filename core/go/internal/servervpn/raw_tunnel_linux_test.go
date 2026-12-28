@@ -143,3 +143,75 @@ func TestRawTunnelBidirectionalFraming(t *testing.T) {
 	clientSide.Close()
 	srv.Release(ip)
 }
+
+func TestRawTunnelDropsSpoofedSourceAndPrivateDestination(t *testing.T) {
+	ft := newFakeTun()
+	srv := &RawServer{
+		cfg:      Config{MTU: 1380, DNS: "1.1.1.1"},
+		tun:      ft,
+		poolFrom: 0x0a580002,
+		poolSize: 3,
+		nextIP:   0x0a580002,
+		clients:  make(map[[4]byte]*rawClient),
+		reserved: make(map[[4]byte]bool),
+	}
+	go srv.readLoop()
+
+	ip, err := srv.Reserve()
+	if err != nil {
+		t.Fatalf("reserve failed: %v", err)
+	}
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	go func() {
+		defer serverSide.Close()
+		srv.Handle(serverSide, bufio.NewReader(serverSide), ip)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		srv.mu.Lock()
+		_, ready := srv.clients[ip]
+		srv.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client was not registered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Source address not matching the assigned VPN IP must be dropped.
+	spoofed := ipv4Packet([4]byte{10, 88, 0, 99}, [4]byte{1, 1, 1, 1})
+	if _, err := clientSide.Write(framePacket(spoofed)); err != nil {
+		t.Fatalf("write spoofed packet: %v", err)
+	}
+	// Private destinations (server LAN, gateway, metadata) must be dropped.
+	for _, dst := range [][4]byte{{10, 88, 0, 1}, {192, 168, 1, 1}, {169, 254, 169, 254}, {127, 0, 0, 1}} {
+		if _, err := clientSide.Write(framePacket(ipv4Packet(ip, dst))); err != nil {
+			t.Fatalf("write private packet: %v", err)
+		}
+	}
+	select {
+	case pkt := <-ft.written:
+		t.Fatalf("unauthorized packet reached TUN device: %v", pkt)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Legitimate public traffic still flows.
+	outbound := ipv4Packet(ip, [4]byte{1, 1, 1, 1})
+	if _, err := clientSide.Write(framePacket(outbound)); err != nil {
+		t.Fatalf("write public packet: %v", err)
+	}
+	select {
+	case got := <-ft.written:
+		if string(got) != string(outbound) {
+			t.Fatal("tun received unexpected packet")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for public packet on tun device")
+	}
+
+	clientSide.Close()
+	srv.Release(ip)
+}

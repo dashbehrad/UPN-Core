@@ -9,7 +9,12 @@ public final class Profile {
     public String endpoint = "";
     public String peerId = "";
     public String clientId = "";
-    public String dns = "1.1.1.1";
+    public String authToken = "";
+    public String dnsMode = "auto";
+    public String dnsPrimaryV4 = "";
+    public String dnsSecondaryV4 = "";
+    public String dnsPrimaryV6 = "";
+    public String dnsSecondaryV6 = "";
     public int mtu = 1380;
     public String fingerprint = "";
     public long createdAt = 0L;
@@ -21,6 +26,10 @@ public final class Profile {
         return clientId != null && !clientId.trim().isEmpty();
     }
 
+    public boolean hasAuthToken() {
+        return authToken != null && !authToken.trim().isEmpty();
+    }
+
     public JSONObject toJson() throws JSONException {
         JSONObject o = new JSONObject();
         o.put("id", id);
@@ -28,7 +37,12 @@ public final class Profile {
         o.put("endpoint", endpoint);
         o.put("peer_id", peerId);
         o.put("client_id", clientId);
-        o.put("dns", dns);
+        o.put("auth_token", authToken == null ? "" : authToken);
+        o.put("dns_mode", dnsMode == null ? "auto" : dnsMode);
+        o.put("dns_primary_v4", dnsPrimaryV4 == null ? "" : dnsPrimaryV4);
+        o.put("dns_secondary_v4", dnsSecondaryV4 == null ? "" : dnsSecondaryV4);
+        o.put("dns_primary_v6", dnsPrimaryV6 == null ? "" : dnsPrimaryV6);
+        o.put("dns_secondary_v6", dnsSecondaryV6 == null ? "" : dnsSecondaryV6);
         o.put("mtu", mtu);
         o.put("fingerprint", fingerprint);
         o.put("created_at", createdAt);
@@ -42,7 +56,17 @@ public final class Profile {
         p.endpoint = o.optString("endpoint", "");
         p.peerId = o.optString("peer_id", "");
         p.clientId = o.optString("client_id", "");
-        p.dns = o.optString("dns", "1.1.1.1");
+        p.authToken = o.optString("auth_token", "");
+        p.dnsMode = o.optString("dns_mode", "auto");
+        if (o.has("dns_primary_v4")) {
+            p.dnsPrimaryV4 = o.optString("dns_primary_v4", "");
+        } else {
+            // Legacy single-value field stored by earlier versions.
+            p.dnsPrimaryV4 = o.optString("dns", "");
+        }
+        p.dnsSecondaryV4 = o.optString("dns_secondary_v4", "");
+        p.dnsPrimaryV6 = o.optString("dns_primary_v6", "");
+        p.dnsSecondaryV6 = o.optString("dns_secondary_v6", "");
         p.mtu = o.optInt("mtu", 1380);
         p.fingerprint = o.optString("fingerprint", "");
         p.createdAt = o.optLong("created_at", 0L);

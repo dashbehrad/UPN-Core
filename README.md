@@ -83,11 +83,16 @@ upn gui                     # Launch the graphical interface
 
 ### Server Administration (Ubuntu / Debian)
 
-**One-click install / update** (installs or updates native `upnd`/`upn` binaries and the `systemd` service, then launches the 3-step interactive setup wizard):
+**Verified install / update** (installs or updates native `upnd`/`upn` binaries and the `systemd` service, then launches the 3-step interactive setup wizard). Download the release installer and its checksum manifest, verify the installer, then run it:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/dashbehrad/UPN-Core/main/server/installer/install.sh?$(date +%s)" | sudo bash
+curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/install.sh
+curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/checksums.txt
+sha256sum --ignore-missing -c checksums.txt
+sudo bash install.sh
 ```
+
+The installer downloads the release binaries and service unit, verifies every file against `checksums.txt` before touching the system, and rolls back UPN-owned files if installation fails. Piped execution (`curl ... | sudo bash`) is refused.
 
 Or run the installer manually from a local clone:
 

@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
-	"crypto/rand"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,50 +24,98 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
+	"github.com/upn-network/upn/core/go/internal/netpolicy"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
 )
 
 const CoreVersion = "1.0.0"
 
 type serverFileConfig struct {
-	QuicPort     *uint16  `json:"quic_port"`
-	TcpTlsPort   *uint16  `json:"tcp_tls_port"`
-	WsPort       *uint16  `json:"ws_port"`
-	RelayPort    *uint16  `json:"relay_port"`
-	ServerPeerID string   `json:"server_peer_id"`
-	IPv4Subnet   string   `json:"ipv4_subnet"`
-	MTU          uint16   `json:"mtu"`
-	DNSResolvers []string `json:"dns_resolvers"`
+	QuicPort            *uint16  `json:"quic_port"`
+	TcpTlsPort          *uint16  `json:"tcp_tls_port"`
+	WsPort              *uint16  `json:"ws_port"`
+	RelayPort           *uint16  `json:"relay_port"`
+	ServerPeerID        string   `json:"server_peer_id"`
+	IPv4Subnet          string   `json:"ipv4_subnet"`
+	MTU                 uint16   `json:"mtu"`
+	DNSResolvers        []string `json:"dns_resolvers"`
+	AllowPrivateTargets bool     `json:"allow_private_targets"`
+	AllowedTargetCIDRs  []string `json:"allowed_target_cidrs"`
 }
 
 type clientRecord struct {
-	ClientID string `json:"client_id"`
-	Revoked  bool   `json:"revoked"`
+	ClientID        string `json:"client_id"`
+	AuthTokenSHA256 string `json:"auth_token_sha256,omitempty"`
+	Revoked         bool   `json:"revoked"`
 }
 
-func isAuthorizedClient(clientsPath, clientID string) bool {
-	if clientID == "" {
-		return false
-	}
+func loadClientRecords(clientsPath string) ([]clientRecord, error) {
 	raw, err := os.ReadFile(clientsPath)
 	if err != nil {
-		return false
+		return nil, err
 	}
 	var recs []clientRecord
 	if err := json.Unmarshal(raw, &recs); err != nil {
+		return nil, err
+	}
+	return recs, nil
+}
+
+func validAuthToken(tok string) bool {
+	if len(tok) < 32 || len(tok) > 128 {
+		return false
+	}
+	for _, c := range []byte(tok) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// authorized reports whether clientID belongs to an active client and, when
+// the enrollment record carries a bound auth token hash, whether the presented
+// token matches it. Records created before token binding was introduced have
+// no hash and keep accepting their client ID so existing deployments do not
+// break during rollout.
+func authorized(clientsPath, clientID, presentedToken string) bool {
+	if clientID == "" || len(clientID) > 128 {
+		return false
+	}
+	recs, err := loadClientRecords(clientsPath)
+	if err != nil {
 		return false
 	}
 	for _, r := range recs {
-		if r.ClientID == clientID && !r.Revoked {
+		if subtle.ConstantTimeCompare([]byte(r.ClientID), []byte(clientID)) != 1 {
+			continue
+		}
+		if r.Revoked {
+			return false
+		}
+		want := strings.ToLower(strings.TrimSpace(r.AuthTokenSHA256))
+		if want == "" {
 			return true
 		}
+		if !validAuthToken(presentedToken) {
+			return false
+		}
+		sum := sha256.Sum256([]byte(presentedToken))
+		return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(want)) == 1
 	}
 	return false
 }
 
 type rawTunnelGetter func() (*servervpn.RawServer, error)
 
-func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter) {
+func peerMatches(expectedPeerID, peerID string) bool {
+	if expectedPeerID == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(expectedPeerID), []byte(peerID)) == 1
+}
+
+func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(c)
@@ -81,22 +133,56 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 		handleRawTunnelConn(c, br, parts, expectedPeerID, clientsPath, getRaw)
 		return
 	}
-	if len(parts) != 4 || parts[0] != "UPN1" {
+	if parts[0] != "UPN1" || (len(parts) != 4 && len(parts) != 5) {
 		_, _ = c.Write([]byte("ERR invalid_header\n"))
 		return
 	}
 	peerID, clientID, target := parts[1], parts[2], parts[3]
-	if expectedPeerID != "" && peerID != expectedPeerID {
+	authToken := ""
+	if len(parts) == 5 {
+		authToken = parts[4]
+	}
+	if !peerMatches(expectedPeerID, peerID) {
 		_, _ = c.Write([]byte("ERR invalid_peer\n"))
 		return
 	}
-	if !isAuthorizedClient(clientsPath, clientID) {
+	if !authorized(clientsPath, clientID, authToken) {
 		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
 		return
 	}
 
+	// Reserved target: confirm an authenticated session without dialing any
+	// destination. Used by the client to verify the tunnel control path.
+	if target == "-" {
+		_, _ = c.Write([]byte("OK\n"))
+		return
+	}
+
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		_, _ = c.Write([]byte("ERR invalid_target\n"))
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || host == "" {
+		_, _ = c.Write([]byte("ERR invalid_target\n"))
+		return
+	}
+
+	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), netpolicy.ResolveTimeout)
+	addr, err := policy.ResolveAllowed(resolveCtx, host)
+	cancelResolve()
+	if err != nil {
+		if errors.Is(err, netpolicy.ErrDestinationDenied) {
+			_, _ = c.Write([]byte("ERR destination_denied\n"))
+		} else {
+			_, _ = c.Write([]byte("ERR dial_failed\n"))
+		}
+		return
+	}
+
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	remote, err := dialer.Dial("tcp", target)
+	remote, err := dialer.Dial("tcp", net.JoinHostPort(addr.String(), portStr))
 	if err != nil {
 		_, _ = c.Write([]byte("ERR dial_failed\n"))
 		return
@@ -130,16 +216,20 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 // tunnel: the server assigns a VPN address, NATs client packets to the internet
 // and relays return traffic back over the same TCP stream.
 func handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, expectedPeerID, clientsPath string, getRaw rawTunnelGetter) {
-	if len(parts) != 3 {
+	if len(parts) != 3 && len(parts) != 4 {
 		_, _ = c.Write([]byte("ERR invalid_header\n"))
 		return
 	}
 	peerID, clientID := parts[1], parts[2]
-	if expectedPeerID != "" && peerID != expectedPeerID {
+	authToken := ""
+	if len(parts) == 4 {
+		authToken = parts[3]
+	}
+	if !peerMatches(expectedPeerID, peerID) {
 		_, _ = c.Write([]byte("ERR invalid_peer\n"))
 		return
 	}
-	if !isAuthorizedClient(clientsPath, clientID) {
+	if !authorized(clientsPath, clientID, authToken) {
 		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
 		return
 	}
@@ -179,10 +269,17 @@ func startServerListeners(cfgPath string) {
 	}
 	clientsPath := filepath.Join(filepath.Dir(cfgPath), "clients.json")
 
+	policy, perr := netpolicy.New(cfg.AllowPrivateTargets, cfg.AllowedTargetCIDRs)
+	if perr != nil {
+		log.Printf("warning: invalid egress policy in %s: %v; enforcing public-only destinations", cfgPath, perr)
+		policy = netpolicy.StrictPolicy()
+	}
+
 	vpnCfg := servervpn.Config{
 		Interface: "upn-srv0",
 		Subnet:    cfg.IPv4Subnet,
 		MTU:       int(cfg.MTU),
+		Policy:    policy,
 	}
 	if len(cfg.DNSResolvers) > 0 {
 		vpnCfg.DNS = cfg.DNSResolvers[0]
@@ -217,7 +314,7 @@ func startServerListeners(cfgPath string) {
 				if err != nil {
 					return
 				}
-				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath, getRaw)
+				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath, getRaw, policy)
 			}
 		}()
 	}
@@ -255,31 +352,13 @@ func startServerListeners(cfgPath string) {
 	}
 }
 
-func loadOrCreateToken(tokenPath string) (string, error) {
-	if b, err := os.ReadFile(tokenPath); err == nil && len(b) >= 64 {
-		return string(b[:64]), nil
-	}
-	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
-		return "", err
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	tok := hex.EncodeToString(raw)
-	if err := os.WriteFile(tokenPath, []byte(tok), 0o600); err != nil {
-		return "", err
-	}
-	return tok, nil
-}
-
 func main() {
 	socketPath := flag.String("socket", ipc.DefaultSocketPath(), "IPC socket or named pipe path")
 	tokenPath := flag.String("token-file", ipc.DefaultTokenPath(), "IPC authentication token file")
 	serverConfigPath := flag.String("server-config", "", "Optional path to UPN server.json for server listener mode")
 	flag.Parse()
 
-	tok, err := loadOrCreateToken(*tokenPath)
+	tok, err := ipc.LoadOrCreateToken(*tokenPath)
 	if err != nil {
 		log.Fatalf("failed to initialize IPC token: %v", err)
 	}

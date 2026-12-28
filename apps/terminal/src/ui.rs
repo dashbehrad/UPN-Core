@@ -76,7 +76,10 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
                 Line::from(format!("Endpoint: {}", cfg.public_endpoint)),
                 Line::from(format!("Transports: {:?}", cfg.transports)),
                 Line::from(format!("Registered Clients: {}", app.server_clients.len())),
-                Line::from(format!("VPN Subnet: {} | MTU: {}", cfg.ipv4_subnet, cfg.mtu)),
+                Line::from(format!(
+                    "VPN Subnet: {} | MTU: {}",
+                    cfg.ipv4_subnet, cfg.mtu
+                )),
             ];
             let p = Paragraph::new(lines).block(
                 Block::default()
@@ -114,16 +117,43 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     let lines = vec![
         Line::from(vec![
             Span::raw("Status: "),
-            Span::styled(format!("{:?}", app.status.state), Style::default().fg(st_color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{:?}", app.status.state),
+                Style::default().fg(st_color).add_modifier(Modifier::BOLD),
+            ),
         ]),
-        Line::from(format!("{}: {}", loc.t("home.selected_profile"), active_name)),
+        Line::from(format!(
+            "{}: {}",
+            loc.t("home.selected_profile"),
+            active_name
+        )),
         Line::from(format!("{}: {}", loc.t("home.mode"), mode_str)),
-        Line::from(format!("{}: {}", loc.t("home.transport"), app.status.active_transport)),
+        Line::from(format!(
+            "{}: {}",
+            loc.t("home.transport"),
+            app.status.active_transport
+        )),
         Line::from(format!("{}: {}", loc.t("home.ping"), ping)),
-        Line::from(format!("{}: {} KB/s", loc.t("home.download"), app.metrics.download_bps / 1024)),
-        Line::from(format!("{}: {} KB/s", loc.t("home.upload"), app.metrics.upload_bps / 1024)),
-        Line::from(format!("{}: {} s", loc.t("home.duration"), app.metrics.session_duration_secs)),
-        Line::from(format!("{}: {}", loc.t("settings.dns_effective"), app.dns.effective.primary_v4)),
+        Line::from(format!(
+            "{}: {} KB/s",
+            loc.t("home.download"),
+            app.metrics.download_bps / 1024
+        )),
+        Line::from(format!(
+            "{}: {} KB/s",
+            loc.t("home.upload"),
+            app.metrics.upload_bps / 1024
+        )),
+        Line::from(format!(
+            "{}: {} s",
+            loc.t("home.duration"),
+            app.metrics.session_duration_secs
+        )),
+        Line::from(format!(
+            "{}: {}",
+            loc.t("settings.dns_effective"),
+            app.dns.effective.primary_v4
+        )),
     ];
 
     let p = Paragraph::new(lines).block(
@@ -136,15 +166,21 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 
 fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     if app.input_mode == InputMode::ImportUri {
-        let p = Paragraph::new(format!("upn://v1/... > {}", app.uri_buf))
-            .block(Block::default().borders(Borders::ALL).title(loc.t("action.import")));
+        let p = Paragraph::new(format!("upn://v1/... > {}", app.uri_buf)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(loc.t("action.import")),
+        );
         f.render_widget(p, area);
         return;
     }
     if app.input_mode == InputMode::ImportPassword {
         let masked = "*".repeat(app.pass_buf.len());
-        let p = Paragraph::new(format!("{}: {}", loc.t("configs.password_prompt"), masked))
-            .block(Block::default().borders(Borders::ALL).title(loc.t("action.import")));
+        let p = Paragraph::new(format!("{}: {}", loc.t("configs.password_prompt"), masked)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(loc.t("action.import")),
+        );
         f.render_widget(p, area);
         return;
     }
@@ -155,12 +191,16 @@ fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         .enumerate()
         .map(|(idx, p)| {
             let marker = if p.active { "*" } else { " " };
-            let cursor = if idx == app.selected_profile_idx { ">" } else { " " };
+            let cursor = if idx == app.selected_profile_idx {
+                ">"
+            } else {
+                " "
+            };
             ListItem::new(format!(
                 "{cursor} [{marker}] {} | {} | sha256:{}",
                 p.profile_name,
                 p.server_endpoints.first().cloned().unwrap_or_default(),
-                &p.fingerprint_sha256.chars().take(12).collect::<String>()
+                p.fingerprint_sha256.chars().take(12).collect::<String>()
             ))
         })
         .collect();
@@ -175,9 +215,18 @@ fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 
 fn draw_settings(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     let lines = vec![
-        Line::from(format!("{}: {}", loc.t("settings.language"), app.lang.display_name())),
+        Line::from(format!(
+            "{}: {}",
+            loc.t("settings.language"),
+            app.lang.display_name()
+        )),
         Line::from(format!("{}: {:?}", loc.t("settings.mode"), app.status.mode)),
-        Line::from(format!("{}: {} / {}", loc.t("settings.dns_effective"), app.dns.effective.primary_v4, app.dns.effective.secondary_v4)),
+        Line::from(format!(
+            "{}: {} / {}",
+            loc.t("settings.dns_effective"),
+            app.dns.effective.primary_v4,
+            app.dns.effective.secondary_v4
+        )),
         Line::from("Press M to switch mode (System Proxy / TUN)."),
     ];
     let p = Paragraph::new(lines).block(
@@ -194,7 +243,10 @@ fn draw_diagnostics(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         .iter()
         .map(|d| {
             let badge = if d.passed { "PASS" } else { "FAIL" };
-            ListItem::new(format!("[{badge}] {} — {} ({} ms)", d.name, d.detail, d.latency_ms))
+            ListItem::new(format!(
+                "[{badge}] {} — {} ({} ms)",
+                d.name, d.detail, d.latency_ms
+            ))
         })
         .collect();
     let list = List::new(items).block(

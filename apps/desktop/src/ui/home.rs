@@ -20,6 +20,7 @@ fn kv_row<'a, Message: 'a>(label: &'a str, value: String) -> Element<'a, Message
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
     status: &'a StatusSnapshot,
@@ -106,7 +107,9 @@ pub fn view<'a, Message: Clone + 'a>(
             .unwrap_or_else(|| loc.t("home.unavailable").to_string());
         container(
             column![
-                text(loc.t("home.selected_profile")).size(14).color(TEXT_MUTED),
+                text(loc.t("home.selected_profile"))
+                    .size(14)
+                    .color(TEXT_MUTED),
                 text(&p.profile_name).size(18).color(TEXT_PRIMARY),
                 Space::with_height(4),
                 kv_row(loc.t("home.endpoint"), ep),
@@ -119,7 +122,9 @@ pub fn view<'a, Message: Clone + 'a>(
     } else {
         container(
             column![
-                text(loc.t("home.selected_profile")).size(14).color(TEXT_MUTED),
+                text(loc.t("home.selected_profile"))
+                    .size(14)
+                    .color(TEXT_MUTED),
                 text(loc.t("home.no_profile")).size(16).color(TEXT_PRIMARY),
                 Space::with_height(6),
                 button(text(loc.t("nav.configs")).size(14))
@@ -164,7 +169,9 @@ pub fn view<'a, Message: Clone + 'a>(
     .padding(20)
     .style(card_style);
 
-    let details_row = row![profile_card, metrics_card].spacing(16).width(Length::Fill);
+    let details_row = row![profile_card, metrics_card]
+        .spacing(16)
+        .width(Length::Fill);
 
     let mut content = column![hero, details_row].spacing(16).width(Length::Fill);
     if !status.last_error.is_empty() {

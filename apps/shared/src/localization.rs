@@ -1,15 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Language {
     #[serde(rename = "en-US")]
+    #[default]
     EnUs,
-}
-
-impl Default for Language {
-    fn default() -> Self {
-        Self::EnUs
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

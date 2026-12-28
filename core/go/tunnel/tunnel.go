@@ -11,6 +11,10 @@ var (
 	ErrDriverMissing    = errors.New("wintun driver not found")
 	ErrPermissionDenied = errors.New("administrator or root privileges required for TUN mode")
 	ErrInitFailed       = errors.New("TUN initialization failed")
+	// ErrNotImplemented is returned because no adapter, route table, or packet
+	// path is currently created for TUN mode. Reporting Connected for it would
+	// be a simulated state.
+	ErrNotImplemented = errors.New("TUN mode is not implemented in this build; use System Proxy mode")
 )
 
 type Status struct {
@@ -74,12 +78,7 @@ func (m *Manager) PrepareAndActivate(ipv4CIDR, ipv6CIDR string, mtu uint16, kill
 	if !m.status.WintunAvailable {
 		return ErrDriverMissing
 	}
-	m.status.Active = true
-	m.status.IPv4CIDR = ipv4CIDR
-	m.status.IPv6CIDR = ipv6CIDR
-	m.status.MTU = mtu
-	m.status.KillSwitch = killSwitch
-	return nil
+	return ErrNotImplemented
 }
 
 func (m *Manager) Deactivate() {

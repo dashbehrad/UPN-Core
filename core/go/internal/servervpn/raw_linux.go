@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -18,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/upn-network/upn/core/go/internal/netpolicy"
 )
 
 const (
@@ -33,6 +36,9 @@ type Config struct {
 	Subnet    string
 	MTU       int
 	DNS       string
+	// Policy limits which destinations client packets may reach. The zero
+	// value permits public internet destinations only.
+	Policy netpolicy.Policy
 }
 
 type tunDevice interface {
@@ -45,6 +51,7 @@ type tunDevice interface {
 // internet. Each connected client is identified by its assigned IPv4 address.
 type RawServer struct {
 	cfg      Config
+	policy   netpolicy.Policy
 	tun      tunDevice
 	tunMu    sync.Mutex
 	gateway  [4]byte
@@ -106,6 +113,7 @@ func New(cfg Config) (*RawServer, error) {
 	}
 	s := &RawServer{
 		cfg:      cfg,
+		policy:   cfg.Policy,
 		tun:      tun,
 		prefix:   ones,
 		poolFrom: poolFrom,
@@ -321,7 +329,7 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 		if _, err := io.ReadFull(br, pkt); err != nil {
 			return
 		}
-		if pkt[0]>>4 != 4 {
+		if !s.acceptsClientPacket(pkt, ip) {
 			continue
 		}
 		s.tunMu.Lock()
@@ -331,6 +339,22 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 			return
 		}
 	}
+}
+
+// acceptsClientPacket enforces source-address validation (a client may only
+// send packets from the address it was assigned) and the egress destination
+// policy before a packet reaches the shared TUN device.
+func (s *RawServer) acceptsClientPacket(pkt []byte, assigned [4]byte) bool {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return false
+	}
+	var src, dst [4]byte
+	copy(src[:], pkt[12:16])
+	copy(dst[:], pkt[16:20])
+	if src != assigned {
+		return false
+	}
+	return s.policy.AllowsAddr(netip.AddrFrom4(dst))
 }
 
 func (s *RawServer) Info() (int, string) {

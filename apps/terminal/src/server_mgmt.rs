@@ -9,6 +9,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use upn_shared::configuration::export_to_uri;
 use upn_shared::models::{
     CanonicalProfile, ClientCredentials, DnsConfig, ProfileMetadata, RoutingPolicy, VpnAddresses,
@@ -48,6 +49,10 @@ pub struct ClientRecord {
     pub client_id: String,
     pub name: String,
     pub public_key: String,
+    /// SHA-256 (hex) of the client's enrollment auth token. When present, upnd
+    /// requires the client to present the matching token in its tunnel header.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_token_sha256: String,
     pub ipv4_cidr: String,
     pub ipv6_cidr: String,
     pub issued_at: i64,
@@ -128,7 +133,10 @@ pub fn prompt_hidden_password(label: &str) -> io::Result<String> {
 
 fn detect_default_interface() -> String {
     if let Ok(out) = Command::new("sh")
-        .args(["-c", "ip route show default 2>/dev/null | awk '{print $5; exit}'"])
+        .args([
+            "-c",
+            "ip route show default 2>/dev/null | awk '{print $5; exit}'",
+        ])
         .output()
     {
         let iface = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -246,8 +254,11 @@ pub fn run_install_wizard() -> Result<(), String> {
     };
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(SERVER_CONFIG_PATH, json).map_err(|e| e.to_string())?;
-    fs::write(FIREWALL_LOG_PATH, serde_json::to_string(&used_ports).unwrap())
-        .map_err(|e| e.to_string())?;
+    fs::write(
+        FIREWALL_LOG_PATH,
+        serde_json::to_string(&used_ports).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
 
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
     let _ = Command::new("systemctl")
@@ -256,10 +267,9 @@ pub fn run_install_wizard() -> Result<(), String> {
 
     // Step 3/3: Initial Client Profile
     println!("\nStep 3/3 - Generating initial client configuration...");
-    let client_name =
-        prompt("Client name", Some("client-1")).map_err(|e| e.to_string())?;
-    let password = prompt_hidden_password("Export password for client config")
-        .map_err(|e| e.to_string())?;
+    let client_name = prompt("Client name", Some("client-1")).map_err(|e| e.to_string())?;
+    let password =
+        prompt_hidden_password("Export password for client config").map_err(|e| e.to_string())?;
     let uri = create_and_register_client(&cfg, &client_name, &password)?;
     let out_file = format!("{client_name}.upn");
     fs::write(&out_file, &uri).map_err(|e| e.to_string())?;
@@ -268,7 +278,11 @@ pub fn run_install_wizard() -> Result<(), String> {
     Ok(())
 }
 
-pub fn create_and_register_client(cfg: &ServerConfig, name: &str, password: &str) -> Result<String, String> {
+pub fn create_and_register_client(
+    cfg: &ServerConfig,
+    name: &str,
+    password: &str,
+) -> Result<String, String> {
     let mut clients: Vec<ClientRecord> = if Path::new(CLIENTS_DB_PATH).exists() {
         let raw = fs::read_to_string(CLIENTS_DB_PATH).map_err(|e| e.to_string())?;
         serde_json::from_str(&raw).unwrap_or_default()
@@ -281,12 +295,20 @@ pub fn create_and_register_client(cfg: &ServerConfig, name: &str, password: &str
     let mut tok_bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut tok_bytes);
     let auth_token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let auth_token_sha256: String = Sha256::digest(auth_token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
 
     let rec = ClientRecord {
         client_id: client_id.clone(),
         name: name.to_string(),
         public_key: format!("pk-{client_id}"),
+        auth_token_sha256,
         ipv4_cidr: format!("10.88.0.{idx}/24"),
         ipv6_cidr: format!("fd88::{idx}/64"),
         issued_at: now,
@@ -294,7 +316,11 @@ pub fn create_and_register_client(cfg: &ServerConfig, name: &str, password: &str
         revoked: false,
     };
     clients.push(rec.clone());
-    fs::write(CLIENTS_DB_PATH, serde_json::to_string_pretty(&clients).unwrap()).map_err(|e| e.to_string())?;
+    fs::write(
+        CLIENTS_DB_PATH,
+        serde_json::to_string_pretty(&clients).unwrap(),
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut endpoints = Vec::new();
     if let Some(p) = cfg.quic_port {
@@ -313,7 +339,11 @@ pub fn create_and_register_client(cfg: &ServerConfig, name: &str, password: &str
         },
         dns_defaults: DnsConfig {
             mode: "custom".into(),
-            primary_v4: cfg.dns_resolvers.first().cloned().unwrap_or_else(|| "1.1.1.1".into()),
+            primary_v4: cfg
+                .dns_resolvers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "1.1.1.1".into()),
             secondary_v4: cfg.dns_resolvers.get(1).cloned().unwrap_or_default(),
             primary_v6: String::new(),
             secondary_v6: String::new(),
@@ -352,7 +382,10 @@ fn unsafe_euid() -> u32 {
     {
         let out = Command::new("id").arg("-u").output();
         if let Ok(o) = out {
-            return String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(1000);
+            return String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(1000);
         }
         1000
     }
@@ -364,7 +397,39 @@ fn unsafe_euid() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_ubuntu_or_debian;
+    use super::{validate_ubuntu_or_debian, ClientRecord};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn auth_token_hash_matches_go_server_expectation() {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let digest: String = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            "34c26e154bab5ff544f29f8747a691d0fedd3b8a51655f27d0f585b1b2753970"
+        );
+    }
+
+    #[test]
+    fn legacy_client_record_without_token_hash_deserializes() {
+        let legacy = r#"[{
+            "client_id": "c1",
+            "name": "client-1",
+            "public_key": "pk-c1",
+            "ipv4_cidr": "10.88.0.2/24",
+            "ipv6_cidr": "fd88::2/64",
+            "issued_at": 1,
+            "expires_at": 0,
+            "revoked": false
+        }]"#;
+        let records: Vec<ClientRecord> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].auth_token_sha256.is_empty());
+    }
 
     #[test]
     fn rejects_unsupported_os() {

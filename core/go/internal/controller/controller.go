@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"runtime"
 	"sync"
 	"time"
@@ -34,6 +35,10 @@ const (
 	ModeTUN         ConnectionMode = "tun"
 )
 
+// transportUPN1TCP is the transport actually used by the working data plane:
+// the local proxy speaks UPN1 over a plain TCP connection to the server.
+const transportUPN1TCP = "upn1_tcp"
+
 type StatusSnapshot struct {
 	State            ConnectionState `json:"state"`
 	ActiveProfileID  string          `json:"active_profile_id"`
@@ -43,6 +48,7 @@ type StatusSnapshot struct {
 	SessionStartedAt int64           `json:"session_started_at"`
 	LocalProxyAddr   string          `json:"local_proxy_addr"`
 	LastError        string          `json:"last_error"`
+	SessionVerified  bool            `json:"session_verified"`
 }
 
 type MetricsSnapshot struct {
@@ -77,11 +83,17 @@ type Controller struct {
 	sessionStartedAt int64
 	lastError        string
 	lastRTTMs        *int64
+	sessionVerified  bool
 	lastRxBytes      uint64
 	lastTxBytes      uint64
 	lastSampleTime   time.Time
 
+	// connectGen invalidates an in-flight connection attempt whenever the
+	// attempt is cancelled or superseded. Every side effect of performConnect
+	// is guarded by stillConnecting(gen).
+	connectGen    uint64
 	connectCancel context.CancelFunc
+	connectDone   chan struct{}
 
 	profiles *profile.Store
 	dns      *dns.Manager
@@ -93,6 +105,9 @@ type Controller struct {
 }
 
 func NewController() *Controller {
+	if err := sysproxy.RecoverIfNeeded(); err != nil {
+		log.Printf("sysproxy recovery: %v", err)
+	}
 	return &Controller{
 		state:    StateDisconnected,
 		mode:     ModeSystemProxy,
@@ -146,6 +161,7 @@ func (c *Controller) Status() StatusSnapshot {
 		SessionStartedAt: c.sessionStartedAt,
 		LocalProxyAddr:   c.proxy.Addr(),
 		LastError:        c.lastError,
+		SessionVerified:  c.sessionVerified,
 	}
 }
 
@@ -167,26 +183,45 @@ func (c *Controller) Connect(profileID string) error {
 		return errors.New("no active profile selected")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	c.connectGen++
+	gen := c.connectGen
+	done := make(chan struct{})
+	c.connectDone = done
 	c.connectCancel = cancel
 	c.state = StateConnecting
 	c.lastError = ""
+	c.sessionVerified = false
+	c.activeTransport = ""
+	c.exitNode = ""
 	mode := c.mode
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
-	go c.performConnect(ctx, activeProfile, mode)
+	go c.performConnect(ctx, gen, done, activeProfile, mode)
 	return nil
 }
 
-func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfile, mode ConnectionMode) {
-	// 1. Verify at least one server endpoint is actually reachable (no simulated success).
+// stillConnecting reports whether gen is still the live connection attempt.
+func (c *Controller) stillConnecting(gen uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.connectGen == gen && c.state == StateConnecting
+}
+
+func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode) {
+	defer close(done)
+
+	if ctx.Err() != nil || !c.stillConnecting(gen) {
+		return
+	}
+
+	// 1. Endpoint reachability (separate from session authentication).
 	var chosenEndpoint string
 	var rtt time.Duration
 	var probeErr error
 	for _, ep := range p.ServerEndpoints {
-		if ctx.Err() != nil {
-			c.failConnect("connection cancelled")
+		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
 		}
 		d, err := transport.ProbeEndpoint(ctx, ep)
@@ -203,30 +238,63 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 		if probeErr != nil {
 			msg = fmt.Sprintf("server unreachable: %v", probeErr)
 		}
-		c.failConnect(msg)
+		c.failConnect(gen, msg)
+		return
+	}
+	if ctx.Err() != nil || !c.stillConnecting(gen) {
 		return
 	}
 
-	// 2. Activate data plane for the chosen mode.
+	// 2. Activate the data plane for the chosen mode.
+	verified := false
 	if mode == ModeTUN {
 		if err := c.tun.PrepareAndActivate(p.VPNAddresses.IPv4CIDR, p.VPNAddresses.IPv6CIDR, p.MTU, true); err != nil {
-			c.failConnect(err.Error())
+			c.failConnect(gen, err.Error())
 			return
 		}
 	} else {
-		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID)
+		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
-			c.failConnect(err.Error())
+			c.failConnect(gen, err.Error())
+			return
+		}
+		if ctx.Err() != nil || !c.stillConnecting(gen) {
+			return
+		}
+
+		// 3. Authenticate the tunnel session. This is independent from the
+		// endpoint probe: an open port is not an authenticated peer.
+		sessionRTT, verifyErr := transport.VerifySession(ctx, chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken)
+		switch {
+		case verifyErr == nil:
+			verified = true
+			rtt = sessionRTT
+		case errors.Is(verifyErr, transport.ErrLegacyServer):
+			log.Printf("upnd client: server %s does not support session verification; continuing with legacy handshake", chosenEndpoint)
+		case ctx.Err() != nil || !c.stillConnecting(gen):
+			return
+		case errors.Is(verifyErr, transport.ErrHandshakeRejected):
+			c.failConnect(gen, "server rejected client credentials")
+			return
+		default:
+			c.failConnect(gen, verifyErr.Error())
+			return
+		}
+		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
 		}
 		if err := sysproxy.Enable(proxyAddr); err != nil {
-			c.failConnect(fmt.Sprintf("failed to set system proxy: %v", err))
+			c.failConnect(gen, fmt.Sprintf("failed to set system proxy: %v", err))
 			return
 		}
 	}
 
-	// 3. Apply DNS safely.
+	if ctx.Err() != nil || !c.stillConnecting(gen) {
+		return
+	}
+
+	// 4. Apply DNS safely.
 	c.dns.ApplyForSession(dns.Config{
 		Mode:        p.DNSDefaults.Mode,
 		PrimaryV4:   p.DNSDefaults.PrimaryV4,
@@ -235,14 +303,22 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 		SecondaryV6: p.DNSDefaults.SecondaryV6,
 	})
 
-	// 4. Transition to Connected only after data plane is verified operational.
+	// 5. Transition to Connected only after the data plane is operational.
 	now := time.Now().Unix()
 	rttMs := rtt.Milliseconds()
 	c.profiles.MarkConnected(p.ProfileID, now)
 
 	c.mu.Lock()
+	if c.connectGen != gen || c.state != StateConnecting {
+		c.mu.Unlock()
+		return
+	}
 	c.state = StateConnected
-	c.activeTransport = p.AllowedTransports[0]
+	if mode == ModeTUN {
+		c.activeTransport = "tun"
+	} else {
+		c.activeTransport = transportUPN1TCP
+	}
 	if p.ExitNodeAllowed {
 		c.exitNode = chosenEndpoint
 	} else {
@@ -250,59 +326,82 @@ func (c *Controller) performConnect(ctx context.Context, p config.CanonicalProfi
 	}
 	c.sessionStartedAt = now
 	c.lastRTTMs = &rttMs
+	c.sessionVerified = verified
 	c.lastSampleTime = time.Now()
 	c.connectCancel = nil
+	c.connectDone = nil
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 }
 
-func (c *Controller) failConnect(reason string) {
-	_ = sysproxy.Disable()
+func (c *Controller) failConnect(gen uint64, reason string) {
+	c.mu.Lock()
+	if c.connectGen != gen || c.state != StateConnecting {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	// Tear down any partial activation from this attempt.
+	if err := sysproxy.Disable(); err != nil {
+		log.Printf("sysproxy restore: %v", err)
+	}
 	_ = c.proxy.Stop()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
 	c.mu.Lock()
+	if c.connectGen != gen || c.state != StateConnecting {
+		c.mu.Unlock()
+		return
+	}
 	c.state = StateError
 	c.lastError = reason
 	c.activeTransport = ""
 	c.exitNode = ""
 	c.sessionStartedAt = 0
+	c.sessionVerified = false
 	c.connectCancel = nil
+	c.connectDone = nil
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 }
 
-func (c *Controller) CancelConnect() error {
-	c.mu.Lock()
-	if c.state != StateConnecting && c.state != StateReconnecting {
-		c.mu.Unlock()
-		return errors.New("no active connection attempt to cancel")
-	}
-	cancel := c.connectCancel
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	return nil
-}
-
+// Disconnect safely cancels any in-flight attempt, waits for it to stop, then
+// tears down the data plane. It is safe to call from any state.
 func (c *Controller) Disconnect() error {
 	c.mu.Lock()
 	if c.state == StateDisconnected {
 		c.mu.Unlock()
 		return nil
 	}
-	if c.connectCancel != nil {
-		c.connectCancel()
-	}
+	wasConnecting := c.state == StateConnecting || c.state == StateReconnecting
+	c.connectGen++
+	cancel := c.connectCancel
+	c.connectCancel = nil
+	done := c.connectDone
 	c.state = StateDisconnecting
 	c.mu.Unlock()
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
-	_ = sysproxy.Disable()
+	if cancel != nil {
+		cancel()
+	}
+	if wasConnecting && done != nil {
+		select {
+		case <-done:
+		case <-time.After(12 * time.Second):
+			log.Printf("upnd: timed out waiting for connection attempt to stop")
+		}
+	}
+
+	var cleanupErr string
+	if err := sysproxy.Disable(); err != nil {
+		cleanupErr = err.Error()
+		log.Printf("sysproxy restore: %v", err)
+	}
 	_ = c.proxy.Stop()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
@@ -312,57 +411,46 @@ func (c *Controller) Disconnect() error {
 	c.activeTransport = ""
 	c.exitNode = ""
 	c.sessionStartedAt = 0
+	c.sessionVerified = false
 	c.lastRTTMs = nil
-	c.lastError = ""
+	c.connectDone = nil
+	c.lastError = cleanupErr
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 	return nil
 }
 
-// SetMode performs the 7-step safe transition with rollback on failure.
+func (c *Controller) CancelConnect() error {
+	c.mu.RLock()
+	state := c.state
+	c.mu.RUnlock()
+	if state != StateConnecting && state != StateReconnecting {
+		return errors.New("no active connection attempt to cancel")
+	}
+	return c.Disconnect()
+}
+
+// SetMode validates the requested mode before changing it. Switching while
+// connected requires a reconnect so the previous data plane is fully torn down.
 func (c *Controller) SetMode(target ConnectionMode) error {
 	if target != ModeSystemProxy && target != ModeTUN {
 		return fmt.Errorf("invalid mode %q", target)
 	}
-	c.mu.Lock()
-	prevMode := c.mode
-	connected := c.state == StateConnected
-	c.mu.Unlock()
-
-	if prevMode == target {
-		return nil
-	}
-	if !connected {
-		c.mu.Lock()
-		c.mode = target
-		c.mu.Unlock()
-		c.emit(Event{Type: "state_changed", Payload: c.Status()})
-		return nil
-	}
-
-	p, ok := c.profiles.GetActive()
-	if !ok {
-		return errors.New("no active profile")
-	}
-
-	// Prepare & activate new mode before tearing down old mode; roll back on error.
 	if target == ModeTUN {
-		if err := c.tun.PrepareAndActivate(p.VPNAddresses.IPv4CIDR, p.VPNAddresses.IPv6CIDR, p.MTU, true); err != nil {
-			return fmt.Errorf("mode switch rolled back: %w", err)
-		}
-		_ = c.proxy.Stop()
-	} else {
-		if _, err := c.proxy.Start("127.0.0.1:0"); err != nil {
-			return fmt.Errorf("mode switch rolled back: %w", err)
-		}
-		c.tun.Deactivate()
+		return tunnel.ErrNotImplemented
 	}
-
 	c.mu.Lock()
+	if c.state == StateConnecting || c.state == StateConnected || c.state == StateDisconnecting {
+		c.mu.Unlock()
+		return fmt.Errorf("cannot change connection mode while %s; disconnect first", c.state)
+	}
+	changed := c.mode != target
 	c.mode = target
 	c.mu.Unlock()
-	c.emit(Event{Type: "state_changed", Payload: c.Status()})
+	if changed {
+		c.emit(Event{Type: "state_changed", Payload: c.Status()})
+	}
 	return nil
 }
 
@@ -428,8 +516,8 @@ func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 	tunSt := c.tun.Status()
 	checks = append(checks, DiagnosticCheck{
 		Name:   "tun_readiness",
-		Passed: tunSt.WintunAvailable && tunSt.IsAdmin,
-		Detail: fmt.Sprintf("driver=%v privileged=%v", tunSt.WintunAvailable, tunSt.IsAdmin),
+		Passed: false,
+		Detail: fmt.Sprintf("TUN mode not implemented in this build (driver=%v privileged=%v)", tunSt.WintunAvailable, tunSt.IsAdmin),
 	})
 
 	if p, ok := c.profiles.GetActive(); ok && len(p.ServerEndpoints) > 0 {
