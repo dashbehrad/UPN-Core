@@ -105,6 +105,10 @@ func (c *Conn) Close() error {
 func (c *Conn) LocalAddr() net.Addr  { return c.ws.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.ws.RemoteAddr() }
 
+// UnderlyingConn returns the wrapped transport connection so callers can send
+// out-of-band TCP urgency notifications between WebSocket frames.
+func (c *Conn) UnderlyingConn() net.Conn { return c.ws.UnderlyingConn() }
+
 func (c *Conn) SetDeadline(t time.Time) error {
 	if err := c.ws.SetReadDeadline(t); err != nil {
 		return err

@@ -9,6 +9,7 @@
 ## Features
 
 - **Go Core Daemon (`upnd`)**: Manages network transport (`quic`, `tcp_tls`, `ws_tls`, `relay`), TCP and WebSocket tunnel transports selectable from the desktop and Android clients, tunneling (`system_proxy` and `tun` modes), DNS configuration, encrypted profile storage, and real-time metrics/diagnostics.
+- **DPI evasion (OOB injection)**: The desktop/CLI core relay and the Android VPN tunnel split the first TLS ClientHello at the SNI host name and inject a TCP urgent (`MSG_OOB` / `sendUrgentData`) byte between the fragments so SNI-based DPI desynchronises while the server receives an intact stream — the OOB technique popularised by [Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows).
 - **Desktop GUI (`apps/desktop`)**: Cross-platform desktop client built in Rust with `iced` (English default).
 - **CLI & TUI (`apps/terminal`)**: Full-featured command-line interface and interactive terminal UI (`ratatui`) for client connections, diagnostics, and Ubuntu/Debian server administration.
 - **Encrypted Configuration Protocol (`upn://v1/`)**: Password-protected configuration envelopes using **Argon2id** key derivation, **XChaCha20-Poly1305** AEAD encryption with bound AAD, and deterministic **SHA-256** canonical payload fingerprints.

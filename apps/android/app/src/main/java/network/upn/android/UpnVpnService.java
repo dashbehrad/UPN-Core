@@ -560,9 +560,29 @@ public class UpnVpnService extends VpnService {
                     frame[0] = (byte) ((n >> 8) & 0xff);
                     frame[1] = (byte) (n & 0xff);
                     System.arraycopy(buf, 0, frame, 2, n);
-                    synchronized (writeLock) {
-                        out.write(frame, 0, n + 2);
-                        out.flush();
+                    int oobCut = DpiOob.clientHelloSplitOffset(buf, n);
+                    boolean oobInjected = false;
+                    Socket tunnelSocket = socket;
+                    if (oobCut > 0 && tunnelSocket != null) {
+                        int frameCut = oobCut + 2;
+                        if (frameCut > 2 && frameCut < n + 2) {
+                            synchronized (writeLock) {
+                                out.write(frame, 0, frameCut);
+                                try {
+                                    tunnelSocket.sendUrgentData(0x41 + (n % 26));
+                                    oobInjected = true;
+                                } catch (IOException ignored) {
+                                }
+                                out.write(frame, frameCut, n + 2 - frameCut);
+                                out.flush();
+                            }
+                        }
+                    }
+                    if (!oobInjected) {
+                        synchronized (writeLock) {
+                            out.write(frame, 0, n + 2);
+                            out.flush();
+                        }
                     }
                     txBytesAdd(n);
                 }

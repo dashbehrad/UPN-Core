@@ -400,7 +400,7 @@ func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
+		p.copyClientToUpstream(upstream, br)
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
