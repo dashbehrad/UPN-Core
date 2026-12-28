@@ -67,6 +67,10 @@ public class UpnVpnService extends VpnService {
     // carries IPv4, so this stops IPv6 traffic and IPv6 DNS from leaking out of
     // the physical network while the tunnel is connected.
     private static final String IPV6_SINK_ADDRESS = "fd00:7570:6e::2";
+    private static final byte[] IPV6_SINK_BYTES = {
+            (byte) 0xfd, 0x00, 0x75, 0x70, 0x00, 0x6e, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    };
     private static final int DNS_PROBE_TIMEOUT_MS = 2500;
     private static final String DNS_PROBE_HOST = "example.com";
 
@@ -85,6 +89,9 @@ public class UpnVpnService extends VpnService {
     private volatile String activeProfileId = "";
     private volatile OutputStream tunnelOut;
     private volatile String dpiVector = DpiOob.AUTO;
+    private volatile boolean firstTxLogged = false;
+    private volatile boolean firstRxLogged = false;
+    private volatile boolean ipv6FastFailLogged = false;
     private final Random dnsRandom = new Random();
     private Socket socket;
     private ParcelFileDescriptor tunPfd;
@@ -161,6 +168,9 @@ public class UpnVpnService extends VpnService {
 
         final String selectedTransport = new TransportPrefs(this).get();
         dpiVector = new DpiPrefs(this).get();
+        firstTxLogged = false;
+        firstRxLogged = false;
+        ipv6FastFailLogged = false;
         TunnelState.update(s -> {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
@@ -218,11 +228,13 @@ public class UpnVpnService extends VpnService {
                     sock.setReceiveBufferSize(256 * 1024);
                 } catch (Exception ignored) {
                 }
-                boolean protectedOk = protectSocket(sock);
+                boolean protectedBefore = protectSocket(sock);
                 sock.connect(address, 10000);
-                if (!protectedOk) {
-                    protectedOk = protectSocket(sock);
-                }
+                // Always protect after connect as well: on some Android builds
+                // protecting an unconnected socket is a no-op, and an
+                // unprotected tunnel socket would be routed into the VPN and
+                // loop once the interface is established.
+                boolean protectedOk = protectSocket(sock) || protectedBefore;
                 if (!protectedOk) {
                     throw new IOException("Could not protect the tunnel socket from the VPN.");
                 }
@@ -321,6 +333,8 @@ public class UpnVpnService extends VpnService {
             if (pfd == null) {
                 throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
             }
+            Log.i(TAG, "Handshake OK: ip=" + vpnIp + " mtu=" + mtu + " dns=" + effective.serversDisplay()
+                    + " transport=" + selectedTransport + " dpi=" + dpiVector);
             final long gen = generation;
             long myIfaceGen;
             synchronized (lock) {
@@ -502,6 +516,10 @@ public class UpnVpnService extends VpnService {
                         }
                         throw e;
                     }
+                    if (!firstRxLogged) {
+                        firstRxLogged = true;
+                        Log.i(TAG, "First packet received from server (" + len + " bytes)");
+                    }
                     rxBytesAdd(len);
                 }
                 if (!stopping && gen == generation) {
@@ -510,6 +528,11 @@ public class UpnVpnService extends VpnService {
             } catch (ErrnoException | IOException e) {
                 if (!stopping && gen == generation) {
                     failTunnel("Tunnel connection lost while receiving: " + safeMessage(e));
+                }
+            } catch (Throwable t) {
+                if (!stopping && gen == generation) {
+                    Log.e(TAG, "net reader crashed", t);
+                    failTunnel("Tunnel receive loop failed: " + t);
                 }
             }
         }, "upn-net-rx");
@@ -622,9 +645,15 @@ public class UpnVpnService extends VpnService {
                         }
                         throw e;
                     }
-                    if (n < 20 || ((buf[0] >> 4) & 0x0f) != 4) {
-                        // IPv6 (captured for leak protection) and malformed
-                        // packets are dropped; UPN2 carries IPv4 only.
+                    int ipVersion = (buf[0] >> 4) & 0x0f;
+                    if (ipVersion == 6) {
+                        // IPv6 is black-holed for leak protection, but rejecting
+                        // it silently makes apps hang on AAAA addresses. Send
+                        // ICMPv6 unreachable so they fall back to IPv4 at once.
+                        sendIcmpv6Unreachable(tunFd, buf, n);
+                        continue;
+                    }
+                    if (n < 20 || ipVersion != 4) {
                         continue;
                     }
                     OutputStream out = tunnelOut;
@@ -670,6 +699,10 @@ public class UpnVpnService extends VpnService {
                             out.flush();
                         }
                     }
+                    if (!firstTxLogged) {
+                        firstTxLogged = true;
+                        Log.i(TAG, "First IPv4 packet sent through tunnel (" + n + " bytes)");
+                    }
                     txBytesAdd(n);
                 }
                 if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
@@ -678,6 +711,11 @@ public class UpnVpnService extends VpnService {
             } catch (ErrnoException | IOException e) {
                 if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
                     failTunnel("Tunnel connection lost while sending: " + safeMessage(e));
+                }
+            } catch (Throwable t) {
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    Log.e(TAG, "tun reader crashed", t);
+                    failTunnel("Tunnel send loop failed: " + t);
                 }
             }
         }, "upn-tun-rx");
@@ -910,6 +948,92 @@ public class UpnVpnService extends VpnService {
         q[pos++] = 0x00;
         q[pos++] = 0x01; // QCLASS IN
         return q;
+    }
+
+    private final Object icmpv6Lock = new Object();
+    private long lastIcmpv6Ns = 0L;
+    private volatile long icmpv6Dropped = 0L;
+
+    /**
+     * Rejects an IPv6 packet captured by the black-hole route with an ICMPv6
+     * Destination Unreachable (no route) so the kernel fails the connection
+     * immediately and apps fall back to IPv4 instead of waiting for timeouts.
+     */
+    private void sendIcmpv6Unreachable(FileDescriptor fd, byte[] orig, int len) {
+        if (fd == null || len < 40 || ((orig[0] >> 4) & 0x0f) != 6) {
+            return;
+        }
+        byte srcFirst = orig[8];
+        boolean srcIsZero = true;
+        for (int i = 8; i < 24; i++) {
+            if (orig[i] != 0) {
+                srcIsZero = false;
+                break;
+            }
+        }
+        if (srcIsZero || (srcFirst & 0xff) == 0xff) {
+            return;
+        }
+        synchronized (icmpv6Lock) {
+            long now = System.nanoTime();
+            if (now - lastIcmpv6Ns < 5_000_000L) {
+                icmpv6Dropped++;
+                return;
+            }
+            lastIcmpv6Ns = now;
+        }
+        int embedded = Math.min(len, 1232);
+        int icmpLen = 8 + embedded;
+        byte[] pkt = new byte[40 + icmpLen];
+        pkt[0] = 0x60;
+        pkt[4] = (byte) ((icmpLen >> 8) & 0xff);
+        pkt[5] = (byte) (icmpLen & 0xff);
+        pkt[6] = 58; // ICMPv6
+        pkt[7] = 64;
+        System.arraycopy(IPV6_SINK_BYTES, 0, pkt, 8, 16);
+        System.arraycopy(orig, 8, pkt, 24, 16);
+        int icmp = 40;
+        pkt[icmp] = 1; // Destination Unreachable
+        pkt[icmp + 1] = 0; // No route to destination
+        System.arraycopy(orig, 0, pkt, icmp + 8, embedded);
+        int sum = 0;
+        sum = checksumAdd(sum, pkt, 8, 16);
+        sum = checksumAdd(sum, pkt, 24, 16);
+        sum += (icmpLen >>> 16) & 0xffff;
+        sum += icmpLen & 0xffff;
+        sum += 58;
+        sum = checksumAdd(sum, pkt, icmp, icmpLen);
+        int check = (~checksumFold(sum)) & 0xffff;
+        pkt[icmp + 2] = (byte) ((check >> 8) & 0xff);
+        pkt[icmp + 3] = (byte) (check & 0xff);
+        try {
+            writeTunPacket(fd, pkt);
+            if (!ipv6FastFailLogged) {
+                ipv6FastFailLogged = true;
+                Log.i(TAG, "IPv6 traffic rejected with ICMPv6 unreachable for fast IPv4 fallback");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static int checksumAdd(int sum, byte[] buf, int off, int len) {
+        int i = off;
+        int end = off + len;
+        while (i + 1 < end) {
+            sum += ((buf[i] & 0xff) << 8) | (buf[i + 1] & 0xff);
+            i += 2;
+        }
+        if (i < end) {
+            sum += (buf[i] & 0xff) << 8;
+        }
+        return sum;
+    }
+
+    private static int checksumFold(int sum) {
+        while ((sum >> 16) != 0) {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        return sum;
     }
 
     private static void writeTunPacket(FileDescriptor fd, byte[] packet) throws ErrnoException, InterruptedIOException {
