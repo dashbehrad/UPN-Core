@@ -64,6 +64,19 @@ func (s *Server) ListenAndServe(pipePath string) error {
 		return fmt.Errorf("build named pipe security descriptor: %w", err)
 	}
 
+	// Keep several pipe instances listening concurrently. The desktop app
+	// polls while user actions run in parallel, and a single pending instance
+	// makes simultaneous connects fail with ERROR_PIPE_BUSY or
+	// ERROR_FILE_NOT_FOUND.
+	const concurrentListeners = 8
+	errCh := make(chan error, concurrentListeners)
+	for i := 0; i < concurrentListeners; i++ {
+		go func() { errCh <- s.servePipe(pipeName, attrs, pipePath) }()
+	}
+	return <-errCh
+}
+
+func (s *Server) servePipe(pipeName *uint16, attrs *windows.SecurityAttributes, pipePath string) error {
 	for {
 		h, err := windows.CreateNamedPipe(
 			pipeName,
@@ -88,10 +101,10 @@ func (s *Server) ListenAndServe(pipePath string) error {
 		f := os.NewFile(uintptr(h), pipePath)
 		select {
 		case s.slots <- struct{}{}:
-			go func() {
+			go func(file *os.File) {
 				defer func() { <-s.slots }()
-				s.handleConn(f)
-			}()
+				s.handleConn(file)
+			}(f)
 		default:
 			_ = f.Close()
 		}

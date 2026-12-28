@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -352,11 +353,39 @@ func startServerListeners(cfgPath string) {
 	}
 }
 
+// setupLogging mirrors daemon output to a file on Windows, where upnd runs
+// hidden without a console and startup failures would otherwise be invisible.
+func setupLogging() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	local := os.Getenv("LOCALAPPDATA")
+	if local == "" {
+		return
+	}
+	dir := filepath.Join(local, "UPN")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	path := filepath.Join(dir, "upnd.log")
+	if info, err := os.Stat(path); err == nil && info.Size() > 1<<20 {
+		_ = os.Remove(path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, f))
+}
+
 func main() {
 	socketPath := flag.String("socket", ipc.DefaultSocketPath(), "IPC socket or named pipe path")
 	tokenPath := flag.String("token-file", ipc.DefaultTokenPath(), "IPC authentication token file")
 	serverConfigPath := flag.String("server-config", "", "Optional path to UPN server.json for server listener mode")
 	flag.Parse()
+
+	setupLogging()
+	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
 
 	tok, err := ipc.LoadOrCreateToken(*tokenPath)
 	if err != nil {

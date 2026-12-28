@@ -39,16 +39,13 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 		return "", err
 	}
 
-	if raw, err := os.ReadFile(tokenPath); err == nil {
-		tok := strings.TrimSpace(string(raw))
-		if ValidTokenFormat(tok) {
-			if err := secureTokenFile(tokenPath); err != nil {
-				return "", err
-			}
-			return tok, nil
+	if tok, ok, err := readToken(tokenPath); err != nil {
+		return "", err
+	} else if ok {
+		if err := secureTokenFile(tokenPath); err != nil {
+			return "", err
 		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("read IPC token: %w", err)
+		return tok, nil
 	}
 
 	buf := make([]byte, tokenBytes)
@@ -56,6 +53,39 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 		return "", fmt.Errorf("generate IPC token: %w", err)
 	}
 	tok := hex.EncodeToString(buf)
+
+	// Claim the token path without overwriting an existing file. When two core
+	// processes start together (installer plus desktop auto-launch), both
+	// must end up using the same token or every IPC request would be denied.
+	f, err := os.OpenFile(tokenPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, writeErr := f.WriteString(tok)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(tokenPath)
+			return "", fmt.Errorf("write IPC token: %w", writeErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(tokenPath)
+			return "", fmt.Errorf("close IPC token: %w", closeErr)
+		}
+		if err := secureTokenFile(tokenPath); err != nil {
+			return "", err
+		}
+		return tok, nil
+	}
+	if os.IsExist(err) {
+		if existing, ok, readErr := readToken(tokenPath); readErr != nil {
+			return "", readErr
+		} else if ok {
+			if err := secureTokenFile(tokenPath); err != nil {
+				return "", err
+			}
+			return existing, nil
+		}
+	}
+
+	// A malformed token was left behind: replace it atomically.
 	if err := writeTokenAtomic(tokenPath, []byte(tok)); err != nil {
 		return "", err
 	}
@@ -63,6 +93,23 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 		return "", err
 	}
 	return tok, nil
+}
+
+// readToken reads and validates an existing token file. A missing or malformed
+// file reports ok=false with no error.
+func readToken(tokenPath string) (string, bool, error) {
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("read IPC token: %w", err)
+	}
+	tok := strings.TrimSpace(string(raw))
+	if !ValidTokenFormat(tok) {
+		return "", false, nil
+	}
+	return tok, true, nil
 }
 
 func writeTokenAtomic(tokenPath string, data []byte) error {

@@ -94,6 +94,21 @@ impl IpcClient {
     }
 
     async fn call<T: DeserializeOwned>(&self, operation: &str, payload: Value) -> Result<T> {
+        // The core may still be starting, or briefly between pipe instances on
+        // Windows. Retry a few times before reporting it as unavailable.
+        let mut attempt = 0;
+        loop {
+            match self.call_once(operation, payload.clone()).await {
+                Err(UpnError::CoreNotRunning) if attempt < 4 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn call_once<T: DeserializeOwned>(&self, operation: &str, payload: Value) -> Result<T> {
         let token = self.load_token()?;
         let req = IpcRequest {
             request_id: format!("req-{}", rand::random::<u64>()),

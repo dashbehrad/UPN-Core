@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +45,33 @@ func TestLoadOrCreateTokenCreatesSecureFile(t *testing.T) {
 	}
 	if again != tok {
 		t.Fatal("valid existing token must be reused")
+	}
+}
+
+func TestLoadOrCreateTokenConcurrentCallersAgree(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upn", "upn-ipc.token")
+	const workers = 8
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tokens[i], errs[i] = LoadOrCreateToken(path)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if !ValidTokenFormat(tokens[i]) {
+			t.Fatalf("worker %d: invalid token %q", i, tokens[i])
+		}
+		if tokens[i] != tokens[0] {
+			t.Fatalf("concurrent callers disagreed: %q != %q", tokens[i], tokens[0])
+		}
 	}
 }
 

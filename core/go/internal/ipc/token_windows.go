@@ -3,7 +3,7 @@
 package ipc
 
 import (
-	"fmt"
+	"log"
 
 	"golang.org/x/sys/windows"
 )
@@ -39,17 +39,17 @@ func restrictToCurrentUser(path string) error {
 }
 
 func secureTokenDir(dir string) error {
-	// The directory lives inside the per-user profile; restricting its DACL is
-	// harmless and keeps other local accounts out.
+	// The directory lives inside the per-user profile, so ACL tightening is
+	// best-effort: a failure must never stop the core from serving IPC.
 	if err := restrictToCurrentUser(dir); err != nil {
-		return fmt.Errorf("restrict IPC token directory ACL: %w", err)
+		log.Printf("warning: restrict IPC token directory ACL: %v", err)
 	}
 	return nil
 }
 
 func secureTokenFile(path string) error {
 	if err := restrictToCurrentUser(path); err != nil {
-		return fmt.Errorf("restrict IPC token ACL: %w", err)
+		log.Printf("warning: restrict IPC token ACL: %v", err)
 	}
 	return nil
 }

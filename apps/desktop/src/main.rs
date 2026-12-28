@@ -5,7 +5,7 @@ mod tray;
 mod ui;
 
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{column, container};
 use iced::{Element, Length, Task, Theme};
@@ -19,12 +19,32 @@ use upn_shared::{
 use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
 
+fn is_core_unavailable_message(message: &str) -> bool {
+    message == upn_shared::UpnError::CoreNotRunning.to_string()
+        || message.starts_with("Permission denied")
+}
+
+fn daemon_candidates() -> Vec<std::path::PathBuf> {
+    let exe_name = if cfg!(windows) { "upnd.exe" } else { "upnd" };
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        candidates.push(dir.join(exe_name));
+    }
+    #[cfg(windows)]
+    candidates.push(std::path::PathBuf::from(format!(
+        r"C:\Program Files\UPN\{exe_name}"
+    )));
+    candidates
+}
+
 fn ensure_daemon_running() {
     let exe_name = if cfg!(windows) { "upnd.exe" } else { "upnd" };
-    let candidate = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join(exe_name)))
-        .filter(|p| p.exists())
+    let candidate = daemon_candidates()
+        .into_iter()
+        .find(|p| p.exists())
         .unwrap_or_else(|| std::path::PathBuf::from(exe_name));
 
     let mut cmd = std::process::Command::new(candidate);
@@ -76,6 +96,7 @@ struct UpnDesktopApp {
     feedback: Option<String>,
     prefs: AppPreferences,
     tray_rx: Receiver<tray::TrayCommand>,
+    last_core_launch: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +168,7 @@ impl UpnDesktopApp {
             feedback: None,
             prefs: AppPreferences::default(),
             tray_rx: tray::spawn_tray(),
+            last_core_launch: Instant::now(),
         };
         (app, Task::done(Message::Tick))
     }
@@ -198,6 +220,15 @@ impl UpnDesktopApp {
                 return Task::perform(
                     async move {
                         let st = ipc.get_status().await.map_err(|e| e.to_string());
+                        if let Err(msg) = &st {
+                            let msg = msg.clone();
+                            return (
+                                Err(msg.clone()),
+                                Err(msg.clone()),
+                                Err(msg.clone()),
+                                Err(msg),
+                            );
+                        }
                         let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
                         let dn = ipc.get_dns().await.map_err(|e| e.to_string());
@@ -207,6 +238,7 @@ impl UpnDesktopApp {
                 );
             }
             Message::Polled(st, mt, pr, dn) => {
+                let core_ok = st.is_ok();
                 if let Ok(s) = st {
                     self.status = s;
                 }
@@ -218,6 +250,18 @@ impl UpnDesktopApp {
                 }
                 if let Ok(d) = dn {
                     self.dns_state = d;
+                }
+                if core_ok {
+                    if self
+                        .feedback
+                        .as_deref()
+                        .is_some_and(is_core_unavailable_message)
+                    {
+                        self.feedback = None;
+                    }
+                } else if self.last_core_launch.elapsed() >= Duration::from_secs(3) {
+                    self.last_core_launch = Instant::now();
+                    ensure_daemon_running();
                 }
             }
             Message::Navigate(p) => self.page = p,
