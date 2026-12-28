@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"strings"
@@ -11,14 +12,21 @@ import (
 	"github.com/upn-network/upn/core/go/internal/wsconn"
 )
 
-// dialWSClient opens a tuned WebSocket connection to the server's tunnel
-// listener without sending the UPN1 control header yet.
+// dialWSClient opens a tuned TLS WebSocket (wss://) connection to the server's
+// tunnel listener without sending the UPN1 control header yet. The server
+// presents either a configured certificate or an auto-generated self-signed
+// one, so certificate verification is intentionally skipped here.
 func dialWSClient(ctx context.Context, endpoint string) (net.Conn, error) {
-	url := "ws://" + endpoint + "/upn"
+	url := "wss://" + endpoint + "/upn"
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 8 * time.Second,
 		ReadBufferSize:   32 * 1024,
 		WriteBufferSize:  32 * 1024,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // self-signed certificates are generated on demand
+			MinVersion:         tls.VersionTLS12,
+			NextProtos:         []string{"http/1.1"},
+		},
 		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTuned(dctx, addr)
 		},

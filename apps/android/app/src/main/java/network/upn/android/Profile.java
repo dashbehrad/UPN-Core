@@ -7,6 +7,7 @@ public final class Profile {
     public String id = "";
     public String name = "";
     public String endpoint = "";
+    public String endpoints = "";
     public String peerId = "";
     public String clientId = "";
     public String authToken = "";
@@ -35,6 +36,7 @@ public final class Profile {
         o.put("id", id);
         o.put("name", name);
         o.put("endpoint", endpoint);
+        o.put("endpoints", endpoints == null ? "" : endpoints);
         o.put("peer_id", peerId);
         o.put("client_id", clientId);
         o.put("auth_token", authToken == null ? "" : authToken);
@@ -54,6 +56,7 @@ public final class Profile {
         p.id = o.optString("id", "");
         p.name = o.optString("name", "");
         p.endpoint = o.optString("endpoint", "");
+        p.endpoints = o.optString("endpoints", "");
         p.peerId = o.optString("peer_id", "");
         p.clientId = o.optString("client_id", "");
         p.authToken = o.optString("auth_token", "");

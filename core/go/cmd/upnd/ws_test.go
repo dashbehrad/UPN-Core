@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -78,9 +79,13 @@ func TestTunnelListenerWebSocketAndTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	tlsCfg := serverTLSConfig(serverFileConfig{Domain: "localhost"})
+	if tlsCfg == nil {
+		t.Fatal("server TLS config was not generated")
+	}
 	go serveTunnelListener(ln, "peer-1", clientsPath, func() (*servervpn.RawServer, error) {
 		return nil, errors.New("raw tunnel disabled in test")
-	}, policy)
+	}, policy, tlsCfg)
 
 	// WebSocket upgrade shares the same port as plain UPN connections.
 	ws, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/upn", nil)
@@ -104,6 +109,31 @@ func TestTunnelListenerWebSocketAndTCP(t *testing.T) {
 		t.Fatalf("ws echo = %q", echoed)
 	}
 	_ = ws.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+
+	// WSS (TLS WebSocket) must work on the same port as plain WS/TCP.
+	wssDialer := websocket.Dialer{
+		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		HandshakeTimeout: 5 * time.Second,
+	}
+	wss, _, err := wssDialer.Dial("wss://"+ln.Addr().String()+"/upn", nil)
+	if err != nil {
+		t.Fatalf("wss dial: %v", err)
+	}
+	defer wss.Close()
+	if err := wss.WriteMessage(websocket.BinaryMessage, []byte(header)); err != nil {
+		t.Fatal(err)
+	}
+	if reply := readWSBytes(t, wss, len("OK\n")); string(reply) != "OK\n" {
+		t.Fatalf("wss reply = %q", reply)
+	}
+	if err := wss.WriteMessage(websocket.BinaryMessage, []byte("hello wss")); err != nil {
+		t.Fatal(err)
+	}
+	if echoed := readWSBytes(t, wss, len("hello wss")); string(echoed) != "hello wss" {
+		t.Fatalf("wss echo = %q", echoed)
+	}
+	_ = wss.WriteControl(websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 
 	// Plain TCP sharing the same port must keep working.

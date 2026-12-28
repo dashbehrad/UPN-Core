@@ -135,6 +135,10 @@ final class ProfileImporter {
                 throw new ImportException("Configuration profile has no server endpoint.");
             }
             profile.endpoint = endpoint;
+            profile.endpoints = allEndpoints(p.optJSONArray("server_endpoints"));
+            if (profile.endpoints.isEmpty()) {
+                profile.endpoints = allEndpoints(p.optJSONArray("relay_endpoints"));
+            }
 
             JSONObject dnsDefaults = p.optJSONObject("dns_defaults");
             if (dnsDefaults != null) {
@@ -171,6 +175,24 @@ final class ProfileImporter {
         } catch (Exception e) {
             throw new ImportException("Could not read configuration profile: " + e.getMessage());
         }
+    }
+
+    private static String allEndpoints(JSONArray array) {
+        if (array == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < array.length(); i++) {
+            String ep = array.optString(i, "").trim();
+            if (ep.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(ep);
+        }
+        return sb.toString();
     }
 
     private static String firstEndpoint(JSONArray array) {

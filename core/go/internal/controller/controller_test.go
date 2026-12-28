@@ -117,6 +117,9 @@ func newTestController(t *testing.T, endpoint, token string) *Controller {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	c := NewController()
+	if err := c.SetTransport(TransportTCP); err != nil {
+		t.Fatalf("set tcp transport: %v", err)
+	}
 	if _, err := c.Profiles().Import(testProfile(endpoint, token)); err != nil {
 		t.Fatalf("import profile: %v", err)
 	}
@@ -279,5 +282,26 @@ func TestTUNModeIsRejectedInsteadOfSimulated(t *testing.T) {
 	}
 	if c.Mode() != ModeSystemProxy {
 		t.Fatalf("mode changed to %s despite rejection", c.Mode())
+	}
+}
+
+func TestDefaultTransportPrefersWSSAndOrdering(t *testing.T) {
+	c := NewController()
+	if got := c.Transport(); got != TransportWSS {
+		t.Fatalf("default transport = %q, want %q", got, TransportWSS)
+	}
+	if err := c.SetTransport("ws"); err != nil {
+		t.Fatalf("legacy ws alias: %v", err)
+	}
+	if got := c.Transport(); got != TransportWSS {
+		t.Fatalf("transport after ws alias = %q, want %q", got, TransportWSS)
+	}
+	ordered := orderEndpointsForTransport([]string{"example.com:8443", "example.com:443"}, TransportWSS)
+	if len(ordered) != 2 || ordered[0] != "example.com:443" {
+		t.Fatalf("ordered endpoints = %v, want 443 first", ordered)
+	}
+	tcpOrder := orderEndpointsForTransport([]string{"example.com:8443", "example.com:443"}, TransportTCP)
+	if tcpOrder[0] != "example.com:8443" {
+		t.Fatalf("tcp ordering changed: %v", tcpOrder)
 	}
 }

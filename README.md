@@ -27,6 +27,7 @@
 | [Quick Start](#quick-start) | Install the server and connect a client |
 | [Split Tunneling](#split-tunneling) | All apps, selected apps, smart `.ir` bypass |
 | [DPI Evasion](#dpi-evasion) | OOB injection and ClientHello vectors |
+| [Transports](#transports) | TCP, WSS (TLS WebSocket) and fallbacks |
 | [Android App](#-android-app) | Setup, diagnostics and **force uninstall** |
 | [Windows App](#-windows-app) | Install, cleanup and **force uninstall** |
 | [Server](#-server-ubuntu--debian) | Install, update and **force uninstall** |
@@ -44,7 +45,7 @@
 <td width="50%" valign="top">
 
 ### Secure by design
-- **UPN1** relay (per-connection TCP / WebSocket)
+- **UPN1** relay over **TCP** or **WSS (TLS WebSocket)**
 - **UPN2** raw IPv4 tunnel for Android VPN
 - **DPI evasion** via TCP urgent-byte injection
 - **Authenticated IPC** with 256-bit bearer token
@@ -58,6 +59,7 @@
 - **Smart bypass** for `.ir` domains, Iranian IPs and apps
 - **System proxy** and **TUN** modes on desktop
 - **Android VPN** with per-app routing
+- **WSS (TLS) default**: works on port 443 when QUIC/UDP is blocked
 - **Diagnostics**: DNS, endpoint, MTU, egress IP
 
 </td>
@@ -153,6 +155,22 @@ Selectable vectors: `auto`, `off`, `sni-oob`, `sni-tag-oob`, `cipher-oob`, `doub
 
 ---
 
+## Transports
+
+| Transport | Wire format | Default | Notes |
+| --- | --- | --- | --- |
+| **WSS** (`wss`) | TLS WebSocket `wss://host:port/upn` | **Yes** | Encrypted outer TLS stream; ideal for networks that block QUIC/UDP or inspect plain WebSocket. Clients try the `:443` endpoint first. |
+| **TCP** (`tcp`) | Raw UPN1/UPN2 over TCP | No | Maximum compatibility fallback. |
+
+- The server sniffs the first byte on every tunnel port (443, 8443, configured ports):
+  TLS handshake → WSS, `GET ` → plain WebSocket, other → plain UPN1/UPN2. All three
+  protocols share the same port.
+- TLS uses `tls_cert_path`/`tls_key_path` when present; otherwise `upnd` generates a
+  self-signed certificate at startup automatically.
+- Legacy `ws` settings are accepted and upgraded to WSS.
+
+---
+
 ## 🤖 Android App
 
 **Package:** `network.upn.android` · **Requires:** Android 8.0+ (API 26+)
@@ -204,6 +222,7 @@ adb install UPN-Android-v1.0.0.apk
 | Connected, notification shows the tunnel, but apps have no internet | Update the **server** first: re-run the installer on the server, then `sudo systemctl restart upn-server`. The Android tunnel needs the latest `upnd` TUN fix. |
 | Still broken after updating | Force uninstall the APK (commands above), reinstall, then capture logs while connecting: `adb logcat -c && adb logcat -s UpnVpnService` |
 | App disconnects with "server is not returning any traffic" | The client sent packets but got no replies for 10 s — almost always an outdated server `upnd` or blocked server ports (TCP `8443`/`443`). |
+| QUIC/UDP is blocked (e.g. Iran) | Use the default **WSS (TLS)** transport. The client prefers `:443` and tries all imported endpoints. Update the server so TLS/WSS is enabled. |
 
 Useful server checks:
 
@@ -428,9 +447,9 @@ UPN-Core/
     └── windows/             # Inno Setup script (upn.iss)
 ```
 
-**Transports:** TCP and WebSocket (`tcp`, `ws`) are selectable in client settings; both
-share the same authenticated UPN1/UPN2 protocol. The server listens on the configured
-`quic_port`, `tcp_tls_port` and `ws_port`.
+**Transports:** TCP (`tcp`) and TLS WebSocket (`wss`, default) are selectable in client
+settings; both share the same authenticated UPN1/UPN2 protocol. The server sniffs
+TLS/WS/plain connections on the configured `quic_port`, `tcp_tls_port` and `ws_port`.
 
 ---
 

@@ -16,7 +16,7 @@ import (
 
 func TestDialWSUPstreamEchoAndHalfClose(t *testing.T) {
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := up.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -36,7 +36,7 @@ func TestDialWSUPstreamEchoAndHalfClose(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	conn, err := dialWSUPstream(ctx, endpoint, "peer-1", "client-1", "example.com:80", "token-1")

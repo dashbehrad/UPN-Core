@@ -236,7 +236,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         public_endpoint: public_endpoint.clone(),
         network_interface: detect_default_interface(),
         role: "gateway".to_string(),
-        transports: vec!["quic".into(), "tcp_tls".into()],
+        transports: vec!["quic".into(), "tcp_tls".into(), "wss".into()],
         quic_port: Some(quic_p),
         tcp_tls_port: Some(tcp_p),
         ws_port: None,

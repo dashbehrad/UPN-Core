@@ -3,10 +3,10 @@ package network.upn.android;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-/** Persists the user's transport preference between TCP and WebSocket. */
+/** Persists the upstream transport preference: plain TCP or WSS (TLS WebSocket). */
 public final class TransportPrefs {
     public static final String TCP = "tcp";
-    public static final String WS = "ws";
+    public static final String WSS = "wss";
 
     private static final String PREFS = "upn_transport";
     private static final String KEY_MODE = "mode";
@@ -18,10 +18,11 @@ public final class TransportPrefs {
     }
 
     public String get() {
-        return WS.equals(prefs.getString(KEY_MODE, TCP)) ? WS : TCP;
+        // WSS is the default; legacy "ws" values are upgraded to WSS.
+        return TCP.equals(prefs.getString(KEY_MODE, WSS)) ? TCP : WSS;
     }
 
     public void set(String mode) {
-        prefs.edit().putString(KEY_MODE, WS.equals(mode) ? WS : TCP).apply();
+        prefs.edit().putString(KEY_MODE, TCP.equals(mode) ? TCP : WSS).apply();
     }
 }

@@ -36,12 +36,21 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 public class UpnVpnService extends VpnService {
     private static final String TAG = "UpnVpnService";
@@ -107,6 +116,7 @@ public class UpnVpnService extends VpnService {
     private volatile boolean noTrafficGuardDone = false;
     private final Random dnsRandom = new Random();
     private Socket socket;
+    private volatile Socket tlsSocket;
     private ParcelFileDescriptor tunPfd;
 
     private static final class Endpoint {
@@ -183,7 +193,9 @@ public class UpnVpnService extends VpnService {
         }
 
         final String selectedTransport = new TransportPrefs(this).get();
-        dpiVector = new DpiPrefs(this).get();
+        // WSS carries an encrypted outer TLS stream, so TCP urgent-byte DPI
+        // splitting is unnecessary and only applies to plain TCP transport.
+        dpiVector = TransportPrefs.WSS.equals(selectedTransport) ? DpiOob.OFF : new DpiPrefs(this).get();
         firstTxLogged = false;
         firstRxLogged = false;
         ipv6FastFailLogged = false;
@@ -211,97 +223,220 @@ public class UpnVpnService extends VpnService {
         thread.start();
     }
 
+    private Socket wrapTls(Socket raw, String host, int port) throws IOException {
+        try {
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[]{new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }}, new SecureRandom());
+            SSLSocket ssl = (SSLSocket) ctx.getSocketFactory().createSocket(raw, host, port, true);
+            ssl.setUseClientMode(true);
+            try {
+                SSLParameters params = ssl.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm(null);
+                ssl.setSSLParameters(params);
+            } catch (Exception ignored) {
+            }
+            ssl.setSoTimeout(10000);
+            ssl.startHandshake();
+            return ssl;
+        } catch (GeneralSecurityException e) {
+            throw new IOException("TLS handshake failed: " + e.getMessage(), e);
+        }
+    }
+
+    private List<String> endpointCandidates(Profile profile, boolean preferTls443) {
+        List<String> out = new ArrayList<>();
+        if (profile.endpoints != null && !profile.endpoints.trim().isEmpty()) {
+            for (String part : profile.endpoints.split(",")) {
+                String ep = part.trim();
+                if (!ep.isEmpty() && !out.contains(ep)) {
+                    out.add(ep);
+                }
+            }
+        }
+        String primary = profile.endpoint == null ? "" : profile.endpoint.trim();
+        if (!primary.isEmpty() && !out.contains(primary)) {
+            out.add(0, primary);
+        }
+        if (preferTls443 && out.size() > 1) {
+            List<String> preferred = new ArrayList<>();
+            List<String> rest = new ArrayList<>();
+            for (String ep : out) {
+                if (ep.endsWith(":443")) {
+                    preferred.add(ep);
+                } else {
+                    rest.add(ep);
+                }
+            }
+            preferred.addAll(rest);
+            return preferred;
+        }
+        return out;
+    }
+
     private void runConnect(Profile profile) {
         String configured = new TransportPrefs(this).get();
-        final String selectedTransport = TransportPrefs.WS.equals(configured) ? TransportPrefs.WS : TransportPrefs.TCP;
-        boolean wsMode = TransportPrefs.WS.equals(selectedTransport);
+        final String selectedTransport = TransportPrefs.TCP.equals(configured) ? TransportPrefs.TCP : TransportPrefs.WSS;
+        boolean wssMode = TransportPrefs.WSS.equals(selectedTransport);
         TunnelState.update(s -> s.transport = selectedTransport);
         long startNs = System.nanoTime();
         Socket sock = null;
+        Socket tlsSock = null;
         InputStream netIn = null;
         OutputStream netOut = null;
         ParcelFileDescriptor pfd = null;
         try {
-            Endpoint endpoint = parseEndpoint(profile.endpoint);
-            InetSocketAddress address = new InetSocketAddress(endpoint.host, endpoint.port);
-            if (address.isUnresolved()) {
-                throw new UnknownHostException("Cannot resolve server host " + endpoint.host);
+            List<String> candidates = endpointCandidates(profile, wssMode);
+            if (candidates.isEmpty()) {
+                throw new IOException("No server endpoint configured.");
             }
-            boolean useToken = profile.hasAuthToken();
+            boolean useTokenDefault = profile.hasAuthToken();
             String reply = null;
             int rttMs = 1;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                sock = new Socket();
-                synchronized (lock) {
-                    if (stopping || !active) {
-                        throw new IOException("Connection cancelled.");
-                    }
-                    socket = sock;
-                }
-                sock.setTcpNoDelay(true);
-                sock.setKeepAlive(true);
+            IOException lastError = null;
+            for (String candidate : candidates) {
+                Endpoint endpoint;
                 try {
-                    sock.setSendBufferSize(96 * 1024);
-                    sock.setReceiveBufferSize(256 * 1024);
-                } catch (Exception ignored) {
-                }
-                boolean protectedBefore = protectSocket(sock);
-                sock.connect(address, 10000);
-                // Always protect after connect as well: on some Android builds
-                // protecting an unconnected socket is a no-op, and an
-                // unprotected tunnel socket would be routed into the VPN and
-                // loop once the interface is established.
-                boolean protectedOk = protectSocket(sock) || protectedBefore;
-                if (!protectedOk) {
-                    throw new IOException("Could not protect the tunnel socket from the VPN.");
-                }
-                if (attempt == 0) {
-                    rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
-                }
-                sock.setSoTimeout(10000);
-                if (wsMode) {
-                    WebSocketStream ws = WebSocketStream.connect(sock, endpoint.host, endpoint.port, "/upn");
-                    netIn = ws.getInputStream();
-                    netOut = ws.getOutputStream();
-                } else {
-                    netIn = sock.getInputStream();
-                    netOut = sock.getOutputStream();
-                }
-
-                StringBuilder header = new StringBuilder("UPN2 ")
-                        .append(profile.peerId.trim())
-                        .append(' ')
-                        .append(profile.clientId.trim());
-                if (useToken) {
-                    header.append(' ').append(profile.authToken.trim());
-                }
-                header.append('\n');
-                netOut.write(header.toString().getBytes(StandardCharsets.UTF_8));
-                netOut.flush();
-
-                reply = readLine(netIn, 256);
-                if (reply == null) {
-                    throw new IOException("Server closed the connection during the handshake.");
-                }
-                if (reply.startsWith("ERR invalid_header") && useToken) {
-                    // Transitional compatibility: upnd versions before token
-                    // binding reject the extra header field. Retry once with
-                    // the legacy header instead of failing the connection.
-                    useToken = false;
-                    synchronized (lock) {
-                        if (socket == sock) {
-                            socket = null;
-                        }
-                    }
-                    closeQuietly(sock);
-                    sock = null;
-                    netIn = null;
-                    netOut = null;
+                    endpoint = parseEndpoint(candidate);
+                } catch (Exception e) {
+                    lastError = new IOException("Invalid server endpoint " + candidate + ": " + e.getMessage());
                     continue;
                 }
-                break;
+                InetSocketAddress address = new InetSocketAddress(endpoint.host, endpoint.port);
+                if (address.isUnresolved()) {
+                    lastError = new UnknownHostException("Cannot resolve server host " + endpoint.host);
+                    continue;
+                }
+                boolean useToken = useTokenDefault;
+                reply = null;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    sock = new Socket();
+                    tlsSock = null;
+                    synchronized (lock) {
+                        if (stopping || !active) {
+                            throw new IOException("Connection cancelled.");
+                        }
+                        socket = sock;
+                    }
+                    try {
+                        sock.setTcpNoDelay(true);
+                        sock.setKeepAlive(true);
+                        try {
+                            sock.setSendBufferSize(96 * 1024);
+                            sock.setReceiveBufferSize(256 * 1024);
+                        } catch (Exception ignored) {
+                        }
+                        boolean protectedBefore = protectSocket(sock);
+                        sock.connect(address, 10000);
+                        // Always protect after connect as well: on some Android
+                        // builds protecting an unconnected socket is a no-op.
+                        boolean protectedOk = protectSocket(sock) || protectedBefore;
+                        if (!protectedOk) {
+                            throw new IOException("Could not protect the tunnel socket from the VPN.");
+                        }
+                        if (attempt == 0) {
+                            rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
+                        }
+                        sock.setSoTimeout(10000);
+                        if (wssMode) {
+                            tlsSock = wrapTls(sock, endpoint.host, endpoint.port);
+                            tlsSocket = tlsSock;
+                            tlsSock.setSoTimeout(10000);
+                            WebSocketStream ws = WebSocketStream.connect(tlsSock, endpoint.host, endpoint.port, "/upn");
+                            netIn = ws.getInputStream();
+                            netOut = ws.getOutputStream();
+                        } else {
+                            netIn = sock.getInputStream();
+                            netOut = sock.getOutputStream();
+                        }
+
+                        StringBuilder header = new StringBuilder("UPN2 ")
+                                .append(profile.peerId.trim())
+                                .append(' ')
+                                .append(profile.clientId.trim());
+                        if (useToken) {
+                            header.append(' ').append(profile.authToken.trim());
+                        }
+                        header.append('\n');
+                        netOut.write(header.toString().getBytes(StandardCharsets.UTF_8));
+                        netOut.flush();
+
+                        reply = readLine(netIn, 256);
+                        if (reply == null) {
+                            throw new IOException("Server closed the connection during the handshake.");
+                        }
+                    } catch (IOException e) {
+                        if (stopping || !active) {
+                            throw e;
+                        }
+                        Log.w(TAG, "Connect attempt failed for " + candidate + ": " + safeMessage(e));
+                        lastError = e;
+                        closeQuietly(tlsSock);
+                        tlsSock = null;
+                        tlsSocket = null;
+                        synchronized (lock) {
+                            if (socket == sock) {
+                                socket = null;
+                            }
+                        }
+                        closeQuietly(sock);
+                        sock = null;
+                        netIn = null;
+                        netOut = null;
+                        reply = null;
+                        break;
+                    }
+                    if (reply.startsWith("ERR invalid_header") && useToken) {
+                        // Transitional compatibility with servers predating token binding.
+                        useToken = false;
+                        synchronized (lock) {
+                            if (socket == sock) {
+                                socket = null;
+                            }
+                        }
+                        closeQuietly(tlsSock);
+                        tlsSock = null;
+                        tlsSocket = null;
+                        closeQuietly(sock);
+                        sock = null;
+                        netIn = null;
+                        netOut = null;
+                        continue;
+                    }
+                    break;
+                }
+                if (reply != null && sock != null && netIn != null && netOut != null) {
+                    break;
+                }
+                closeQuietly(tlsSock);
+                tlsSock = null;
+                tlsSocket = null;
+                synchronized (lock) {
+                    if (socket == sock) {
+                        socket = null;
+                    }
+                }
+                closeQuietly(sock);
+                sock = null;
+                netIn = null;
+                netOut = null;
             }
             if (reply == null || sock == null || netIn == null || netOut == null) {
+                if (lastError != null && lastError.getMessage() != null) {
+                    throw new IOException(lastError.getMessage());
+                }
                 throw new IOException("Server closed the connection during the handshake.");
             }
             if (!reply.startsWith("OK ")) {
@@ -329,7 +464,11 @@ public class UpnVpnService extends VpnService {
             } else if (DnsConfig.isValidIpv4(profile.dnsPrimaryV4)) {
                 serverDns = profile.dnsPrimaryV4;
             }
-            sock.setSoTimeout(0);
+            if (tlsSock != null) {
+                tlsSock.setSoTimeout(0);
+            } else {
+                sock.setSoTimeout(0);
+            }
 
             DnsPrefs dnsPrefs = new DnsPrefs(this);
             final DnsConfig.Effective effective;
@@ -351,7 +490,8 @@ public class UpnVpnService extends VpnService {
                 throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
             }
             Log.i(TAG, "Handshake OK: ip=" + vpnIp + " mtu=" + mtu + " dns=" + effective.serversDisplay()
-                    + " transport=" + selectedTransport + " dpi=" + dpiVector);
+                    + " transport=" + selectedTransport + " endpoint=" + sock.getInetAddress().getHostAddress()
+                    + ":" + sock.getPort() + " dpi=" + dpiVector);
             final long gen = generation;
             long myIfaceGen;
             synchronized (lock) {
@@ -396,6 +536,8 @@ public class UpnVpnService extends VpnService {
             startIoThreads(netIn, netOut, mtu, gen, myIfaceGen);
         } catch (Exception e) {
             closeQuietly(pfd);
+            closeQuietly(tlsSock);
+            tlsSocket = null;
             synchronized (lock) {
                 if (socket == sock) {
                     socket = null;
@@ -1213,6 +1355,9 @@ public class UpnVpnService extends VpnService {
             socket = null;
         }
         closeQuietly(pfd);
+        Socket tls = tlsSocket;
+        tlsSocket = null;
+        closeQuietly(tls);
         closeQuietly(sock);
     }
 

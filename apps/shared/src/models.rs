@@ -24,9 +24,10 @@ pub enum ConnectionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
-    #[default]
     Tcp,
-    Ws,
+    #[default]
+    #[serde(alias = "ws")]
+    Wss,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

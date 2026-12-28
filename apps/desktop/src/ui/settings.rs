@@ -134,22 +134,22 @@ pub fn view<'a, Message: Clone + 'a>(
                         secondary_button_style
                     })
                     .on_press(on_select_transport(TransportMode::Tcp)),
-                button(text("WS").size(14))
+                button(text("WSS (TLS)").size(14))
                     .padding([9, 18])
-                    .style(if transport == TransportMode::Ws {
+                    .style(if transport == TransportMode::Wss {
                         primary_button_style
                     } else {
                         secondary_button_style
                     })
-                    .on_press(on_select_transport(TransportMode::Ws)),
+                    .on_press(on_select_transport(TransportMode::Wss)),
             ]
             .spacing(10),
             text(match transport {
                 TransportMode::Tcp => {
                     "TCP tunnel (UPN1): maximum compatibility, works through most firewalls and proxies."
                 }
-                TransportMode::Ws => {
-                    "WebSocket tunnel (ws://): same port, framed as WebSocket for HTTP-aware networks."
+                TransportMode::Wss => {
+                    "TLS WebSocket tunnel (wss://): encrypted WebSocket over TLS, ideal for networks that block QUIC or inspect plain WebSocket."
                 }
             })
             .size(12)

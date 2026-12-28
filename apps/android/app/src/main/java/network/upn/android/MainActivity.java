@@ -281,13 +281,13 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         });
 
         final TransportPrefs transportPrefs = new TransportPrefs(this);
-        if (TransportPrefs.WS.equals(transportPrefs.get())) {
-            transportWs.setChecked(true);
-        } else {
+        if (TransportPrefs.TCP.equals(transportPrefs.get())) {
             transportTcp.setChecked(true);
+        } else {
+            transportWs.setChecked(true);
         }
         transportGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            String mode = checkedId == R.id.transportWs ? TransportPrefs.WS : TransportPrefs.TCP;
+            String mode = checkedId == R.id.transportWs ? TransportPrefs.WSS : TransportPrefs.TCP;
             if (!mode.equals(transportPrefs.get())) {
                 transportPrefs.set(mode);
                 TunnelState.Status state = TunnelState.get().status;
@@ -596,10 +596,10 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
         String selected = new TransportPrefs(this).get();
-        String selectedLabel = TransportPrefs.WS.equals(selected) ? "WebSocket" : "TCP";
+        String selectedLabel = TransportPrefs.WSS.equals(selected) ? "WSS (TLS)" : "TCP";
         if (snapshot.status == TunnelState.Status.CONNECTED
                 || snapshot.status == TunnelState.Status.CONNECTING) {
-            String active = TransportPrefs.WS.equals(snapshot.transport) ? "WebSocket" : "TCP";
+            String active = TransportPrefs.WSS.equals(snapshot.transport) || "ws".equals(snapshot.transport) ? "WSS (TLS)" : "TCP";
             transportActive.setText("Tunnel transport: " + active);
         } else {
             transportActive.setText("Selected transport: " + selectedLabel + " — applies on next connect");

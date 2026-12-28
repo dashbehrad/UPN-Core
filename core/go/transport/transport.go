@@ -43,13 +43,15 @@ type LocalProxy struct {
 	cancel           context.CancelFunc
 }
 
-// SetTransportMode selects the upstream transport: "tcp" (default) or "ws".
+// SetTransportMode selects the upstream transport: "tcp" or "wss" (TLS
+// WebSocket). "ws" is accepted as a legacy alias for "wss".
 func (p *LocalProxy) SetTransportMode(mode string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if mode == "ws" {
-		p.transportMode = "ws"
-	} else {
+	switch mode {
+	case "wss", "ws":
+		p.transportMode = "wss"
+	default:
 		p.transportMode = "tcp"
 	}
 }
@@ -146,7 +148,7 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 	if p.shouldBypass(ctx, target) {
 		return p.dialDirect(ctx, target)
 	}
-	if transportMode == "ws" {
+	if transportMode == "wss" || transportMode == "ws" {
 		return p.dialWSPooled(ctx, endpoint, peerID, clientID, target, authToken)
 	}
 	return p.dialTCPPooled(ctx, endpoint, peerID, clientID, target, authToken)

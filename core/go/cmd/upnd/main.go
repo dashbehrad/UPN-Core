@@ -3,8 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -45,6 +52,10 @@ type serverFileConfig struct {
 	DNSResolvers        []string `json:"dns_resolvers"`
 	AllowPrivateTargets bool     `json:"allow_private_targets"`
 	AllowedTargetCIDRs  []string `json:"allowed_target_cidrs"`
+	PublicEndpoint      string   `json:"public_endpoint"`
+	Domain              string   `json:"domain"`
+	TLSCertPath         string   `json:"tls_cert_path"`
+	TLSKeyPath          string   `json:"tls_key_path"`
 }
 
 type clientRecord struct {
@@ -272,6 +283,7 @@ func startServerListeners(cfgPath string) {
 		return
 	}
 	clientsPath := filepath.Join(filepath.Dir(cfgPath), "clients.json")
+	tlsCfg := serverTLSConfig(cfg)
 
 	policy, perr := netpolicy.New(cfg.AllowPrivateTargets, cfg.AllowedTargetCIDRs)
 	if perr != nil {
@@ -311,8 +323,8 @@ func startServerListeners(cfgPath string) {
 			log.Printf("warning: failed to listen %s TCP on %s: %v", label, addr, err)
 			return
 		}
-		log.Printf("upnd server listening %s TCP/WebSocket on %s", label, addr)
-		go serveTunnelListener(ln, cfg.ServerPeerID, clientsPath, getRaw, policy)
+		log.Printf("upnd server listening %s TCP/WebSocket/WSS on %s", label, addr)
+		go serveTunnelListener(ln, cfg.ServerPeerID, clientsPath, getRaw, policy, tlsCfg)
 	}
 
 	if cfg.QuicPort != nil && *cfg.QuicPort > 0 {
@@ -338,20 +350,84 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// serveTunnelListener accepts connections on a TCP tunnel port. Both plain
-// UPN1/UPN2 connections and HTTP WebSocket upgrades share the same port; the
-// first bytes decide which protocol is used.
-func serveTunnelListener(ln net.Listener, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+// serverTLSConfig loads the configured certificate pair or generates a
+// self-signed certificate so WSS (TLS WebSocket) works out of the box.
+func serverTLSConfig(cfg serverFileConfig) *tls.Config {
+	base := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}
+	certFile := strings.TrimSpace(cfg.TLSCertPath)
+	keyFile := strings.TrimSpace(cfg.TLSKeyPath)
+	if certFile == "" {
+		certFile = "/etc/upn/certs/fullchain.pem"
+	}
+	if keyFile == "" {
+		keyFile = "/etc/upn/certs/privkey.pem"
+	}
+	if cert, err := tls.LoadX509KeyPair(certFile, keyFile); err == nil {
+		base.Certificates = []tls.Certificate{cert}
+		log.Printf("upnd TLS enabled with certificate %s", certFile)
+		return base
+	}
+	host := strings.TrimSpace(cfg.Domain)
+	if host == "" || host == strings.TrimSpace(cfg.PublicEndpoint) {
+		host = strings.TrimSpace(cfg.PublicEndpoint)
+	}
+	if host == "" {
+		host = "upn.local"
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		log.Printf("warning: TLS key generation failed: %v", err)
+		return nil
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		log.Printf("warning: TLS serial generation failed: %v", err)
+		return nil
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(10, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		log.Printf("warning: TLS certificate generation failed: %v", err)
+		return nil
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	if leaf, err := x509.ParseCertificate(der); err == nil {
+		cert.Leaf = leaf
+	}
+	base.Certificates = []tls.Certificate{cert}
+	log.Printf("upnd TLS enabled with generated self-signed certificate for %s", host)
+	return base
+}
+
+// serveTunnelListener accepts connections on a TCP tunnel port. Plain UPN1/UPN2,
+// plain WebSocket (ws://) and TLS WebSocket (wss://) share the same port; the
+// first byte decides which protocol is used.
+func serveTunnelListener(ln net.Listener, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, tlsCfg *tls.Config) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go handleAcceptedTunnelConn(conn, expectedPeerID, clientsPath, getRaw, policy)
+		go handleAcceptedTunnelConn(conn, expectedPeerID, clientsPath, getRaw, policy, tlsCfg)
 	}
 }
 
-func handleAcceptedTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+func handleAcceptedTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, tlsCfg *tls.Config) {
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(c)
 	peek, err := br.Peek(4)
@@ -360,22 +436,41 @@ func handleAcceptedTunnelConn(c net.Conn, expectedPeerID, clientsPath string, ge
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
+	if peek[0] == 0x16 && tlsCfg != nil {
+		conn := &bufferedConn{Conn: c, r: br}
+		tlsConn := tls.Server(conn, tlsCfg)
+		_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := tlsConn.Handshake(); err != nil {
+			log.Printf("upnd TLS handshake failed: %v", err)
+			_ = c.Close()
+			return
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		serveWebSocketUpgrade(tlsConn, bufio.NewReader(tlsConn), expectedPeerID, clientsPath, getRaw, policy)
+		return
+	}
 	if string(peek) == "GET " {
-		req, err := http.ReadRequest(br)
-		if err != nil || !websocket.IsWebSocketUpgrade(req) {
-			_ = c.Close()
-			return
-		}
-		wsc, err := wsconn.Upgrade(c, br, req)
-		if err != nil {
-			log.Printf("upnd websocket upgrade failed: %v", err)
-			_ = c.Close()
-			return
-		}
-		handleServerTunnelConn(wsc, expectedPeerID, clientsPath, getRaw, policy)
+		serveWebSocketUpgrade(c, br, expectedPeerID, clientsPath, getRaw, policy)
 		return
 	}
 	handleServerTunnelConn(&bufferedConn{Conn: c, r: br}, expectedPeerID, clientsPath, getRaw, policy)
+}
+
+func serveWebSocketUpgrade(c net.Conn, br *bufio.Reader, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	req, err := http.ReadRequest(br)
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil || !websocket.IsWebSocketUpgrade(req) {
+		_ = c.Close()
+		return
+	}
+	wsc, err := wsconn.Upgrade(c, br, req)
+	if err != nil {
+		log.Printf("upnd websocket upgrade failed: %v", err)
+		_ = c.Close()
+		return
+	}
+	handleServerTunnelConn(wsc, expectedPeerID, clientsPath, getRaw, policy)
 }
 
 // setupLogging mirrors daemon output to a file on Windows, where upnd runs

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"runtime"
 	"sync"
 	"time"
@@ -40,13 +41,13 @@ const (
 // transportUPN1TCP is the transport actually used by the working data plane:
 // the local proxy speaks UPN1 over a plain TCP connection to the server.
 const transportUPN1TCP = "upn1_tcp"
-const transportUPN1WS = "upn1_ws"
+const transportUPN1WSS = "upn1_wss"
 
 // Transport preferences select whether the local proxy reaches the server
-// over plain TCP (UPN1) or over WebSocket (UPN1 inside a ws:// stream).
+// over plain TCP (UPN1) or over TLS WebSocket (UPN1 inside a wss:// stream).
 const (
 	TransportTCP = "tcp"
-	TransportWS  = "ws"
+	TransportWSS = "wss"
 )
 
 type StatusSnapshot struct {
@@ -129,7 +130,7 @@ func NewController() *Controller {
 	return &Controller{
 		state:     StateDisconnected,
 		mode:      ModeSystemProxy,
-		transport: TransportTCP,
+		transport: TransportWSS,
 		dpiVector: "auto",
 		splitMode: splittunnel.ModeAll,
 		profiles:  profile.NewStore(),
@@ -286,13 +287,16 @@ func (c *Controller) SetDPIVector(name string) error {
 }
 
 func (c *Controller) transportOrDefault() string {
-	if c.transport == TransportWS {
-		return TransportWS
+	if c.transport == TransportWSS || c.transport == "ws" {
+		return TransportWSS
 	}
-	return TransportTCP
+	if c.transport == TransportTCP {
+		return TransportTCP
+	}
+	return TransportWSS
 }
 
-// Transport returns the configured upstream transport ("tcp" or "ws").
+// Transport returns the configured upstream transport ("tcp" or "wss").
 func (c *Controller) Transport() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -303,7 +307,10 @@ func (c *Controller) Transport() string {
 // while connected requires a disconnect first so the active data plane is
 // torn down cleanly.
 func (c *Controller) SetTransport(mode string) error {
-	if mode != TransportTCP && mode != TransportWS {
+	if mode == "ws" {
+		mode = TransportWSS
+	}
+	if mode != TransportTCP && mode != TransportWSS {
 		return fmt.Errorf("invalid transport %q", mode)
 	}
 	c.mu.Lock()
@@ -327,6 +334,25 @@ func (c *Controller) stillConnecting(gen uint64) bool {
 	return c.connectGen == gen && c.state == StateConnecting
 }
 
+// orderEndpointsForTransport prefers the HTTPS port (443) for WSS so
+// TLS WebSocket works in networks where the QUIC port is blocked.
+func orderEndpointsForTransport(endpoints []string, transport string) []string {
+	ordered := append([]string(nil), endpoints...)
+	if transport != TransportWSS && transport != "ws" {
+		return ordered
+	}
+	preferred := make([]string, 0, len(ordered))
+	rest := make([]string, 0, len(ordered))
+	for _, ep := range ordered {
+		if _, port, err := net.SplitHostPort(ep); err == nil && port == "443" {
+			preferred = append(preferred, ep)
+		} else {
+			rest = append(rest, ep)
+		}
+	}
+	return append(preferred, rest...)
+}
+
 func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode, preferredTransport string) {
 	defer close(done)
 
@@ -338,7 +364,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	var chosenEndpoint string
 	var rtt time.Duration
 	var probeErr error
-	for _, ep := range p.ServerEndpoints {
+	for _, ep := range orderEndpointsForTransport(p.ServerEndpoints, preferredTransport) {
 		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
 		}
@@ -435,8 +461,8 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	c.state = StateConnected
 	if mode == ModeTUN {
 		c.activeTransport = "tun"
-	} else if preferredTransport == TransportWS {
-		c.activeTransport = transportUPN1WS
+	} else if preferredTransport == TransportWSS || preferredTransport == "ws" {
+		c.activeTransport = transportUPN1WSS
 	} else {
 		c.activeTransport = transportUPN1TCP
 	}

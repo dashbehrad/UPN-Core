@@ -13,7 +13,7 @@ func (p *LocalProxy) takePooled(ctx context.Context, endpoint, mode string) (net
 	if pool == nil || p.poolKey != key {
 		old := pool
 		var dial func(context.Context) (net.Conn, error)
-		if mode == "ws" {
+		if mode == "wss" {
 			dial = func(dctx context.Context) (net.Conn, error) { return dialWSClient(dctx, endpoint) }
 		} else {
 			dial = func(dctx context.Context) (net.Conn, error) { return dialTuned(dctx, endpoint) }
@@ -46,7 +46,7 @@ func (p *LocalProxy) dialTCPPooled(ctx context.Context, endpoint, peerID, client
 }
 
 func (p *LocalProxy) dialWSPooled(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, error) {
-	conn, err := p.takePooled(ctx, endpoint, "ws")
+	conn, err := p.takePooled(ctx, endpoint, "wss")
 	if err != nil {
 		return nil, err
 	}

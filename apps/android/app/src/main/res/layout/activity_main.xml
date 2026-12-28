@@ -750,7 +750,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="12dp"
                         android:buttonTint="@color/accent_cyan"
-                        android:text="WS (WebSocket)"
+                        android:text="WSS (TLS)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </RadioGroup>
@@ -760,7 +760,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Selected transport: TCP — applies on next connect"
+                    android:text="Selected transport: WSS (TLS) — applies on next connect"
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
