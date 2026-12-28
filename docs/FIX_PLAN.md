@@ -1,4 +1,4 @@
-# Historical plan — superseded by the 1.0.1 implementation; deferred items below describe the state when this plan was written, not current product behavior.
+# Historical plan — superseded by the 1.0.0 implementation; deferred items below describe the state when this plan was written, not current product behavior.
 
 # Prioritized Fix Plan
 

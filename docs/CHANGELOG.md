@@ -1,4 +1,4 @@
-# UPN 1.0.1 — Change summary
+# UPN 1.0.0 — Change summary
 
 This release replaces the earlier plaintext-tunnel behavior with mandatory pin-verified TLS. The server persists its TLS key pair under `/etc/upn/certs`, writes the SPKI SHA-256 pin to `server.pin`, and requires client records with an auth-token hash. Go and Android clients verify the profile pin on each connection and send the token only inside TLS; profiles without a pin must be re-issued.
 

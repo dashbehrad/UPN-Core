@@ -1,4 +1,4 @@
-# Historical snapshot — superseded by the pinned-TLS 1.0.1 behavior documented in `SECURITY_MODEL.md` and `CHANGELOG-1.0.1.md`; findings below describe the earlier audited state.
+# Historical snapshot — superseded by the pinned-TLS 1.0.0 behavior documented in `SECURITY_MODEL.md` and `CHANGELOG.md`; findings below describe the earlier audited state.
 
 # UPN-Core Repository Audit
 

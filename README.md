@@ -2,7 +2,7 @@
 
 UPN is a private tunnel for connecting your devices to an exit server that you operate. It combines a self-hosted server with Windows, command-line, and Android clients.
 
-> **Status:** Version 1.0.1 behavior. This README describes the pinned-TLS release, not older 1.0.0 builds.
+> **Status:** Version 1.0.0 behavior. This README describes the pinned-TLS release, not earlier builds that still used plaintext tunnel transport. See the [change summary](docs/CHANGELOG.md) for what changed.
 
 ## What UPN is
 
@@ -49,7 +49,7 @@ Use the wizard or run:
 sudo upn server add-client <name>
 ```
 
-Transfer the newly issued profile to the intended device using a trusted channel. Import it in the Windows or Android app, or use the CLI profile import command. Do not reuse old 1.0.0 profiles: re-issue them so they carry the server pin and current authentication data.
+Transfer the newly issued profile to the intended device using a trusted channel. Import it in the Windows or Android app, or use the CLI profile import command. Do not reuse profiles issued by earlier builds: re-issue them so they carry the server pin and current authentication data.
 
 ## Clients
 

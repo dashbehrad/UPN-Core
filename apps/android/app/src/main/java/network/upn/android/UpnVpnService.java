@@ -857,7 +857,7 @@ public class UpnVpnService extends VpnService {
                 connection = (HttpURLConnection) new URL("https://api.ipify.org").openConnection(Proxy.NO_PROXY);
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(8000);
-                connection.setRequestProperty("User-Agent", "UPN-Android/1.0.1");
+                connection.setRequestProperty("User-Agent", "UPN-Android/1.0.0");
                 publicIpConnection = connection;
                 if (!isTunnelGenerationActive(gen)) {
                     connection.disconnect();

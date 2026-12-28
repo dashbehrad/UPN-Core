@@ -1,6 +1,6 @@
 # UPN Security Model
 
-This document describes the 1.0.1 pinned-TLS behavior. It supersedes earlier audit-era transport descriptions in this repository.
+This document describes the 1.0.0 pinned-TLS behavior. It supersedes earlier audit-era transport descriptions in this repository.
 
 ## Trust anchors and server identity
 
