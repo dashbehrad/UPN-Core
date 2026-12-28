@@ -146,6 +146,17 @@ On every push and pull request, CI runs Go tests with the race detector, `go vet
 
 Release APKs are signed using a stable keystore held in GitHub Actions secrets. APKs from earlier releases that used a randomly generated signing key cannot be updated in place with the stable-key APK. **Export your profile, uninstall the earlier app, install the new APK, and import the profile again.**
 
+Pushing a `v*` tag runs the release workflow, which needs these repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value |
+| --- | --- |
+| `UPN_KEYSTORE_BASE64` | Base64 of the release keystore file (`.jks`) |
+| `UPN_KEYSTORE_PASSWORD` | Keystore password |
+| `UPN_KEY_ALIAS` | Key alias inside the keystore |
+| `UPN_KEY_PASSWORD` | Password of that key |
+
+Create the keystore once with `keytool -genkeypair -keystore upn-release.jks -alias upn -keyalg RSA -keysize 2048 -validity 10000` (keep a safe backup: every future update must be signed with the same keystore), then encode it with `base64 -w0 upn-release.jks`. If any of the four secrets is missing, the release workflow fails before building the APK.
+
 ## Limitations
 
 - Linux has no TUN mode or system-proxy integration; use the local SOCKS5/HTTP proxy and `upn connect --proxy-env`.
