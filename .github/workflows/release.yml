@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.1)"
+        description: "Release tag (e.g. v1.0.0)"
         required: false
-        default: "v1.0.1"
+        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -175,7 +175,7 @@ jobs:
             install.sh
 
   build-android-apk:
-    name: Build Android APK (UPN-Android-v1.0.1.apk)
+    name: Build Android APK (UPN-Android-v1.0.0.apk)
     needs: prepare-release
     runs-on: ubuntu-latest
 

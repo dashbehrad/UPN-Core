@@ -29,7 +29,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/servervpn"
 )
 
-const CoreVersion = "1.0.1"
+const CoreVersion = "1.0.0"
 
 type serverFileConfig struct {
 	QuicPort            *uint16  `json:"quic_port"`

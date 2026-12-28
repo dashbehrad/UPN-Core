@@ -1,7 +1,7 @@
 ; UPN Windows Installer (Inno Setup)
 [Setup]
 AppName=UPN — Ultimate Private Network
-AppVersion=1.0.1
+AppVersion=1.0.0
 DefaultDirName={autopf}\UPN
 DefaultGroupName=UPN
 OutputBaseFilename=UPN-Setup-x64

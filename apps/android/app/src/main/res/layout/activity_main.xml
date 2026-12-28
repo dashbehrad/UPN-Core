@@ -1058,7 +1058,7 @@
                         android:layout_weight="1"
                         android:fontFamily="monospace"
                         android:gravity="end"
-                        android:text="1.0.1"
+                        android:text="1.0.0"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </LinearLayout>
