@@ -2,6 +2,9 @@
 Description=UPN Secure VPN Core Daemon
 After=network-online.target
 Wants=network-online.target
+# Load the tun module before upnd opens /dev/net/tun.
+Wants=modprobe@tun.service
+After=modprobe@tun.service
 
 [Service]
 Type=simple
@@ -22,7 +25,13 @@ ProtectHome=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 DevicePolicy=closed
-DeviceAllow=char-net-tun rw
+# tun is a misc device (major 10, minor 200), and misc devices are not listed
+# by name in /proc/devices, so DeviceAllow=char-net-tun (and even char-tun)
+# resolves to nothing and is dropped; with DevicePolicy=closed that made
+# open("/dev/net/tun") fail with EPERM. Allow the node path and its
+# major:minor alias, which systemd parses without stat()ing the node.
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/char/10:200 rw
 Restart=on-failure
 RestartSec=3
 

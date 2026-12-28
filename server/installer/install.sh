@@ -187,6 +187,9 @@ if [[ ! -d /run/systemd/system ]]; then
 fi
 
 if [[ ! -c /dev/net/tun ]]; then
+  modprobe tun >/dev/null 2>&1 || true
+fi
+if [[ ! -c /dev/net/tun ]]; then
   echo "Error: /dev/net/tun device is missing." >&2
   exit 1
 fi
@@ -217,12 +220,14 @@ ensure_service_identity_and_paths() {
   fi
 
   mkdir -p /etc/upn/certs
-  chown -R root:upn /etc/upn
-  find /etc/upn -type d -exec chmod 0750 {} +
-  find /etc/upn -type f -exec chmod 0640 {} +
-  # upnd runs as the upn user and persists its generated TLS key, certificate
-  # and server pin in /etc/upn/certs, so the group needs write access there.
-  chmod 0770 /etc/upn/certs
+  apply_upn_permissions
+
+  # Load the tun module at boot so /dev/net/tun exists before the tmpfiles
+  # rule below and the upn-server unit run.
+  mkdir -p /etc/modules-load.d
+  printf '%s\n' 'tun' > "${WORK_DIR}/upn-tun.conf"
+  install_file_atomic "${WORK_DIR}/upn-tun.conf" /etc/modules-load.d/upn-tun.conf 0644
+  modprobe tun >/dev/null 2>&1 || true
 
   mkdir -p /etc/tmpfiles.d
   printf '%s\n' 'z /dev/net/tun 0660 root upn -' > "${WORK_DIR}/upn.conf"
@@ -230,6 +235,19 @@ ensure_service_identity_and_paths() {
   if ! systemd-tmpfiles --create /etc/tmpfiles.d/upn.conf; then
     chown root:upn /dev/net/tun && chmod 0660 /dev/net/tun
   fi
+}
+
+# upnd runs as user/group upn and reads server.json and clients.json, and
+# writes its TLS key, certificate and pin into /etc/upn/certs. Files created by
+# the root-run wizard must therefore belong to root:upn, not root:root.
+apply_upn_permissions() {
+  [[ -d /etc/upn ]] || return 0
+  chown -R root:upn /etc/upn
+  find /etc/upn -type d -exec chmod 0750 {} +
+  find /etc/upn -type f -exec chmod 0640 {} +
+  # upnd runs as the upn user and persists its generated TLS key, certificate
+  # and server pin in /etc/upn/certs, so the group needs write access there.
+  chmod 0770 /etc/upn/certs
 }
 
 ensure_runtime_tools() {
@@ -333,6 +351,10 @@ if [[ -t 0 ]]; then
   echo "Launching UPN server setup wizard..."
   if ! "${INSTALL_BIN_DIR}/upn" server install; then
     echo "Warning: server setup wizard did not complete. Binaries remain installed; rerun 'sudo upn server install'." >&2
+  else
+    # The wizard writes server.json, clients.json and the pin as root; make
+    # sure the service account can read them even if a write was interrupted.
+    apply_upn_permissions
   fi
 else
   echo ""

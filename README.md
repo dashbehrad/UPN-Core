@@ -101,7 +101,7 @@ Split tunneling controls which applications use the tunnel where supported by th
 
 ## Server administration
 
-The server wizard applies firewall rules through the available ufw, firewalld, or nftables backend and prints the server pin. The tunnel subnet is `10.88.0.0/24` (IPv6: `fd88::/64`). `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened.
+The server wizard applies firewall rules through the available ufw, firewalld, or nftables backend and prints the server pin. The tunnel subnet is `10.88.0.0/24` (IPv6: `fd88::/64`). `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened. `/etc/upn` and the files the wizard writes belong to `root:upn` (`0750` directories, `0640` files, `0770` for `/etc/upn/certs`) so the unprivileged `upn` service account can read its config and write its TLS material.
 
 Common commands:
 

@@ -20,20 +20,146 @@ pub const SERVER_CONFIG_PATH: &str = "/etc/upn/server.json";
 pub const CLIENTS_DB_PATH: &str = "/etc/upn/clients.json";
 pub const FIREWALL_LOG_PATH: &str = "/etc/upn/firewall-changes.json";
 pub const SERVER_PIN_PATH: &str = "/etc/upn/certs/server.pin";
+pub const SERVER_STATE_DIR: &str = "/etc/upn";
+const SERVER_CERTS_SUBDIR: &str = "certs";
 pub const DEFAULT_TUNNEL_SUBNET: &str = "10.88.0.0/24";
 pub const DEFAULT_TUNNEL_IPV6_PREFIX: &str = "fd88::";
+/// System account that owns the server state and runs the systemd unit
+/// (`User=upn`, `Group=upn`).
+pub const SERVICE_GROUP: &str = "upn";
+
+/// Extract the numeric gid of `name` from an `/etc/group` formatted database.
+fn parse_group_gid(content: &str, name: &str) -> Option<u32> {
+    content.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        fields.next()?; // password placeholder
+        fields.next()?.parse().ok()
+    })
+}
+
+/// Resolve the gid of the `upn` group. The systemd unit runs upnd as user and
+/// group `upn`, so the wizard has to hand files to that group explicitly; the
+/// gid comes from the host account database (with a `getent` fallback for
+/// NSS-backed directories) instead of being assumed.
+fn upn_group_gid() -> Option<u32> {
+    fs::read_to_string("/etc/group")
+        .ok()
+        .and_then(|content| parse_group_gid(&content, SERVICE_GROUP))
+        .or_else(|| {
+            Command::new("getent")
+                .args(["group", SERVICE_GROUP])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    parse_group_gid(&String::from_utf8_lossy(&out.stdout), SERVICE_GROUP)
+                })
+        })
+}
+
+/// Apply a file mode and, when the gid is known, `uid:gid` ownership.
+#[cfg(unix)]
+fn restrict_path(path: &Path, mode: u32, uid: u32, gid: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::{chown, PermissionsExt};
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    if let Some(gid) = gid {
+        chown(path, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
 
 /// The wizard runs as root, but upnd reads its config and client database as
-/// the unprivileged `upn` group. Make those files group-readable regardless of
-/// the caller's umask.
+/// the unprivileged `upn` user and persists its TLS key, certificate and pin
+/// in `/etc/upn/certs`. Setting the mode alone leaves files owned by
+/// `root:root`, which the `upn` user cannot read (server.json, clients.json)
+/// or rewrite (certs); so change ownership to root:<upn group> as well.
 #[cfg(unix)]
-fn restrict_to_root_and_upn_group(path: &str, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+fn restrict_to_root_and_upn_group(path: &Path, mode: u32) {
+    let gid = upn_group_gid();
+    if let Err(err) = restrict_path(path, mode, 0, gid) {
+        eprintln!(
+            "WARNING: could not set owner root:{} and mode {mode:o} on {}: {err}",
+            SERVICE_GROUP,
+            path.display()
+        );
+    }
+    if gid.is_none() {
+        eprintln!(
+            "WARNING: group '{}' does not exist; {} stays owned by the calling user and upnd may be unable to access it",
+            SERVICE_GROUP,
+            path.display()
+        );
+    }
 }
 
 #[cfg(not(unix))]
-fn restrict_to_root_and_upn_group(_path: &str, _mode: u32) {}
+fn restrict_to_root_and_upn_group(_path: &Path, _mode: u32) {}
+
+/// Create `/etc/upn` and `/etc/upn/certs` with the ownership and modes the
+/// service expects: the state directory is traversable by the `upn` group and
+/// the certs directory is group-writable because upnd generates the key,
+/// certificate and pin there.
+fn prepare_server_directories(base: &Path) -> Result<(), String> {
+    let certs = base.join(SERVER_CERTS_SUBDIR);
+    fs::create_dir_all(&certs).map_err(|e| format!("cannot create {}: {e}", certs.display()))?;
+    restrict_to_root_and_upn_group(base, 0o750);
+    restrict_to_root_and_upn_group(&certs, 0o770);
+    Ok(())
+}
+
+/// The unit runs upnd as `User=upn Group=upn`. The installer creates that
+/// account; recreate whatever is missing so the wizard always has a valid
+/// chown target and the service can start under its own identity.
+#[cfg(unix)]
+fn ensure_service_identity() -> Result<(), String> {
+    if upn_group_gid().is_none() {
+        let status = Command::new("groupadd")
+            .args(["--system", SERVICE_GROUP])
+            .status()
+            .map_err(|e| format!("cannot run groupadd: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "cannot create the '{}' system group required by upn-server",
+                SERVICE_GROUP
+            ));
+        }
+    }
+    let user_exists = Command::new("id")
+        .args(["-u", SERVICE_GROUP])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !user_exists {
+        let status = Command::new("useradd")
+            .args([
+                "--system",
+                "--gid",
+                SERVICE_GROUP,
+                "--no-create-home",
+                "--home-dir",
+                "/nonexistent",
+                "--shell",
+                "/usr/sbin/nologin",
+                SERVICE_GROUP,
+            ])
+            .status()
+            .map_err(|e| format!("cannot run useradd: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "cannot create the '{}' system user required by upn-server",
+                SERVICE_GROUP
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_service_identity() -> Result<(), String> {
+    Err("The UPN server installer is supported on Linux only.".into())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -214,6 +340,7 @@ pub fn run_install_wizard() -> Result<(), String> {
     if unsafe_euid() != 0 {
         return Err("Root privileges are required to run `upn server install`.".into());
     }
+    ensure_service_identity()?;
 
     println!("\n=== UPN Server Setup (3 Steps) ===");
     println!("Press Enter to accept defaults in [brackets].\n");
@@ -246,7 +373,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         return Err("Setup cancelled by user.".into());
     }
 
-    fs::create_dir_all("/etc/upn").map_err(|e| e.to_string())?;
+    prepare_server_directories(Path::new(SERVER_STATE_DIR))?;
     enable_ip_forwarding();
     let cfg = ServerConfig {
         display_name: "UPN Gateway".to_string(),
@@ -272,7 +399,7 @@ pub fn run_install_wizard() -> Result<(), String> {
     };
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(SERVER_CONFIG_PATH, json).map_err(|e| e.to_string())?;
-    restrict_to_root_and_upn_group(SERVER_CONFIG_PATH, 0o640);
+    restrict_to_root_and_upn_group(Path::new(SERVER_CONFIG_PATH), 0o640);
     let backend = detect_firewall_backend();
     if let Some(backend) = backend {
         let applied = apply_firewall(&backend, &used_ports);
@@ -300,6 +427,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    restrict_to_root_and_upn_group(Path::new(FIREWALL_LOG_PATH), 0o640);
 
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
     let _ = Command::new("systemctl")
@@ -310,9 +438,11 @@ pub fn run_install_wizard() -> Result<(), String> {
         .status();
 
     let server_pin = obtain_server_pin(&cfg)?;
-    fs::create_dir_all(Path::new(SERVER_PIN_PATH).parent().unwrap()).map_err(|e| e.to_string())?;
+    // The service may have created its own files in the meantime; re-assert
+    // the directory ownership so upnd can keep writing its TLS material.
+    prepare_server_directories(Path::new(SERVER_STATE_DIR))?;
     fs::write(SERVER_PIN_PATH, format!("{server_pin}\n")).map_err(|e| e.to_string())?;
-    restrict_to_root_and_upn_group(SERVER_PIN_PATH, 0o640);
+    restrict_to_root_and_upn_group(Path::new(SERVER_PIN_PATH), 0o640);
     println!("Server certificate pin: {server_pin}");
     println!("Verify this pin matches the one shown on every client device before connecting.");
 
@@ -341,6 +471,18 @@ fn enable_ip_forwarding() {
         .args(["-w", "net.ipv4.ip_forward=1"])
         .status();
     let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+}
+
+/// Persist the client database and hand it to the `upn` group, because upnd
+/// authenticates tunnel clients by reading it as the unprivileged service user.
+pub fn save_clients(clients: &[ClientRecord]) -> Result<(), String> {
+    fs::write(
+        CLIENTS_DB_PATH,
+        serde_json::to_string_pretty(clients).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    restrict_to_root_and_upn_group(Path::new(CLIENTS_DB_PATH), 0o640);
+    Ok(())
 }
 
 pub fn create_and_register_client(
@@ -382,12 +524,7 @@ pub fn create_and_register_client(
         revoked: false,
     };
     clients.push(rec.clone());
-    fs::write(
-        CLIENTS_DB_PATH,
-        serde_json::to_string_pretty(&clients).unwrap(),
-    )
-    .map_err(|e| e.to_string())?;
-    restrict_to_root_and_upn_group(CLIENTS_DB_PATH, 0o640);
+    save_clients(&clients)?;
 
     let mut endpoints = Vec::new();
     if let Some(p) = cfg.ws_port {
@@ -696,6 +833,7 @@ pub fn uninstall_plan(purge: bool, backend: &str, ports: &[u16]) -> Vec<Uninstal
         UninstallAction::RemovePath("/usr/local/bin/upn"),
         UninstallAction::RemovePath("/etc/sysctl.d/99-upn-forward.conf"),
         UninstallAction::RemovePath("/etc/tmpfiles.d/upn.conf"),
+        UninstallAction::RemovePath("/etc/modules-load.d/upn-tun.conf"),
         UninstallAction::DeleteNftTable,
     ];
     if backend == "ufw" {
@@ -923,5 +1061,129 @@ mod tests {
             validate_ubuntu_or_debian(deb).unwrap(),
             ("debian".into(), "12".into())
         );
+    }
+
+    #[test]
+    fn group_database_lookup_matches_exact_group_name() {
+        let groups = "root:x:0:\nupn:x:995:\nupn-backup:x:996:\n";
+        assert_eq!(super::parse_group_gid(groups, "upn"), Some(995));
+        assert_eq!(super::parse_group_gid(groups, "upn-backup"), Some(996));
+        assert_eq!(super::parse_group_gid(groups, "missing"), None);
+        assert_eq!(super::parse_group_gid("upn:x:not-a-gid:\n", "upn"), None);
+    }
+
+    #[test]
+    fn server_unit_allows_the_tun_device_by_path_and_major_minor() {
+        // tun is a misc device (10:200), and misc devices are not listed by
+        // name in /proc/devices. DeviceAllow=char-net-tun was silently dropped,
+        // and DevicePolicy=closed then made open("/dev/net/tun") fail with
+        // EPERM. The unit must allow the node and its /dev/char/10:200 alias.
+        let unit = include_str!("../../../server/service/upn-server.service");
+        let directives: Vec<&str> = unit
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("DeviceAllow="))
+            .collect();
+        assert!(unit.contains("DevicePolicy=closed"));
+        assert!(directives.contains(&"DeviceAllow=/dev/net/tun rw"));
+        assert!(directives.contains(&"DeviceAllow=/dev/char/10:200 rw"));
+        assert!(!directives
+            .iter()
+            .any(|line| line.starts_with("DeviceAllow=char-")));
+        assert!(unit.contains("Wants=modprobe@tun.service"));
+        assert!(unit.contains("After=modprobe@tun.service"));
+    }
+
+    #[cfg(unix)]
+    mod unix_ownership {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::PathBuf;
+
+        fn running_as_root() -> bool {
+            // /proc/self is owned by the effective uid on Linux.
+            fs::metadata("/proc/self")
+                .map(|meta| meta.uid() == 0)
+                .unwrap_or(false)
+        }
+
+        fn temp_dir(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("upn-{name}-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn server_directories_are_group_traversable_and_certs_group_writable() {
+            let base = temp_dir("layout");
+            super::super::prepare_server_directories(&base).unwrap();
+            let state_mode = fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+            let certs_mode = fs::metadata(base.join("certs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(state_mode, 0o750);
+            assert_eq!(certs_mode, 0o770);
+            // Running it again on an existing tree must keep the same layout.
+            super::super::prepare_server_directories(&base).unwrap();
+            assert_eq!(
+                fs::metadata(base.join("certs"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o770
+            );
+            // On a host that has the upn group (for example a real server),
+            // running as root must also hand both directories to root:<upn>.
+            if running_as_root() {
+                if let Some(gid) = super::super::upn_group_gid() {
+                    for path in [&base, &base.join("certs")] {
+                        let meta = fs::metadata(path).unwrap();
+                        assert_eq!(meta.uid(), 0);
+                        assert_eq!(meta.gid(), gid);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn restrict_path_applies_mode_and_ownership() {
+            let dir = temp_dir("restrict");
+            let file = dir.join("server.json");
+            fs::write(&file, "{}").unwrap();
+            let before = fs::metadata(&file).unwrap();
+            // Chowning to the current owner succeeds for unprivileged test
+            // runners too, so this exercises the chown call without root.
+            super::super::restrict_path(&file, 0o640, before.uid(), Some(before.gid())).unwrap();
+            let after = fs::metadata(&file).unwrap();
+            assert_eq!(after.permissions().mode() & 0o777, 0o640);
+            assert_eq!(after.uid(), before.uid());
+            assert_eq!(after.gid(), before.gid());
+            // As root with the upn group present, the wizard's call must move
+            // the file to root:<upn gid>, not leave it at root:root.
+            if running_as_root() {
+                if let Some(gid) = super::super::upn_group_gid() {
+                    super::super::restrict_path(&file, 0o640, 0, Some(gid)).unwrap();
+                    let meta = fs::metadata(&file).unwrap();
+                    assert_eq!((meta.uid(), meta.gid()), (0, gid));
+                    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn restrict_path_still_restricts_mode_when_group_is_unknown() {
+            let dir = temp_dir("nogroup");
+            let file = dir.join("server.pin");
+            fs::write(&file, "pin").unwrap();
+            super::super::restrict_path(&file, 0o640, 0, None).unwrap();
+            let after = fs::metadata(&file).unwrap();
+            assert_eq!(after.permissions().mode() & 0o777, 0o640);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

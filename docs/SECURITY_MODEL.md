@@ -37,6 +37,12 @@ Server key rotation changes the SPKI and therefore the pin. Existing profiles wi
 
 Android verifies the pin from the imported profile on every connection and fails closed on missing or mismatched pins. The profile and its pin are held as app configuration; this mechanism is not a hardware-backed trust store or a remote pin-update channel. Protect device access and profile exports accordingly. Re-import a profile issued by the server when the pin changes.
 
+## Server service account and file ownership
+
+`upn-server` runs as `User=upn Group=upn` under `DevicePolicy=closed`. The installer and the setup wizard give `/etc/upn` and everything in it to `root:upn`: directories are `0750`, files `0640`, and `/etc/upn/certs` is `0770` because upnd generates its TLS key, certificate and pin there as the `upn` user. Files left as `root:root` cannot be read by the service account, which leaves the tunnel listeners down.
+
+The unit allows the TUN device by path and major:minor (`DeviceAllow=/dev/net/tun rw` and `DeviceAllow=/dev/char/10:200 rw`) and loads the `tun` module through `modprobe@tun.service`. Device group names (`DeviceAllow=char-...`) are resolved against `/proc/devices`, which does not list misc devices such as tun, so such an entry is dropped and the open fails with EPERM.
+
 ## Operational requirements
 
 - Restrict access to `/etc/upn/certs`, client records, and profile exports.

@@ -19,8 +19,8 @@ use upn_shared::ipc::IpcClient;
 
 use crate::app::{InputMode, TuiApp, TuiTab};
 use crate::server_mgmt::{
-    create_and_register_client, prompt_hidden_password, run_install_wizard, ClientRecord,
-    ServerConfig, CLIENTS_DB_PATH, SERVER_CONFIG_PATH,
+    create_and_register_client, prompt_hidden_password, run_install_wizard, save_clients,
+    ClientRecord, ServerConfig, CLIENTS_DB_PATH, SERVER_CONFIG_PATH,
 };
 
 #[derive(Parser)]
@@ -285,11 +285,10 @@ fn handle_server_command(action: ServerCommands) {
                 eprintln!("Client {client_id} not found.");
                 std::process::exit(1);
             }
-            std::fs::write(
-                CLIENTS_DB_PATH,
-                serde_json::to_string_pretty(&clients).unwrap(),
-            )
-            .unwrap();
+            if let Err(e) = save_clients(&clients) {
+                eprintln!("Failed to update the client database: {e}");
+                std::process::exit(1);
+            }
             println!("Revoked client {client_id}");
         }
         ServerCommands::Uninstall { purge } => server_mgmt::uninstall_server(purge),
