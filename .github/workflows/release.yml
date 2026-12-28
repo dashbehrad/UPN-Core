@@ -15,8 +15,36 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Prepare GitHub release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Ensure the release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" || ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --target "$GITHUB_SHA" \
+              --title "UPN Core $TAG" \
+              --notes "Release assets for **$TAG** are being built — downloads, checksums and full notes appear here automatically when the build finishes."
+          fi
+
   build-windows-exe:
     name: Build Windows Installer (UPN-Setup-x64.exe)
+    needs: prepare-release
     runs-on: windows-latest
 
     steps:
@@ -81,13 +109,15 @@ jobs:
       - name: Publish Windows Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: false
+          overwrite_files: true
           files: |
             packaging/windows/Output/UPN-Setup-x64.exe
 
   build-linux:
     name: Build Native Linux (${{ matrix.arch }})
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -137,8 +167,9 @@ jobs:
       - name: Publish Linux Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: false
+          overwrite_files: true
           files: |
             upnd-linux-${{ matrix.arch }}
             upn-linux-${{ matrix.arch }}
@@ -147,6 +178,7 @@ jobs:
 
   build-android-apk:
     name: Build Android APK (UPN-Android-v1.0.0.apk)
+    needs: prepare-release
     runs-on: ubuntu-latest
 
     steps:
@@ -190,26 +222,59 @@ jobs:
       - name: Publish Android Release Asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: false
+          overwrite_files: true
           files: UPN-Android-v*.apk
 
-  publish-checksums:
-    name: Publish checksums.txt
-    needs: [build-windows-exe, build-linux, build-android-apk]
+  finalize-release:
+    name: Publish checksums & release notes
+    needs: [prepare-release, build-windows-exe, build-linux, build-android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Compute and upload release checksums
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release assets & publish checksums
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          gh release download "$TAG" --dir dist --clobber
-          cd dist
-          rm -f checksums.txt checksums.txt.sig
-          sha256sum * > checksums.txt
-          cat checksums.txt
-          gh release upload "$TAG" checksums.txt --clobber
+          gh release download "$TAG" --repo "$REPO" --dir dist --clobber
+          rm -f dist/checksums.txt
+          (cd dist && sha256sum * > checksums.txt && cat checksums.txt)
+          gh release upload "$TAG" dist/checksums.txt --repo "$REPO" --clobber
+
+      - name: Generate changelog notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          if ! gh api "repos/$REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body > generated-notes.md; then
+            : > generated-notes.md
+          fi
+
+      - name: Render and publish release body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/build_release_notes.py \
+            --repo "$REPO" \
+            --tag "$TAG" \
+            --dist dist \
+            --notes generated-notes.md \
+            --out release-notes.md
+          cat release-notes.md
+          gh release edit "$TAG" \
+            --repo "$REPO" \
+            --title "UPN Core $TAG" \
+            --notes-file release-notes.md
