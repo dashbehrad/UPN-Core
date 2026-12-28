@@ -32,9 +32,21 @@ type LocalProxy struct {
 	serverPeerID     string
 	clientID         string
 	authToken        string
+	transportMode    string
 	rxBytes          atomic.Uint64
 	txBytes          atomic.Uint64
 	cancel           context.CancelFunc
+}
+
+// SetTransportMode selects the upstream transport: "tcp" (default) or "udp".
+func (p *LocalProxy) SetTransportMode(mode string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mode == "udp" {
+		p.transportMode = "udp"
+	} else {
+		p.transportMode = "tcp"
+	}
 }
 
 func NewLocalProxy() *LocalProxy {
@@ -115,11 +127,15 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 	peerID := p.serverPeerID
 	clientID := p.clientID
 	authToken := p.authToken
+	transportMode := p.transportMode
 	p.mu.Unlock()
 
 	if endpoint == "" {
 		dialer := &net.Dialer{Timeout: 8 * time.Second}
 		return dialer.DialContext(ctx, "tcp", target)
+	}
+	if transportMode == "udp" {
+		return dialUDPUpstream(ctx, endpoint, peerID, clientID, target, authToken)
 	}
 
 	conn, resp, err := dialAndHandshake(ctx, endpoint, peerID, clientID, target, authToken)
@@ -385,6 +401,9 @@ func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn)
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
 	}()
 	go func() {
 		defer wg.Done()

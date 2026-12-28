@@ -724,9 +724,45 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:lineSpacingMultiplier="1.3"
-                    android:text="Android captures all device IPv4 traffic with its VPN service. Packets are carried over a protected TCP session to your UPN server, which assigns a private address and NATs traffic to the internet."
+                    android:text="Android captures all device IPv4 traffic with its VPN service. Packets are carried to your UPN server over the selected transport: TCP (UPN2 stream) or UDP (datagram tunnel). The server assigns a private address and NATs traffic to the internet."
                     android:textColor="@color/text_muted"
                     android:textSize="13sp" />
+
+                <RadioGroup
+                    android:id="@+id/transportGroup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/transportTcp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:buttonTint="@color/accent_cyan"
+                        android:text="TCP"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <RadioButton
+                        android:id="@+id/transportUdp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:buttonTint="@color/accent_cyan"
+                        android:text="UDP"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+                </RadioGroup>
+
+                <TextView
+                    android:id="@+id/transportActive"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Selected transport: TCP — applies on next connect"
+                    android:textColor="@color/text_muted"
+                    android:textSize="12sp" />
             </LinearLayout>
 
             <LinearLayout

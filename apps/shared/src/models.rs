@@ -20,6 +20,15 @@ pub enum ConnectionMode {
     Tun,
 }
 
+/// Upstream transport used by the core to reach the UPN server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    Tcp,
+    Udp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ClientCredentials {
     pub client_id: String,
@@ -119,6 +128,8 @@ pub struct StatusSnapshot {
     pub state: ConnectionState,
     pub active_profile_id: String,
     pub mode: ConnectionMode,
+    #[serde(default)]
+    pub transport: TransportMode,
     pub active_transport: String,
     pub exit_node: String,
     pub session_started_at: i64,

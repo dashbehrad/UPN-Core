@@ -38,11 +38,20 @@ const (
 // transportUPN1TCP is the transport actually used by the working data plane:
 // the local proxy speaks UPN1 over a plain TCP connection to the server.
 const transportUPN1TCP = "upn1_tcp"
+const transportUPN1UDP = "upn1_udp"
+
+// Transport preferences select whether the local proxy reaches the server
+// over TCP (UPN1) or a reliable KCP stream over UDP (UPN1U).
+const (
+	TransportTCP = "tcp"
+	TransportUDP = "udp"
+)
 
 type StatusSnapshot struct {
 	State            ConnectionState `json:"state"`
 	ActiveProfileID  string          `json:"active_profile_id"`
 	Mode             ConnectionMode  `json:"mode"`
+	Transport        string          `json:"transport"`
 	ActiveTransport  string          `json:"active_transport"`
 	ExitNode         string          `json:"exit_node"`
 	SessionStartedAt int64           `json:"session_started_at"`
@@ -78,6 +87,7 @@ type Controller struct {
 	mu               sync.RWMutex
 	state            ConnectionState
 	mode             ConnectionMode
+	transport        string
 	activeTransport  string
 	exitNode         string
 	sessionStartedAt int64
@@ -109,13 +119,14 @@ func NewController() *Controller {
 		log.Printf("sysproxy recovery: %v", err)
 	}
 	return &Controller{
-		state:    StateDisconnected,
-		mode:     ModeSystemProxy,
-		profiles: profile.NewStore(),
-		dns:      dns.NewManager(),
-		proxy:    transport.NewLocalProxy(),
-		tun:      tunnel.NewManager(),
-		subs:     make(map[chan Event]struct{}),
+		state:     StateDisconnected,
+		mode:      ModeSystemProxy,
+		transport: TransportTCP,
+		profiles:  profile.NewStore(),
+		dns:       dns.NewManager(),
+		proxy:     transport.NewLocalProxy(),
+		tun:       tunnel.NewManager(),
+		subs:      make(map[chan Event]struct{}),
 	}
 }
 
@@ -156,6 +167,7 @@ func (c *Controller) Status() StatusSnapshot {
 		State:            c.state,
 		ActiveProfileID:  activeID,
 		Mode:             c.mode,
+		Transport:        c.transportOrDefault(),
 		ActiveTransport:  c.activeTransport,
 		ExitNode:         c.exitNode,
 		SessionStartedAt: c.sessionStartedAt,
@@ -194,11 +206,47 @@ func (c *Controller) Connect(profileID string) error {
 	c.activeTransport = ""
 	c.exitNode = ""
 	mode := c.mode
+	preferredTransport := c.transportOrDefault()
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
-	go c.performConnect(ctx, gen, done, activeProfile, mode)
+	go c.performConnect(ctx, gen, done, activeProfile, mode, preferredTransport)
+	return nil
+}
+
+func (c *Controller) transportOrDefault() string {
+	if c.transport == TransportUDP {
+		return TransportUDP
+	}
+	return TransportTCP
+}
+
+// Transport returns the configured upstream transport ("tcp" or "udp").
+func (c *Controller) Transport() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.transportOrDefault()
+}
+
+// SetTransport selects the transport used for the next connection. Switching
+// while connected requires a disconnect first so the active data plane is
+// torn down cleanly.
+func (c *Controller) SetTransport(mode string) error {
+	if mode != TransportTCP && mode != TransportUDP {
+		return fmt.Errorf("invalid transport %q", mode)
+	}
+	c.mu.Lock()
+	if c.state == StateConnecting || c.state == StateConnected || c.state == StateDisconnecting {
+		c.mu.Unlock()
+		return fmt.Errorf("cannot change transport while %s; disconnect first", c.state)
+	}
+	changed := c.transport != mode
+	c.transport = mode
+	c.mu.Unlock()
+	if changed {
+		c.emit(Event{Type: "state_changed", Payload: c.Status()})
+	}
 	return nil
 }
 
@@ -209,7 +257,7 @@ func (c *Controller) stillConnecting(gen uint64) bool {
 	return c.connectGen == gen && c.state == StateConnecting
 }
 
-func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode) {
+func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode, preferredTransport string) {
 	defer close(done)
 
 	if ctx.Err() != nil || !c.stillConnecting(gen) {
@@ -253,6 +301,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 			return
 		}
 	} else {
+		c.proxy.SetTransportMode(preferredTransport)
 		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
@@ -316,6 +365,8 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	c.state = StateConnected
 	if mode == ModeTUN {
 		c.activeTransport = "tun"
+	} else if preferredTransport == TransportUDP {
+		c.activeTransport = transportUPN1UDP
 	} else {
 		c.activeTransport = transportUPN1TCP
 	}

@@ -23,6 +23,7 @@ public final class TunnelState {
         public int mtu = 0;
         public String dns = "";
         public String dnsSource = "";
+        public String transport = "tcp";
         public String dnsError = "";
         public long dnsRevision = 0;
         public long rttMs = -1;
@@ -42,6 +43,7 @@ public final class TunnelState {
             s.mtu = mtu;
             s.dns = dns;
             s.dnsSource = dnsSource;
+            s.transport = transport;
             s.dnsError = dnsError;
             s.dnsRevision = dnsRevision;
             s.rttMs = rttMs;

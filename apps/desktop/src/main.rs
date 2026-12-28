@@ -13,7 +13,7 @@ use upn_shared::configuration::import_from_uri;
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
     ConnectionMode, DnsConfig, DnsState, Language, Localizer, MetricsSnapshot, ProfileSummary,
-    StatusSnapshot,
+    StatusSnapshot, TransportMode,
 };
 
 use crate::ui::settings::AppPreferences;
@@ -125,6 +125,7 @@ enum Message {
     Disconnect,
     CancelConnect,
     SelectMode(ConnectionMode),
+    SelectTransport(TransportMode),
     RunDiagnostics,
     SearchChanged(String),
     UriChanged(String),
@@ -372,6 +373,18 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
+            Message::SelectTransport(transport) => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.set_transport(transport)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionResult,
+                );
+            }
             Message::SearchChanged(q) => self.search_query = q,
             Message::UriChanged(u) => self.uri_input = u,
             Message::PasswordChanged(p) => self.password_input = p,
@@ -502,6 +515,7 @@ impl UpnDesktopApp {
             Page::Settings => ui::settings::view(
                 loc,
                 self.status.mode,
+                self.status.transport,
                 &self.dns_state,
                 self.dns_mode_custom,
                 &self.dns_pv4,
@@ -511,6 +525,7 @@ impl UpnDesktopApp {
                 &self.prefs,
                 self.feedback.as_deref(),
                 Message::SelectMode,
+                Message::SelectTransport,
                 Message::ToggleDnsCustom,
                 Message::DnsPv4,
                 Message::DnsSv4,

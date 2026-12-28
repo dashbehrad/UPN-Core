@@ -89,6 +89,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TextView dnsScopeHint;
     private TextView dnsFeedback;
 
+    private RadioGroup transportGroup;
+    private RadioButton transportTcp;
+    private RadioButton transportUdp;
+    private TextView transportActive;
+
     private int activeTab = 0;
     private boolean pendingConnect = false;
     private boolean dnsSecondaryVisible = false;
@@ -149,6 +154,30 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         dnsActiveValue = findViewById(R.id.dnsActiveValue);
         dnsScopeHint = findViewById(R.id.dnsScopeHint);
         dnsFeedback = findViewById(R.id.dnsFeedback);
+
+        transportGroup = findViewById(R.id.transportGroup);
+        transportTcp = findViewById(R.id.transportTcp);
+        transportUdp = findViewById(R.id.transportUdp);
+        transportActive = findViewById(R.id.transportActive);
+
+        final TransportPrefs transportPrefs = new TransportPrefs(this);
+        if (TransportPrefs.UDP.equals(transportPrefs.get())) {
+            transportUdp.setChecked(true);
+        } else {
+            transportTcp.setChecked(true);
+        }
+        transportGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            String mode = checkedId == R.id.transportUdp ? TransportPrefs.UDP : TransportPrefs.TCP;
+            if (!mode.equals(transportPrefs.get())) {
+                transportPrefs.set(mode);
+                TunnelState.Status state = TunnelState.get().status;
+                if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+                    Toast.makeText(this, "Transport saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
+                }
+            }
+            updateTransportStatus();
+        });
+        updateTransportStatus();
 
         tabHome.setOnClickListener(v -> selectTab(0));
         tabConfigs.setOnClickListener(v -> selectTab(1));
@@ -340,6 +369,23 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         refreshDnsActiveDisplay();
         handlePendingDnsResult(snapshot);
+        updateTransportStatus();
+    }
+
+    private void updateTransportStatus() {
+        if (transportActive == null) {
+            return;
+        }
+        TunnelState.Snapshot snapshot = TunnelState.get();
+        String selected = new TransportPrefs(this).get();
+        String selectedLabel = TransportPrefs.UDP.equals(selected) ? "UDP" : "TCP";
+        if (snapshot.status == TunnelState.Status.CONNECTED
+                || snapshot.status == TunnelState.Status.CONNECTING) {
+            String active = TransportPrefs.UDP.equals(snapshot.transport) ? "UDP" : "TCP";
+            transportActive.setText("Tunnel transport: " + active);
+        } else {
+            transportActive.setText("Selected transport: " + selectedLabel + " — applies on next connect");
+        }
     }
 
     private void setDnsLoading(boolean loading) {

@@ -33,6 +33,12 @@ func (*RawServer) Release([4]byte) {}
 
 func (*RawServer) Handle(net.Conn, *bufio.Reader, [4]byte) {}
 
+func (*RawServer) AttachClient([4]byte, func([]byte)) func() {
+	return func() {}
+}
+
+func (*RawServer) InjectClientPacket([4]byte, []byte) {}
+
 func (*RawServer) Info() (int, string) { return 0, "" }
 
 func (*RawServer) Close() error { return nil }

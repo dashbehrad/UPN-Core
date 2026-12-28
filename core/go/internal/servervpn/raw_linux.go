@@ -187,7 +187,10 @@ func enableForwarding() {
 		return
 	}
 	if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil {
-		log.Printf("upn: warning: cannot enable IPv4 forwarding: %v", err)
+		log.Printf("upn: warning: cannot enable IPv4 forwarding via %s: %v", path, err)
+	}
+	if out, err := runCmd("sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
+		log.Printf("upn: warning: IPv4 forwarding is disabled and could not be enabled (%v %s); tunnel clients will connect but internet traffic will not flow", err, out)
 	}
 }
 
@@ -217,6 +220,15 @@ func (s *RawServer) setupNAT() {
 		_, _ = runCmd("nft", "flush", "chain", "ip", "upn_nat", "post")
 		if _, err := runCmd("nft", "add", "rule", "ip", "upn_nat", "post", "ip", "saddr", subnet, "masquerade"); err != nil {
 			log.Printf("upn: warning: nft masquerade failed: %v", err)
+		}
+		_, _ = runCmd("nft", "add", "table", "ip", "upn_forward")
+		_, _ = runCmd("nft", "add", "chain", "ip", "upn_forward", "forward", "{ type filter hook forward priority filter ; }")
+		_, _ = runCmd("nft", "flush", "chain", "ip", "upn_forward", "forward")
+		if _, err := runCmd("nft", "add", "rule", "ip", "upn_forward", "forward", "ip", "saddr", subnet, "accept"); err != nil {
+			log.Printf("upn: warning: nft forward accept (source) failed: %v", err)
+		}
+		if _, err := runCmd("nft", "add", "rule", "ip", "upn_forward", "forward", "ip", "daddr", subnet, "accept"); err != nil {
+			log.Printf("upn: warning: nft forward accept (destination) failed: %v", err)
 		}
 		return
 	}
@@ -339,6 +351,53 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 			return
 		}
 	}
+}
+
+// AttachClient delivers TUN packets addressed to ip to deliver and returns a
+// cleanup function that removes the client and releases its address. It is
+// used by the UDP raw tunnel, where packets are delivered as datagrams instead
+// of over a TCP stream.
+func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
+	c := &rawClient{
+		send: make(chan []byte, 512),
+		done: make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.clients[ip] = c
+	s.mu.Unlock()
+	go func() {
+		for {
+			select {
+			case pkt := <-c.send:
+				deliver(pkt)
+			case <-c.done:
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.doneOnce.Do(func() { close(c.done) })
+			s.mu.Lock()
+			if cur, ok := s.clients[ip]; ok && cur == c {
+				delete(s.clients, ip)
+			}
+			delete(s.reserved, ip)
+			s.mu.Unlock()
+		})
+	}
+}
+
+// InjectClientPacket validates and writes an IPv4 packet received from the
+// client that owns ip onto the shared TUN device.
+func (s *RawServer) InjectClientPacket(ip [4]byte, pkt []byte) {
+	if !s.acceptsClientPacket(pkt, ip) {
+		return
+	}
+	s.tunMu.Lock()
+	_, _ = s.tun.Write(pkt)
+	s.tunMu.Unlock()
 }
 
 // acceptsClientPacket enforces source-address validation (a client may only

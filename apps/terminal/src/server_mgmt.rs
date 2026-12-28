@@ -230,6 +230,7 @@ pub fn run_install_wizard() -> Result<(), String> {
     }
 
     fs::create_dir_all("/etc/upn").map_err(|e| e.to_string())?;
+    enable_ip_forwarding();
     let cfg = ServerConfig {
         display_name: "UPN Gateway".to_string(),
         public_endpoint: public_endpoint.clone(),
@@ -276,6 +277,20 @@ pub fn run_install_wizard() -> Result<(), String> {
     println!("\nSaved client configuration to {out_file}");
     println!("URI: {uri}");
     Ok(())
+}
+
+fn enable_ip_forwarding() {
+    // Raw IPv4 tunnels (UPN2 TCP and UPN2U UDP) only work when the kernel
+    // forwards packets between the upn-srv0 TUN device and the internet.
+    let _ = fs::create_dir_all("/etc/sysctl.d");
+    let _ = fs::write(
+        "/etc/sysctl.d/99-upn-forward.conf",
+        "net.ipv4.ip_forward=1\n",
+    );
+    let _ = Command::new("sysctl")
+        .args(["-w", "net.ipv4.ip_forward=1"])
+        .status();
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
 }
 
 pub fn create_and_register_client(

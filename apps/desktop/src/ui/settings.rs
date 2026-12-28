@@ -1,6 +1,6 @@
-use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input, Space};
 use iced::{Element, Length};
-use upn_shared::{ConnectionMode, DnsState, Localizer};
+use upn_shared::{ConnectionMode, DnsState, Localizer, TransportMode};
 
 use crate::theme::{
     align_for, badge_style, card_style, input_style, ltr_isolate, primary_button_style,
@@ -31,6 +31,7 @@ impl Default for AppPreferences {
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
     current_mode: ConnectionMode,
+    transport: TransportMode,
     dns_state: &'a DnsState,
     dns_mode_custom: bool,
     p_v4: &'a str,
@@ -40,6 +41,7 @@ pub fn view<'a, Message: Clone + 'a>(
     prefs: &'a AppPreferences,
     feedback: Option<&'a str>,
     on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
+    on_select_transport: impl Fn(TransportMode) -> Message + 'a,
     on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
     on_pv4: impl Fn(String) -> Message + 'a,
     on_sv4: impl Fn(String) -> Message + 'a,
@@ -83,6 +85,39 @@ pub fn view<'a, Message: Clone + 'a>(
             } else {
                 text("").size(12)
             },
+            Space::with_height(8),
+            text("Connection Transport")
+                .size(14)
+                .color(TEXT_PRIMARY),
+            row![
+                button(text("TCP").size(14))
+                    .padding([9, 18])
+                    .style(if transport == TransportMode::Tcp {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(on_select_transport(TransportMode::Tcp)),
+                button(text("UDP").size(14))
+                    .padding([9, 18])
+                    .style(if transport == TransportMode::Udp {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(on_select_transport(TransportMode::Udp)),
+            ]
+            .spacing(10),
+            text(match transport {
+                TransportMode::Tcp => {
+                    "TCP tunnel (UPN1): maximum compatibility, works through most firewalls and proxies."
+                }
+                TransportMode::Udp => {
+                    "UDP tunnel (reliable KCP): lower latency on lossy links; requires the server's UDP port."
+                }
+            })
+            .size(12)
+            .color(TEXT_MUTED),
         ]
         .align_x(align)
         .spacing(8),

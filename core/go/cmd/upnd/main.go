@@ -324,21 +324,11 @@ func startServerListeners(cfgPath string) {
 		addr := fmt.Sprintf("0.0.0.0:%d", *cfg.QuicPort)
 		pc, err := net.ListenPacket("udp", addr)
 		if err != nil {
-			log.Printf("warning: failed to listen QUIC UDP on %s: %v", addr, err)
+			log.Printf("warning: failed to listen UDP tunnel on %s: %v", addr, err)
 		} else {
-			log.Printf("upnd server listening QUIC UDP on %s", addr)
-			go func() {
-				buf := make([]byte, 2048)
-				for {
-					n, raddr, err := pc.ReadFrom(buf)
-					if err != nil {
-						return
-					}
-					if n > 0 {
-						_, _ = pc.WriteTo(buf[:n], raddr)
-					}
-				}
-			}()
+			log.Printf("upnd server listening UDP tunnel on %s", addr)
+			udpSrv := newUDPServer(pc, cfg.ServerPeerID, clientsPath, getRaw, policy)
+			go udpSrv.serve()
 		}
 		listenTCP(*cfg.QuicPort, "primary")
 	}

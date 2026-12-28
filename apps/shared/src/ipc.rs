@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use crate::error::{Result, UpnError};
 use crate::models::{
     CanonicalProfile, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
-    MetricsSnapshot, ModeInfo, ProfileSummary, StatusSnapshot,
+    MetricsSnapshot, ModeInfo, ProfileSummary, StatusSnapshot, TransportMode,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -269,6 +269,11 @@ impl IpcClient {
 
     pub async fn set_mode(&self, mode: ConnectionMode) -> Result<StatusSnapshot> {
         self.call("set_mode", json!({ "mode": mode })).await
+    }
+
+    pub async fn set_transport(&self, transport: TransportMode) -> Result<StatusSnapshot> {
+        self.call("set_transport", json!({ "transport": transport }))
+            .await
     }
 
     pub async fn get_mode(&self) -> Result<ModeInfo> {

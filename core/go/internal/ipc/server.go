@@ -314,6 +314,17 @@ func (s *Server) dispatch(req Request) Response {
 			return errResp("TunnelInitializationFailed", "error.mode_switch_failed", err.Error())
 		}
 		return okResp(s.ctrl.Status())
+	case "set_transport":
+		var p struct {
+			Transport string `json:"transport"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		if err := s.ctrl.SetTransport(p.Transport); err != nil {
+			return errResp("InvalidRequest", "error.mode_switch_failed", err.Error())
+		}
+		return okResp(s.ctrl.Status())
 	case "get_mode":
 		tun := s.ctrl.TUN().Status()
 		return okResp(map[string]any{

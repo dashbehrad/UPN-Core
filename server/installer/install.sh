@@ -204,6 +204,11 @@ ensure_runtime_tools() {
   if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
     (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || true
   fi
+  # Raw IPv4 tunnels (UPN2 / UPN2U) need IPv4 forwarding on the server.
+  if [[ -d /etc/sysctl.d ]]; then
+    echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-upn-forward.conf
+  fi
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
 }
 
 install_native_release() {
