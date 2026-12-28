@@ -111,7 +111,6 @@ jobs:
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           generate_release_notes: false
-          overwrite_files: true
           files: |
             packaging/windows/Output/UPN-Setup-x64.exe
 
@@ -169,7 +168,6 @@ jobs:
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           generate_release_notes: false
-          overwrite_files: true
           files: |
             upnd-linux-${{ matrix.arch }}
             upn-linux-${{ matrix.arch }}
@@ -224,7 +222,6 @@ jobs:
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           generate_release_notes: false
-          overwrite_files: true
           files: UPN-Android-v*.apk
 
   finalize-release:
