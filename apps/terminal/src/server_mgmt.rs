@@ -212,9 +212,11 @@ pub fn run_install_wizard() -> Result<(), String> {
     }
 
     let mut used_ports = Vec::new();
-    let quic_p = prompt_port("QUIC UDP port", 8443, &used_ports).map_err(|e| e.to_string())?;
-    used_ports.push(quic_p);
-    let tcp_p = prompt_port("TCP/TLS port", 443, &used_ports).map_err(|e| e.to_string())?;
+    let wss_p =
+        prompt_port("WSS (TLS WebSocket) port", 443, &used_ports).map_err(|e| e.to_string())?;
+    used_ports.push(wss_p);
+    let tcp_p =
+        prompt_port("TCP/TLS fallback port", 8443, &used_ports).map_err(|e| e.to_string())?;
     used_ports.push(tcp_p);
 
     // Step 2/3: Firewall & Systemd Service
@@ -236,10 +238,10 @@ pub fn run_install_wizard() -> Result<(), String> {
         public_endpoint: public_endpoint.clone(),
         network_interface: detect_default_interface(),
         role: "gateway".to_string(),
-        transports: vec!["quic".into(), "tcp_tls".into(), "wss".into()],
-        quic_port: Some(quic_p),
+        transports: vec!["wss".into(), "tcp_tls".into()],
+        quic_port: None,
         tcp_tls_port: Some(tcp_p),
-        ws_port: None,
+        ws_port: Some(wss_p),
         relay_port: None,
         domain: public_endpoint,
         tls_cert_path: "/etc/upn/certs/fullchain.pem".to_string(),
@@ -263,7 +265,10 @@ pub fn run_install_wizard() -> Result<(), String> {
 
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
     let _ = Command::new("systemctl")
-        .args(["enable", "--now", "upn-server"])
+        .args(["enable", "upn-server"])
+        .status();
+    let _ = Command::new("systemctl")
+        .args(["restart", "upn-server"])
         .status();
 
     // Step 3/3: Initial Client Profile
@@ -338,10 +343,13 @@ pub fn create_and_register_client(
     .map_err(|e| e.to_string())?;
 
     let mut endpoints = Vec::new();
-    if let Some(p) = cfg.quic_port {
+    if let Some(p) = cfg.ws_port {
         endpoints.push(format!("{}:{p}", cfg.public_endpoint));
     }
     if let Some(p) = cfg.tcp_tls_port {
+        endpoints.push(format!("{}:{p}", cfg.public_endpoint));
+    }
+    if let Some(p) = cfg.quic_port {
         endpoints.push(format!("{}:{p}", cfg.public_endpoint));
     }
 

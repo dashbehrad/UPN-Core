@@ -605,12 +605,22 @@ public class UpnVpnService extends VpnService {
     }
 
     private void applySplitTunnel(Builder builder) {
+        final String selfPkg = getPackageName();
         SplitPrefs prefs = new SplitPrefs(this);
         String mode = prefs.getMode();
         if (SplitPrefs.MODE_SELECTED.equals(mode)) {
             java.util.Set<String> selected = prefs.getSelectedPackages();
             boolean bypassSelected = prefs.isBypassSelected();
+            if (bypassSelected || selected.isEmpty()) {
+                try {
+                    builder.addDisallowedApplication(selfPkg);
+                } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+                }
+            }
             for (String pkg : selected) {
+                if (selfPkg.equals(pkg)) {
+                    continue;
+                }
                 try {
                     if (bypassSelected) {
                         builder.addDisallowedApplication(pkg);
@@ -624,6 +634,10 @@ public class UpnVpnService extends VpnService {
                 Log.i(TAG, "Split tunneling: selected mode with no installed apps selected; all apps will be tunneled");
             }
             return;
+        }
+        try {
+            builder.addDisallowedApplication(selfPkg);
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
         }
         if (SplitPrefs.MODE_SMART.equals(mode)) {
             for (String pkg : IranianApps.PACKAGES) {
@@ -783,29 +797,10 @@ public class UpnVpnService extends VpnService {
     }
 
     private void startPublicIpLookup(final long gen) {
-        Thread publicIp = new Thread(() -> {
-            try {
-                Thread.sleep(1500);
-            } catch (InterruptedException e) {
-                return;
-            }
-            while (!stopping && gen == generation) {
-                final String ip = fetchPublicIp();
-                if (ip != null) {
-                    TunnelState.update(s -> {
-                        if (s.status == TunnelState.Status.CONNECTED) {
-                            s.publicIp = ip;
-                        }
-                    });
-                }
-                try {
-                    Thread.sleep(15000);
-                } catch (InterruptedException e) {
-                    return;
-                }
-            }
-        }, "upn-public-ip");
-        publicIp.start();
+        // Because the UPN app itself is excluded from the VPN (addDisallowedApplication)
+        // to prevent any routing loop on the tunnel socket, direct HTTP requests
+        // from this process would show the physical IP rather than the exit IP.
+        // Skip the in-app lookup in that case so we never display a misleading IP.
     }
 
 

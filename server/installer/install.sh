@@ -253,6 +253,9 @@ install_native_release() {
   install_file_atomic "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn" 0755
   install_service_unit "${WORK_DIR}/upn-server.service"
   ensure_runtime_tools
+  if systemctl is-active --quiet upn-server 2>/dev/null; then
+    systemctl restart upn-server || true
+  fi
   return 0
 }
 
