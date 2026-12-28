@@ -28,10 +28,40 @@ impl Default for AppPreferences {
 }
 
 #[allow(clippy::too_many_arguments)]
+const DPI_VECTORS: [(&str, &str); 10] = [
+    ("auto", "Auto — triple TLS records, OOB byte, paced uplink"),
+    ("off", "Off — no DPI mutation"),
+    ("sni-oob", "SNI split + OOB"),
+    ("sni-tag-oob", "SNI extension tag split + OOB"),
+    ("cipher-oob", "Cipher pivot split + OOB"),
+    ("double-oob", "Double split + dual OOB"),
+    ("triple-records", "Triple TLS records + OOB"),
+    ("fibonacci-records", "Fibonacci record sizes + OOB"),
+    ("micro-fragments", "Micro TCP fragments"),
+    ("preamble-burst", "Empty-record preamble burst + OOB"),
+];
+
+fn dpi_label(name: &str) -> &'static str {
+    DPI_VECTORS
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map(|(_, label)| *label)
+        .unwrap_or(DPI_VECTORS[0].1)
+}
+
+fn next_dpi_vector(name: &str) -> &'static str {
+    let idx = DPI_VECTORS
+        .iter()
+        .position(|(id, _)| *id == name)
+        .unwrap_or(0);
+    DPI_VECTORS[(idx + 1) % DPI_VECTORS.len()].0
+}
+
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
     current_mode: ConnectionMode,
     transport: TransportMode,
+    dpi_vector: &'a str,
     dns_state: &'a DnsState,
     dns_mode_custom: bool,
     p_v4: &'a str,
@@ -42,6 +72,7 @@ pub fn view<'a, Message: Clone + 'a>(
     feedback: Option<&'a str>,
     on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
     on_select_transport: impl Fn(TransportMode) -> Message + 'a,
+    on_select_dpi: impl Fn(String) -> Message + 'a,
     on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
     on_pv4: impl Fn(String) -> Message + 'a,
     on_sv4: impl Fn(String) -> Message + 'a,
@@ -116,6 +147,19 @@ pub fn view<'a, Message: Clone + 'a>(
                     "WebSocket tunnel (ws://): same port, framed as WebSocket for HTTP-aware networks."
                 }
             })
+            .size(12)
+            .color(TEXT_MUTED),
+            Space::with_height(8),
+            text("DPI Evasion").size(14).color(TEXT_PRIMARY),
+            button(
+                text(format!("DPI vector: {}", dpi_label(dpi_vector))).size(14),
+            )
+            .padding([9, 18])
+            .style(secondary_button_style)
+            .on_press(on_select_dpi(next_dpi_vector(dpi_vector).to_string())),
+            text(
+                "Splits the first TLS ClientHello and sends a TCP urgent (OOB) byte to bypass SNI-based DPI. Auto also reframes the ClientHello into multiple TLS records and paces early uplink data. Applies to new connections.",
+            )
             .size(12)
             .color(TEXT_MUTED),
         ]

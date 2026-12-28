@@ -33,6 +33,9 @@ type LocalProxy struct {
 	clientID         string
 	authToken        string
 	transportMode    string
+	dpiVectorName    string
+	pool             *warmPool
+	poolKey          string
 	rxBytes          atomic.Uint64
 	txBytes          atomic.Uint64
 	cancel           context.CancelFunc
@@ -73,12 +76,8 @@ func upn1Header(peerID, clientID, target, authToken string) string {
 
 // dialAndHandshake opens an authenticated UPN1 session to endpoint for target
 // and returns the connection after the server accepted it.
-func dialAndHandshake(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, string, error) {
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
-	if err != nil {
-		return nil, "", err
-	}
+// handshakeUPN1 writes the UPN1 control line on conn and waits for the reply.
+func handshakeUPN1(ctx context.Context, conn net.Conn, peerID, clientID, target, authToken string) (net.Conn, string, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -111,6 +110,14 @@ func dialAndHandshake(ctx context.Context, endpoint, peerID, clientID, target, a
 	return nil, resp, fmt.Errorf("upstream rejected tunnel: %s", resp)
 }
 
+func dialAndHandshake(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, string, error) {
+	conn, err := dialTuned(ctx, endpoint)
+	if err != nil {
+		return nil, "", err
+	}
+	return handshakeUPN1(ctx, conn, peerID, clientID, target, authToken)
+}
+
 // bufferedConn preserves bytes already read past the handshake line.
 type bufferedConn struct {
 	net.Conn
@@ -135,20 +142,9 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 		return dialer.DialContext(ctx, "tcp", target)
 	}
 	if transportMode == "ws" {
-		return dialWSUPstream(ctx, endpoint, peerID, clientID, target, authToken)
+		return p.dialWSPooled(ctx, endpoint, peerID, clientID, target, authToken)
 	}
-
-	conn, resp, err := dialAndHandshake(ctx, endpoint, peerID, clientID, target, authToken)
-	if err == nil {
-		return conn, nil
-	}
-	// Transitional compatibility: servers predating token binding reply
-	// ERR invalid_header to the 5-field line. Retry once with the legacy header.
-	if authToken != "" && strings.Contains(resp, "ERR invalid_header") {
-		conn, _, legacyErr := dialAndHandshake(ctx, endpoint, peerID, clientID, target, "")
-		return conn, legacyErr
-	}
-	return nil, err
+	return p.dialTCPPooled(ctx, endpoint, peerID, clientID, target, authToken)
 }
 
 func (p *LocalProxy) Start(bindAddr string) (string, error) {
@@ -177,6 +173,12 @@ func (p *LocalProxy) Start(bindAddr string) (string, error) {
 func (p *LocalProxy) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	pool := p.pool
+	p.pool = nil
+	p.poolKey = ""
+	if pool != nil {
+		pool.close()
+	}
 	if !p.running {
 		return nil
 	}

@@ -84,6 +84,7 @@ public class UpnVpnService extends VpnService {
     private volatile String activeServerDns = FALLBACK_DNS;
     private volatile String activeProfileId = "";
     private volatile OutputStream tunnelOut;
+    private volatile String dpiVector = DpiOob.AUTO;
     private final Random dnsRandom = new Random();
     private Socket socket;
     private ParcelFileDescriptor tunPfd;
@@ -159,6 +160,7 @@ public class UpnVpnService extends VpnService {
         }
 
         final String selectedTransport = new TransportPrefs(this).get();
+        dpiVector = new DpiPrefs(this).get();
         TunnelState.update(s -> {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
@@ -211,6 +213,11 @@ public class UpnVpnService extends VpnService {
                 }
                 sock.setTcpNoDelay(true);
                 sock.setKeepAlive(true);
+                try {
+                    sock.setSendBufferSize(96 * 1024);
+                    sock.setReceiveBufferSize(256 * 1024);
+                } catch (Exception ignored) {
+                }
                 boolean protectedOk = protectSocket(sock);
                 sock.connect(address, 10000);
                 if (!protectedOk) {
@@ -560,25 +567,37 @@ public class UpnVpnService extends VpnService {
                     frame[0] = (byte) ((n >> 8) & 0xff);
                     frame[1] = (byte) (n & 0xff);
                     System.arraycopy(buf, 0, frame, 2, n);
-                    int oobCut = DpiOob.clientHelloSplitOffset(buf, n);
-                    boolean oobInjected = false;
+                    DpiOob.Plan dpiPlan = DpiOob.plan(buf, n, dpiVector);
                     Socket tunnelSocket = socket;
-                    if (oobCut > 0 && tunnelSocket != null) {
-                        int frameCut = oobCut + 2;
-                        if (frameCut > 2 && frameCut < n + 2) {
-                            synchronized (writeLock) {
-                                out.write(frame, 0, frameCut);
-                                try {
-                                    tunnelSocket.sendUrgentData(0x41 + (n % 26));
-                                    oobInjected = true;
-                                } catch (IOException ignored) {
+                    boolean dpiWritten = false;
+                    if (dpiPlan.cuts.length > 0 && tunnelSocket != null) {
+                        synchronized (writeLock) {
+                            int total = n + 2;
+                            int prev = 0;
+                            boolean wrote = false;
+                            for (int i = 0; i < dpiPlan.cuts.length; i++) {
+                                int pos = dpiPlan.cuts[i] + 2;
+                                if (pos <= prev || pos >= total) {
+                                    continue;
                                 }
-                                out.write(frame, frameCut, n + 2 - frameCut);
+                                out.write(frame, prev, pos - prev);
+                                prev = pos;
+                                wrote = true;
+                                if (i < dpiPlan.oob.length && dpiPlan.oob[i]) {
+                                    try {
+                                        tunnelSocket.sendUrgentData(0x41 + ((i + n) % 26));
+                                    } catch (IOException ignored) {
+                                    }
+                                }
+                            }
+                            if (wrote) {
+                                out.write(frame, prev, total - prev);
                                 out.flush();
+                                dpiWritten = true;
                             }
                         }
                     }
-                    if (!oobInjected) {
+                    if (!dpiWritten) {
                         synchronized (writeLock) {
                             out.write(frame, 0, n + 2);
                             out.flush();

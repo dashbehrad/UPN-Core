@@ -11,6 +11,7 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
+	"github.com/upn-network/upn/core/go/internal/dpi"
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
 	"github.com/upn-network/upn/core/go/transport"
@@ -52,6 +53,7 @@ type StatusSnapshot struct {
 	ActiveProfileID  string          `json:"active_profile_id"`
 	Mode             ConnectionMode  `json:"mode"`
 	Transport        string          `json:"transport"`
+	DPIVector        string          `json:"dpi_vector"`
 	ActiveTransport  string          `json:"active_transport"`
 	ExitNode         string          `json:"exit_node"`
 	SessionStartedAt int64           `json:"session_started_at"`
@@ -88,6 +90,7 @@ type Controller struct {
 	state            ConnectionState
 	mode             ConnectionMode
 	transport        string
+	dpiVector        string
 	activeTransport  string
 	exitNode         string
 	sessionStartedAt int64
@@ -122,6 +125,7 @@ func NewController() *Controller {
 		state:     StateDisconnected,
 		mode:      ModeSystemProxy,
 		transport: TransportTCP,
+		dpiVector: "auto",
 		profiles:  profile.NewStore(),
 		dns:       dns.NewManager(),
 		proxy:     transport.NewLocalProxy(),
@@ -168,6 +172,7 @@ func (c *Controller) Status() StatusSnapshot {
 		ActiveProfileID:  activeID,
 		Mode:             c.mode,
 		Transport:        c.transportOrDefault(),
+		DPIVector:        c.dpiVectorOrDefault(),
 		ActiveTransport:  c.activeTransport,
 		ExitNode:         c.exitNode,
 		SessionStartedAt: c.sessionStartedAt,
@@ -207,11 +212,39 @@ func (c *Controller) Connect(profileID string) error {
 	c.exitNode = ""
 	mode := c.mode
 	preferredTransport := c.transportOrDefault()
+	preferredVector := c.dpiVectorOrDefault()
 	c.mu.Unlock()
+	c.proxy.SetDPIVector(preferredVector)
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
 	go c.performConnect(ctx, gen, done, activeProfile, mode, preferredTransport)
+	return nil
+}
+
+func (c *Controller) dpiVectorOrDefault() string {
+	if c.dpiVector == "" {
+		return "auto"
+	}
+	return c.dpiVector
+}
+
+// DPIVector returns the configured DPI-evasion vector name.
+func (c *Controller) DPIVector() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dpiVectorOrDefault()
+}
+
+// SetDPIVector selects the DPI-evasion vector applied to new tunneled
+// connections.
+func (c *Controller) SetDPIVector(name string) error {
+	normalized := dpi.Normalize(name)
+	c.mu.Lock()
+	c.dpiVector = normalized
+	c.mu.Unlock()
+	c.proxy.SetDPIVector(normalized)
+	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 	return nil
 }
 
@@ -587,6 +620,43 @@ func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 				Passed:  true,
 				Detail:  p.ServerEndpoints[0],
 				Latency: d.Milliseconds(),
+			})
+		}
+		mtuCtx, mtuCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		mtu, mtuErr := transport.PathMTU(mtuCtx, p.ServerEndpoints[0])
+		mtuCancel()
+		if mtu > 0 {
+			checks = append(checks, DiagnosticCheck{
+				Name:   "path_mtu",
+				Passed: true,
+				Detail: fmt.Sprintf("path MTU %d bytes", mtu),
+			})
+		} else if mtuErr != nil {
+			checks = append(checks, DiagnosticCheck{
+				Name:   "path_mtu",
+				Passed: true,
+				Detail: "path MTU unavailable: " + mtuErr.Error(),
+			})
+		}
+	}
+
+	status := c.Status()
+	if status.State == StateConnected && status.LocalProxyAddr != "" {
+		egressCtx, egressCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ip, latency, err := transport.EgressIP(egressCtx, status.LocalProxyAddr)
+		egressCancel()
+		if err != nil {
+			checks = append(checks, DiagnosticCheck{
+				Name:   "egress_ip",
+				Passed: false,
+				Detail: err.Error(),
+			})
+		} else {
+			checks = append(checks, DiagnosticCheck{
+				Name:    "egress_ip",
+				Passed:  true,
+				Detail:  ip,
+				Latency: latency.Milliseconds(),
 			})
 		}
 	}

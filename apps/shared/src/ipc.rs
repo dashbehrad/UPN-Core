@@ -276,6 +276,11 @@ impl IpcClient {
             .await
     }
 
+    pub async fn set_dpi_vector(&self, vector: &str) -> Result<StatusSnapshot> {
+        self.call("set_dpi_vector", json!({ "vector": vector }))
+            .await
+    }
+
     pub async fn get_mode(&self) -> Result<ModeInfo> {
         self.call("get_mode", json!({})).await
     }

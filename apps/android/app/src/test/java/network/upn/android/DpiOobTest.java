@@ -91,5 +91,30 @@ public class DpiOobTest {
         assertEquals(-1, DpiOob.clientHelloSplitOffset(pkt, pkt.length));
         assertEquals(-1, DpiOob.clientHelloSplitOffset(new byte[10], 10));
         assertEquals(-1, DpiOob.clientHelloSplitOffset(null, 0));
+        assertEquals(0, DpiOob.plan(pkt, pkt.length, "auto").cuts.length);
+    }
+
+    @Test
+    public void vectorPlansProduceExpectedCuts() {
+        byte[] pkt = ipv4TcpPacket(clientHello("example.com"));
+        DpiOob.Plan auto = DpiOob.plan(pkt, pkt.length, "auto");
+        assertTrue("auto should split into multiple segments", auto.cuts.length >= 2);
+        assertTrue("auto should inject OOB", auto.oob[0]);
+
+        DpiOob.Plan off = DpiOob.plan(pkt, pkt.length, "off");
+        assertEquals(0, off.cuts.length);
+
+        DpiOob.Plan doubleOob = DpiOob.plan(pkt, pkt.length, "double-oob");
+        assertEquals(2, doubleOob.cuts.length);
+        assertTrue(doubleOob.oob[0] && doubleOob.oob[1]);
+
+        DpiOob.Plan micro = DpiOob.plan(pkt, pkt.length, "micro-fragments");
+        assertTrue("micro fragments should create many cuts", micro.cuts.length > 3);
+        for (boolean oob : micro.oob) {
+            assertEquals(false, oob);
+        }
+        assertEquals("auto", DpiOob.normalize("unknown-vector"));
+        assertEquals("sni-oob", DpiOob.nextVector("off"));
+        assertEquals("auto", DpiOob.nextVector("preamble-burst"));
     }
 }

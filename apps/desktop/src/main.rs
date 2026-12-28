@@ -166,6 +166,7 @@ enum Message {
     CancelConnect,
     SelectMode(ConnectionMode),
     SelectTransport(TransportMode),
+    SelectDPIVector(String),
     RunDiagnostics,
     SearchChanged(String),
     UriChanged(String),
@@ -425,6 +426,18 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
+            Message::SelectDPIVector(vector) => {
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.set_dpi_vector(&vector)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionResult,
+                );
+            }
             Message::SearchChanged(q) => self.search_query = q,
             Message::UriChanged(u) => self.uri_input = u,
             Message::PasswordChanged(p) => self.password_input = p,
@@ -556,6 +569,7 @@ impl UpnDesktopApp {
                 loc,
                 self.status.mode,
                 self.status.transport,
+                &self.status.dpi_vector,
                 &self.dns_state,
                 self.dns_mode_custom,
                 &self.dns_pv4,
@@ -566,6 +580,7 @@ impl UpnDesktopApp {
                 self.feedback.as_deref(),
                 Message::SelectMode,
                 Message::SelectTransport,
+                Message::SelectDPIVector,
                 Message::ToggleDnsCustom,
                 Message::DnsPv4,
                 Message::DnsSv4,

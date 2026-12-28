@@ -93,6 +93,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private RadioButton transportTcp;
     private RadioButton transportWs;
     private TextView transportActive;
+    private Button dpiVectorButton;
+    private TextView dpiVectorHint;
 
     private int activeTab = 0;
     private boolean pendingConnect = false;
@@ -159,6 +161,18 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         transportTcp = findViewById(R.id.transportTcp);
         transportWs = findViewById(R.id.transportWs);
         transportActive = findViewById(R.id.transportActive);
+        dpiVectorButton = findViewById(R.id.dpiVectorButton);
+        dpiVectorHint = findViewById(R.id.dpiVectorHint);
+
+        final DpiPrefs dpiPrefs = new DpiPrefs(this);
+        updateDpiButton(dpiPrefs.get());
+        dpiVectorButton.setOnClickListener(v -> {
+            String next = DpiOob.nextVector(dpiPrefs.get());
+            dpiPrefs.set(next);
+            updateDpiButton(next);
+            Toast.makeText(this, "DPI vector saved: " + DpiOob.label(next)
+                    + " (applies on next connect)", Toast.LENGTH_SHORT).show();
+        });
 
         final TransportPrefs transportPrefs = new TransportPrefs(this);
         if (TransportPrefs.WS.equals(transportPrefs.get())) {
@@ -370,6 +384,12 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         refreshDnsActiveDisplay();
         handlePendingDnsResult(snapshot);
         updateTransportStatus();
+    }
+
+    private void updateDpiButton(String vector) {
+        if (dpiVectorButton != null) {
+            dpiVectorButton.setText("DPI vector: " + DpiOob.label(vector) + " (tap to change)");
+        }
     }
 
     private void updateTransportStatus() {

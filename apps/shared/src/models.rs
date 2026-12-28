@@ -123,6 +123,10 @@ pub struct ProfileSummary {
     pub active: bool,
 }
 
+fn default_dpi_vector() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StatusSnapshot {
     pub state: ConnectionState,
@@ -130,6 +134,8 @@ pub struct StatusSnapshot {
     pub mode: ConnectionMode,
     #[serde(default)]
     pub transport: TransportMode,
+    #[serde(default = "default_dpi_vector")]
+    pub dpi_vector: String,
     pub active_transport: String,
     pub exit_node: String,
     pub session_started_at: i64,
