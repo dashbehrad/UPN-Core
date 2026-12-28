@@ -98,22 +98,22 @@ pub fn view<'a, Message: Clone + 'a>(
                         secondary_button_style
                     })
                     .on_press(on_select_transport(TransportMode::Tcp)),
-                button(text("UDP").size(14))
+                button(text("WS").size(14))
                     .padding([9, 18])
-                    .style(if transport == TransportMode::Udp {
+                    .style(if transport == TransportMode::Ws {
                         primary_button_style
                     } else {
                         secondary_button_style
                     })
-                    .on_press(on_select_transport(TransportMode::Udp)),
+                    .on_press(on_select_transport(TransportMode::Ws)),
             ]
             .spacing(10),
             text(match transport {
                 TransportMode::Tcp => {
                     "TCP tunnel (UPN1): maximum compatibility, works through most firewalls and proxies."
                 }
-                TransportMode::Udp => {
-                    "UDP tunnel (reliable KCP): lower latency on lossy links; requires the server's UDP port."
+                TransportMode::Ws => {
+                    "WebSocket tunnel (ws://): same port, framed as WebSocket for HTTP-aware networks."
                 }
             })
             .size(12)

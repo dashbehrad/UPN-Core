@@ -26,7 +26,7 @@ pub enum ConnectionMode {
 pub enum TransportMode {
     #[default]
     Tcp,
-    Udp,
+    Ws,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

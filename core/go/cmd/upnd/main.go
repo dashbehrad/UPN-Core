@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,10 +24,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
 	"github.com/upn-network/upn/core/go/internal/netpolicy"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
+	"github.com/upn-network/upn/core/go/internal/wsconn"
 )
 
 const CoreVersion = "1.0.0"
@@ -308,28 +311,11 @@ func startServerListeners(cfgPath string) {
 			log.Printf("warning: failed to listen %s TCP on %s: %v", label, addr, err)
 			return
 		}
-		log.Printf("upnd server listening %s TCP on %s", label, addr)
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go handleServerTunnelConn(conn, cfg.ServerPeerID, clientsPath, getRaw, policy)
-			}
-		}()
+		log.Printf("upnd server listening %s TCP/WebSocket on %s", label, addr)
+		go serveTunnelListener(ln, cfg.ServerPeerID, clientsPath, getRaw, policy)
 	}
 
 	if cfg.QuicPort != nil && *cfg.QuicPort > 0 {
-		addr := fmt.Sprintf("0.0.0.0:%d", *cfg.QuicPort)
-		pc, err := net.ListenPacket("udp", addr)
-		if err != nil {
-			log.Printf("warning: failed to listen UDP tunnel on %s: %v", addr, err)
-		} else {
-			log.Printf("upnd server listening UDP tunnel on %s", addr)
-			udpSrv := newUDPServer(pc, cfg.ServerPeerID, clientsPath, getRaw, policy)
-			go udpSrv.serve()
-		}
 		listenTCP(*cfg.QuicPort, "primary")
 	}
 	if cfg.TcpTlsPort != nil && *cfg.TcpTlsPort > 0 {
@@ -341,6 +327,55 @@ func startServerListeners(cfgPath string) {
 	if cfg.RelayPort != nil && *cfg.RelayPort > 0 {
 		listenTCP(*cfg.RelayPort, "relay")
 	}
+}
+
+// bufferedConn preserves bytes already buffered while peeking for the HTTP
+// WebSocket upgrade request.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// serveTunnelListener accepts connections on a TCP tunnel port. Both plain
+// UPN1/UPN2 connections and HTTP WebSocket upgrades share the same port; the
+// first bytes decide which protocol is used.
+func serveTunnelListener(ln net.Listener, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go handleAcceptedTunnelConn(conn, expectedPeerID, clientsPath, getRaw, policy)
+	}
+}
+
+func handleAcceptedTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReader(c)
+	peek, err := br.Peek(4)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	if string(peek) == "GET " {
+		req, err := http.ReadRequest(br)
+		if err != nil || !websocket.IsWebSocketUpgrade(req) {
+			_ = c.Close()
+			return
+		}
+		wsc, err := wsconn.Upgrade(c, br, req)
+		if err != nil {
+			log.Printf("upnd websocket upgrade failed: %v", err)
+			_ = c.Close()
+			return
+		}
+		handleServerTunnelConn(wsc, expectedPeerID, clientsPath, getRaw, policy)
+		return
+	}
+	handleServerTunnelConn(&bufferedConn{Conn: c, r: br}, expectedPeerID, clientsPath, getRaw, policy)
 }
 
 // setupLogging mirrors daemon output to a file on Windows, where upnd runs

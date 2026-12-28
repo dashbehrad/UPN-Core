@@ -76,7 +76,47 @@ fn ensure_daemon_running() -> Result<(), String> {
         .map_err(|e| format!("could not launch upnd: {e}"))
 }
 
+#[cfg(windows)]
+fn ensure_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, SetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    let name: Vec<u16> = "Local\\UPN-Desktop-SingleInstance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        SetLastError(0);
+        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let already_running = std::io::Error::last_os_error().raw_os_error() == Some(183);
+        if already_running {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+            // Bring the existing window (including one hidden in the tray) to
+            // the foreground instead of starting a second instance.
+            let title: Vec<u16> = "UPN\0".encode_utf16().collect();
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            }
+            return false;
+        }
+        // The mutex handle is intentionally left open until the process exits
+        // so later launches can detect this instance.
+    }
+    true
+}
+
 pub fn main() -> iced::Result {
+    #[cfg(windows)]
+    if !ensure_single_instance() {
+        return Ok(());
+    }
     let _ = ensure_daemon_running();
 
     let initial_uri = std::env::args()

@@ -84,7 +84,6 @@ public class UpnVpnService extends VpnService {
     private volatile String activeServerDns = FALLBACK_DNS;
     private volatile String activeProfileId = "";
     private volatile OutputStream tunnelOut;
-    private volatile DatagramSocket activeUdpSocket;
     private final Random dnsRandom = new Random();
     private Socket socket;
     private ParcelFileDescriptor tunPfd;
@@ -184,13 +183,14 @@ public class UpnVpnService extends VpnService {
     }
 
     private void runConnect(Profile profile) {
-        if (TransportPrefs.UDP.equals(new TransportPrefs(this).get())) {
-            runUdpConnect(profile);
-            return;
-        }
-        TunnelState.update(s -> s.transport = TransportPrefs.TCP);
+        String configured = new TransportPrefs(this).get();
+        final String selectedTransport = TransportPrefs.WS.equals(configured) ? TransportPrefs.WS : TransportPrefs.TCP;
+        boolean wsMode = TransportPrefs.WS.equals(selectedTransport);
+        TunnelState.update(s -> s.transport = selectedTransport);
         long startNs = System.nanoTime();
         Socket sock = null;
+        InputStream netIn = null;
+        OutputStream netOut = null;
         ParcelFileDescriptor pfd = null;
         try {
             Endpoint endpoint = parseEndpoint(profile.endpoint);
@@ -223,6 +223,14 @@ public class UpnVpnService extends VpnService {
                     rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
                 }
                 sock.setSoTimeout(10000);
+                if (wsMode) {
+                    WebSocketStream ws = WebSocketStream.connect(sock, endpoint.host, endpoint.port, "/upn");
+                    netIn = ws.getInputStream();
+                    netOut = ws.getOutputStream();
+                } else {
+                    netIn = sock.getInputStream();
+                    netOut = sock.getOutputStream();
+                }
 
                 StringBuilder header = new StringBuilder("UPN2 ")
                         .append(profile.peerId.trim())
@@ -232,11 +240,10 @@ public class UpnVpnService extends VpnService {
                     header.append(' ').append(profile.authToken.trim());
                 }
                 header.append('\n');
-                OutputStream netOut = sock.getOutputStream();
                 netOut.write(header.toString().getBytes(StandardCharsets.UTF_8));
                 netOut.flush();
 
-                reply = readLine(sock.getInputStream(), 256);
+                reply = readLine(netIn, 256);
                 if (reply == null) {
                     throw new IOException("Server closed the connection during the handshake.");
                 }
@@ -252,11 +259,13 @@ public class UpnVpnService extends VpnService {
                     }
                     closeQuietly(sock);
                     sock = null;
+                    netIn = null;
+                    netOut = null;
                     continue;
                 }
                 break;
             }
-            if (reply == null || sock == null) {
+            if (reply == null || sock == null || netIn == null || netOut == null) {
                 throw new IOException("Server closed the connection during the handshake.");
             }
             if (!reply.startsWith("OK ")) {
@@ -346,7 +355,7 @@ public class UpnVpnService extends VpnService {
                 s.connectedAt = connectedAt;
             });
             updateNotification(profile.name + " • " + vpnIp);
-            startIoThreads(sock, mtu, gen, myIfaceGen);
+            startIoThreads(netIn, netOut, mtu, gen, myIfaceGen);
         } catch (Exception e) {
             closeQuietly(pfd);
             synchronized (lock) {
@@ -384,17 +393,7 @@ public class UpnVpnService extends VpnService {
         return builder.establish();
     }
 
-    private void startIoThreads(final Socket sock, int mtu, final long gen, final long myIfaceGen) {
-        final InputStream netIn;
-        final OutputStream netOut;
-        try {
-            netIn = sock.getInputStream();
-            netOut = sock.getOutputStream();
-        } catch (IOException e) {
-            failTunnel("Could not open tunnel streams: " + e.getMessage());
-            return;
-        }
-
+    private void startIoThreads(final InputStream netIn, final OutputStream netOut, int mtu, final long gen, final long myIfaceGen) {
         tunnelOut = netOut;
         startTunReader(gen, myIfaceGen);
 
@@ -505,233 +504,6 @@ public class UpnVpnService extends VpnService {
         publicIp.start();
     }
 
-    /**
-     * Connects using the UDP datagram tunnel: the handshake and raw IPv4
-     * packets are exchanged as UDP datagrams with the server's UDP tunnel port
-     * (the same port the profile endpoint uses for TCP).
-     */
-    private void runUdpConnect(Profile profile) {
-        TunnelState.update(s -> s.transport = TransportPrefs.UDP);
-        DatagramSocket udp = null;
-        ParcelFileDescriptor pfd = null;
-        try {
-            Endpoint endpoint = parseEndpoint(profile.endpoint);
-            InetAddress address = InetAddress.getByName(endpoint.host);
-            udp = new DatagramSocket();
-            boolean protectedOk = protect(udp);
-            udp.connect(address, endpoint.port);
-            if (!protectedOk) {
-                protectedOk = protect(udp);
-            }
-            if (!protectedOk) {
-                throw new IOException("Could not protect the UDP tunnel socket from the VPN.");
-            }
-            synchronized (lock) {
-                if (stopping || !active) {
-                    throw new IOException("Connection cancelled.");
-                }
-                activeUdpSocket = udp;
-            }
-
-            String reply = null;
-            byte[] handshake = buildUdpHandshake(profile).getBytes(StandardCharsets.UTF_8);
-            udp.setSoTimeout(1000);
-            for (int attempt = 0; attempt < 6 && reply == null; attempt++) {
-                udp.send(new DatagramPacket(handshake, handshake.length));
-                byte[] rx = new byte[512];
-                DatagramPacket packet = new DatagramPacket(rx, rx.length);
-                try {
-                    udp.receive(packet);
-                    String text = new String(rx, 0, packet.getLength(), StandardCharsets.UTF_8).trim();
-                    if (text.startsWith("OK ") || text.startsWith("ERR ")) {
-                        reply = text;
-                    }
-                } catch (SocketTimeoutException ignored) {
-                }
-            }
-            if (reply == null) {
-                throw new IOException("Server did not answer the UDP handshake. Check the endpoint and UDP port.");
-            }
-            if (!reply.startsWith("OK ")) {
-                String code = reply.startsWith("ERR ") ? reply.substring(4).trim() : reply.trim();
-                throw new IOException(describeServerError(code));
-            }
-            String[] parts = reply.split("\\s+");
-            if (parts.length < 2) {
-                throw new IOException("Malformed handshake reply from the server.");
-            }
-            String vpnIp = parts[1];
-            int mtu = DEFAULT_MTU;
-            if (parts.length >= 3) {
-                try {
-                    mtu = Integer.parseInt(parts[2]);
-                } catch (NumberFormatException ignored) {
-                }
-            }
-            if (mtu < 1280 || mtu > 1500) {
-                mtu = FALLBACK_MTU;
-            }
-            String serverDns = FALLBACK_DNS;
-            if (parts.length >= 4 && DnsConfig.isValidIpv4(parts[3])) {
-                serverDns = parts[3];
-            } else if (DnsConfig.isValidIpv4(profile.dnsPrimaryV4)) {
-                serverDns = profile.dnsPrimaryV4;
-            }
-            udp.setSoTimeout(0);
-
-            DnsPrefs dnsPrefs = new DnsPrefs(this);
-            final DnsConfig.Effective effective;
-            try {
-                effective = DnsConfig.resolveEffective(
-                        dnsPrefs.getAppConfig(),
-                        dnsPrefs.getProfileOverride(profile.id),
-                        serverDns,
-                        FALLBACK_DNS);
-            } catch (IllegalArgumentException e) {
-                throw new IOException(e.getMessage());
-            }
-            if (effective.interfaceServers.isEmpty()) {
-                throw new IOException("No IPv4 DNS server is available for the VPN interface.");
-            }
-
-            pfd = establishInterface(vpnIp, mtu, effective.interfaceServers);
-            if (pfd == null) {
-                throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
-            }
-            final long gen = generation;
-            long myIfaceGen;
-            synchronized (lock) {
-                if (stopping || !active) {
-                    throw new IOException("Connection cancelled.");
-                }
-                tunPfd = pfd;
-                currentTunFd = pfd.getFileDescriptor();
-                ifaceGen++;
-                myIfaceGen = ifaceGen;
-            }
-            activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
-            activeDnsSource = effective.source;
-            activeVpnIp = vpnIp;
-            activeMtu = mtu;
-            activeServerDns = serverDns;
-            activeProfileId = profile.id;
-
-            final int finalMtu = mtu;
-            final String activeDns = effective.serversDisplay();
-            final String activeSource = effective.source;
-            final long connectedAt = System.currentTimeMillis();
-            TunnelState.update(s -> {
-                s.status = TunnelState.Status.CONNECTED;
-                s.message = "";
-                s.profileName = profile.name;
-                s.vpnIp = vpnIp;
-                s.publicIp = "";
-                s.mtu = finalMtu;
-                s.dns = activeDns;
-                s.dnsSource = activeSource;
-                s.dnsError = "";
-                s.rttMs = 1;
-                s.rxBytes = 0;
-                s.txBytes = 0;
-                s.rxSpeed = 0;
-                s.txSpeed = 0;
-                s.connectedAt = connectedAt;
-                s.transport = TransportPrefs.UDP;
-            });
-            updateNotification(profile.name + " • " + vpnIp + " • UDP");
-            startUdpIoThreads(udp, mtu, gen, myIfaceGen);
-        } catch (Exception e) {
-            closeQuietly(pfd);
-            synchronized (lock) {
-                if (activeUdpSocket == udp) {
-                    activeUdpSocket = null;
-                }
-            }
-            closeQuietly(udp);
-            if (!stopping) {
-                failTunnel(friendlyError(e));
-            }
-        }
-    }
-
-    private static String buildUdpHandshake(Profile profile) {
-        StringBuilder sb = new StringBuilder("UPN2U ")
-                .append(profile.peerId.trim())
-                .append(' ')
-                .append(profile.clientId.trim());
-        if (profile.hasAuthToken()) {
-            sb.append(' ').append(profile.authToken.trim());
-        }
-        return sb.toString();
-    }
-
-    private void startUdpIoThreads(final DatagramSocket udp, int mtu, final long gen, final long myIfaceGen) {
-        startTunReader(gen, myIfaceGen);
-
-        Thread netRx = new Thread(() -> {
-            byte[] buf = new byte[65535];
-            DatagramPacket packet = new DatagramPacket(buf, buf.length);
-            try {
-                while (!stopping && gen == generation) {
-                    packet.setLength(buf.length);
-                    udp.receive(packet);
-                    int len = packet.getLength();
-                    if (len < 21 || buf[0] != 'R') {
-                        continue;
-                    }
-                    if (((buf[1] >> 4) & 0x0f) != 4) {
-                        continue;
-                    }
-                    FileDescriptor fd = currentTunFd;
-                    if (fd == null) {
-                        continue;
-                    }
-                    byte[] ipPacket = new byte[len - 1];
-                    System.arraycopy(buf, 1, ipPacket, 0, ipPacket.length);
-                    try {
-                        writeTunPacket(fd, ipPacket);
-                    } catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EBADF || e.errno == OsConstants.ENODEV || e.errno == OsConstants.EINVAL) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    rxBytesAdd(ipPacket.length);
-                }
-                if (!stopping && gen == generation) {
-                    failTunnel("The UDP tunnel stopped receiving.");
-                }
-            } catch (ErrnoException | IOException e) {
-                if (!stopping && gen == generation) {
-                    failTunnel("Tunnel connection lost while receiving: " + safeMessage(e));
-                }
-            }
-        }, "upn-udp-net-rx");
-
-        Thread keepalive = new Thread(() -> {
-            byte[] beat = new byte[]{0x00};
-            while (!stopping && gen == generation) {
-                try {
-                    Thread.sleep(10000);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                if (stopping || gen != generation) {
-                    return;
-                }
-                try {
-                    udp.send(new DatagramPacket(beat, beat.length));
-                } catch (IOException e) {
-                    return;
-                }
-            }
-        }, "upn-udp-keepalive");
-
-        netRx.start();
-        keepalive.start();
-        startSampler(gen);
-        startPublicIpLookup(gen);
-    }
 
     /** Starts a reader for the given interface generation and packet tunnel generation. */
     private void startTunReader(final long tunnelGen, final long myIfaceGen) {
@@ -779,17 +551,6 @@ public class UpnVpnService extends VpnService {
                     if (n < 20 || ((buf[0] >> 4) & 0x0f) != 4) {
                         // IPv6 (captured for leak protection) and malformed
                         // packets are dropped; UPN2 carries IPv4 only.
-                        continue;
-                    }
-                    DatagramSocket udp = activeUdpSocket;
-                    if (udp != null) {
-                        byte[] datagram = new byte[n + 1];
-                        datagram[0] = 'R';
-                        System.arraycopy(buf, 0, datagram, 1, n);
-                        synchronized (writeLock) {
-                            udp.send(new DatagramPacket(datagram, datagram.length));
-                        }
-                        txBytesAdd(n);
                         continue;
                     }
                     OutputStream out = tunnelOut;
@@ -1147,7 +908,6 @@ public class UpnVpnService extends VpnService {
     private void closeTunnelResources() {
         ParcelFileDescriptor pfd;
         Socket sock;
-        DatagramSocket udp;
         synchronized (lock) {
             pfd = tunPfd;
             tunPfd = null;
@@ -1156,12 +916,9 @@ public class UpnVpnService extends VpnService {
             ifaceGen++;
             sock = socket;
             socket = null;
-            udp = activeUdpSocket;
-            activeUdpSocket = null;
         }
         closeQuietly(pfd);
         closeQuietly(sock);
-        closeQuietly(udp);
     }
 
     @Override
@@ -1422,14 +1179,7 @@ public class UpnVpnService extends VpnService {
         }
     }
 
-    private static void closeQuietly(DatagramSocket sock) {
-        if (sock != null) {
-            try {
-                sock.close();
-            } catch (Exception ignored) {
-            }
-        }
-    }
+
 
     private static void closeQuietly(InputStream in) {
         if (in != null) {

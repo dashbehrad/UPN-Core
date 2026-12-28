@@ -724,7 +724,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:lineSpacingMultiplier="1.3"
-                    android:text="Android captures all device IPv4 traffic with its VPN service. Packets are carried to your UPN server over the selected transport: TCP (UPN2 stream) or UDP (datagram tunnel). The server assigns a private address and NATs traffic to the internet."
+                    android:text="Android captures all device IPv4 traffic with its VPN service. Packets are carried to your UPN server over the selected transport: TCP (UPN2 stream) or WebSocket (ws:// framed UPN2). The server assigns a private address and NATs traffic to the internet."
                     android:textColor="@color/text_muted"
                     android:textSize="13sp" />
 
@@ -745,12 +745,12 @@
                         android:textSize="13sp" />
 
                     <RadioButton
-                        android:id="@+id/transportUdp"
+                        android:id="@+id/transportWs"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="12dp"
                         android:buttonTint="@color/accent_cyan"
-                        android:text="UDP"
+                        android:text="WS (WebSocket)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </RadioGroup>

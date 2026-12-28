@@ -38,12 +38,12 @@ type LocalProxy struct {
 	cancel           context.CancelFunc
 }
 
-// SetTransportMode selects the upstream transport: "tcp" (default) or "udp".
+// SetTransportMode selects the upstream transport: "tcp" (default) or "ws".
 func (p *LocalProxy) SetTransportMode(mode string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if mode == "udp" {
-		p.transportMode = "udp"
+	if mode == "ws" {
+		p.transportMode = "ws"
 	} else {
 		p.transportMode = "tcp"
 	}
@@ -134,8 +134,8 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 		dialer := &net.Dialer{Timeout: 8 * time.Second}
 		return dialer.DialContext(ctx, "tcp", target)
 	}
-	if transportMode == "udp" {
-		return dialUDPUpstream(ctx, endpoint, peerID, clientID, target, authToken)
+	if transportMode == "ws" {
+		return dialWSUPstream(ctx, endpoint, peerID, clientID, target, authToken)
 	}
 
 	conn, resp, err := dialAndHandshake(ctx, endpoint, peerID, clientID, target, authToken)

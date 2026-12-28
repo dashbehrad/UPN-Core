@@ -280,7 +280,7 @@ pub fn run_install_wizard() -> Result<(), String> {
 }
 
 fn enable_ip_forwarding() {
-    // Raw IPv4 tunnels (UPN2 TCP and UPN2U UDP) only work when the kernel
+    // Raw IPv4 tunnels (UPN2 over TCP or WebSocket) only work when the kernel
     // forwards packets between the upn-srv0 TUN device and the internet.
     let _ = fs::create_dir_all("/etc/sysctl.d");
     let _ = fs::write(

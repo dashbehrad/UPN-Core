@@ -91,7 +91,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private RadioGroup transportGroup;
     private RadioButton transportTcp;
-    private RadioButton transportUdp;
+    private RadioButton transportWs;
     private TextView transportActive;
 
     private int activeTab = 0;
@@ -157,17 +157,17 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         transportGroup = findViewById(R.id.transportGroup);
         transportTcp = findViewById(R.id.transportTcp);
-        transportUdp = findViewById(R.id.transportUdp);
+        transportWs = findViewById(R.id.transportWs);
         transportActive = findViewById(R.id.transportActive);
 
         final TransportPrefs transportPrefs = new TransportPrefs(this);
-        if (TransportPrefs.UDP.equals(transportPrefs.get())) {
-            transportUdp.setChecked(true);
+        if (TransportPrefs.WS.equals(transportPrefs.get())) {
+            transportWs.setChecked(true);
         } else {
             transportTcp.setChecked(true);
         }
         transportGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            String mode = checkedId == R.id.transportUdp ? TransportPrefs.UDP : TransportPrefs.TCP;
+            String mode = checkedId == R.id.transportWs ? TransportPrefs.WS : TransportPrefs.TCP;
             if (!mode.equals(transportPrefs.get())) {
                 transportPrefs.set(mode);
                 TunnelState.Status state = TunnelState.get().status;
@@ -378,10 +378,10 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
         String selected = new TransportPrefs(this).get();
-        String selectedLabel = TransportPrefs.UDP.equals(selected) ? "UDP" : "TCP";
+        String selectedLabel = TransportPrefs.WS.equals(selected) ? "WebSocket" : "TCP";
         if (snapshot.status == TunnelState.Status.CONNECTED
                 || snapshot.status == TunnelState.Status.CONNECTING) {
-            String active = TransportPrefs.UDP.equals(snapshot.transport) ? "UDP" : "TCP";
+            String active = TransportPrefs.WS.equals(snapshot.transport) ? "WebSocket" : "TCP";
             transportActive.setText("Tunnel transport: " + active);
         } else {
             transportActive.setText("Selected transport: " + selectedLabel + " — applies on next connect");

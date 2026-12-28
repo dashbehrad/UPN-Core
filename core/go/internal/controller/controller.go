@@ -38,13 +38,13 @@ const (
 // transportUPN1TCP is the transport actually used by the working data plane:
 // the local proxy speaks UPN1 over a plain TCP connection to the server.
 const transportUPN1TCP = "upn1_tcp"
-const transportUPN1UDP = "upn1_udp"
+const transportUPN1WS = "upn1_ws"
 
 // Transport preferences select whether the local proxy reaches the server
-// over TCP (UPN1) or a reliable KCP stream over UDP (UPN1U).
+// over plain TCP (UPN1) or over WebSocket (UPN1 inside a ws:// stream).
 const (
 	TransportTCP = "tcp"
-	TransportUDP = "udp"
+	TransportWS  = "ws"
 )
 
 type StatusSnapshot struct {
@@ -216,13 +216,13 @@ func (c *Controller) Connect(profileID string) error {
 }
 
 func (c *Controller) transportOrDefault() string {
-	if c.transport == TransportUDP {
-		return TransportUDP
+	if c.transport == TransportWS {
+		return TransportWS
 	}
 	return TransportTCP
 }
 
-// Transport returns the configured upstream transport ("tcp" or "udp").
+// Transport returns the configured upstream transport ("tcp" or "ws").
 func (c *Controller) Transport() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -233,7 +233,7 @@ func (c *Controller) Transport() string {
 // while connected requires a disconnect first so the active data plane is
 // torn down cleanly.
 func (c *Controller) SetTransport(mode string) error {
-	if mode != TransportTCP && mode != TransportUDP {
+	if mode != TransportTCP && mode != TransportWS {
 		return fmt.Errorf("invalid transport %q", mode)
 	}
 	c.mu.Lock()
@@ -365,8 +365,8 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	c.state = StateConnected
 	if mode == ModeTUN {
 		c.activeTransport = "tun"
-	} else if preferredTransport == TransportUDP {
-		c.activeTransport = transportUPN1UDP
+	} else if preferredTransport == TransportWS {
+		c.activeTransport = transportUPN1WS
 	} else {
 		c.activeTransport = transportUPN1TCP
 	}
