@@ -34,6 +34,8 @@ type LocalProxy struct {
 	authToken        string
 	transportMode    string
 	dpiVectorName    string
+	splitMode        string
+	splitSelected    []string
 	pool             *warmPool
 	poolKey          string
 	rxBytes          atomic.Uint64
@@ -141,6 +143,9 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 		dialer := &net.Dialer{Timeout: 8 * time.Second}
 		return dialer.DialContext(ctx, "tcp", target)
 	}
+	if p.shouldBypass(ctx, target) {
+		return p.dialDirect(ctx, target)
+	}
 	if transportMode == "ws" {
 		return p.dialWSPooled(ctx, endpoint, peerID, clientID, target, authToken)
 	}
@@ -217,6 +222,7 @@ func (p *LocalProxy) serve(ctx context.Context, ln net.Listener) {
 
 func (p *LocalProxy) handleConn(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	ctx = context.WithValue(ctx, appContextKey{}, detectClientApp(client.LocalAddr(), client.RemoteAddr()))
 	br := bufio.NewReader(client)
 	peek, err := br.Peek(1)
 	if err != nil || len(peek) == 0 {

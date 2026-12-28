@@ -19,6 +19,14 @@ use upn_shared::{
 use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
 
+fn parse_split_selected(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 fn is_core_unavailable_message(message: &str) -> bool {
     message.starts_with(&upn_shared::UpnError::CoreNotRunning.to_string())
         || message.starts_with("Permission denied")
@@ -151,6 +159,8 @@ struct UpnDesktopApp {
     prefs: AppPreferences,
     tray_rx: Receiver<tray::TrayCommand>,
     last_core_launch: Instant,
+    split_selected_input: String,
+    split_input_touched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +177,9 @@ enum Message {
     SelectMode(ConnectionMode),
     SelectTransport(TransportMode),
     SelectDPIVector(String),
+    SelectSplitMode(String),
+    SplitSelectedChanged(String),
+    SaveSplit,
     RunDiagnostics,
     SearchChanged(String),
     UriChanged(String),
@@ -225,6 +238,8 @@ impl UpnDesktopApp {
             prefs: AppPreferences::default(),
             tray_rx: tray::spawn_tray(),
             last_core_launch: Instant::now(),
+            split_selected_input: String::new(),
+            split_input_touched: false,
         };
         (app, Task::done(Message::Tick))
     }
@@ -297,6 +312,9 @@ impl UpnDesktopApp {
                 let core_ok = st.is_ok();
                 let status_err = st.as_ref().err().cloned();
                 if let Ok(s) = st {
+                    if !self.split_input_touched {
+                        self.split_selected_input = s.split_selected.join(", ");
+                    }
                     self.status = s;
                 }
                 if let Ok(m) = mt {
@@ -438,6 +456,40 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
+            Message::SelectSplitMode(mode) => {
+                let selected = parse_split_selected(&self.split_selected_input);
+                self.split_input_touched = false;
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.set_split(&mode, &selected)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionResult,
+                );
+            }
+            Message::SplitSelectedChanged(value) => {
+                self.split_selected_input = value;
+                self.split_input_touched = true;
+            }
+            Message::SaveSplit => {
+                let mode = self.status.split_mode.clone();
+                let selected = parse_split_selected(&self.split_selected_input);
+                self.status.split_selected = selected.clone();
+                self.split_input_touched = false;
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.set_split(&mode, &selected)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionResult,
+                );
+            }
             Message::SearchChanged(q) => self.search_query = q,
             Message::UriChanged(u) => self.uri_input = u,
             Message::PasswordChanged(p) => self.password_input = p,
@@ -570,6 +622,8 @@ impl UpnDesktopApp {
                 self.status.mode,
                 self.status.transport,
                 &self.status.dpi_vector,
+                &self.status.split_mode,
+                &self.split_selected_input,
                 &self.dns_state,
                 self.dns_mode_custom,
                 &self.dns_pv4,
@@ -581,6 +635,9 @@ impl UpnDesktopApp {
                 Message::SelectMode,
                 Message::SelectTransport,
                 Message::SelectDPIVector,
+                Message::SelectSplitMode,
+                Message::SplitSelectedChanged,
+                Message::SaveSplit,
                 Message::ToggleDnsCustom,
                 Message::DnsPv4,
                 Message::DnsSv4,

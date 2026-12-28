@@ -281,6 +281,11 @@ impl IpcClient {
             .await
     }
 
+    pub async fn set_split(&self, mode: &str, selected: &[String]) -> Result<StatusSnapshot> {
+        self.call("set_split", json!({ "mode": mode, "selected": selected }))
+            .await
+    }
+
     pub async fn get_mode(&self) -> Result<ModeInfo> {
         self.call("get_mode", json!({})).await
     }

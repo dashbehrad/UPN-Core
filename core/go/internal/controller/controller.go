@@ -13,6 +13,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/dns"
 	"github.com/upn-network/upn/core/go/internal/dpi"
 	"github.com/upn-network/upn/core/go/internal/profile"
+	"github.com/upn-network/upn/core/go/internal/splittunnel"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
 	"github.com/upn-network/upn/core/go/transport"
 	"github.com/upn-network/upn/core/go/tunnel"
@@ -54,6 +55,8 @@ type StatusSnapshot struct {
 	Mode             ConnectionMode  `json:"mode"`
 	Transport        string          `json:"transport"`
 	DPIVector        string          `json:"dpi_vector"`
+	SplitMode        string          `json:"split_mode"`
+	SplitSelected    []string        `json:"split_selected,omitempty"`
 	ActiveTransport  string          `json:"active_transport"`
 	ExitNode         string          `json:"exit_node"`
 	SessionStartedAt int64           `json:"session_started_at"`
@@ -91,6 +94,8 @@ type Controller struct {
 	mode             ConnectionMode
 	transport        string
 	dpiVector        string
+	splitMode        string
+	splitSelected    []string
 	activeTransport  string
 	exitNode         string
 	sessionStartedAt int64
@@ -126,6 +131,7 @@ func NewController() *Controller {
 		mode:      ModeSystemProxy,
 		transport: TransportTCP,
 		dpiVector: "auto",
+		splitMode: splittunnel.ModeAll,
 		profiles:  profile.NewStore(),
 		dns:       dns.NewManager(),
 		proxy:     transport.NewLocalProxy(),
@@ -173,6 +179,8 @@ func (c *Controller) Status() StatusSnapshot {
 		Mode:             c.mode,
 		Transport:        c.transportOrDefault(),
 		DPIVector:        c.dpiVectorOrDefault(),
+		SplitMode:        c.splitModeOrDefault(),
+		SplitSelected:    append([]string(nil), c.splitSelected...),
 		ActiveTransport:  c.activeTransport,
 		ExitNode:         c.exitNode,
 		SessionStartedAt: c.sessionStartedAt,
@@ -213,12 +221,41 @@ func (c *Controller) Connect(profileID string) error {
 	mode := c.mode
 	preferredTransport := c.transportOrDefault()
 	preferredVector := c.dpiVectorOrDefault()
+	splitMode, splitSelected := c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
 	c.mu.Unlock()
 	c.proxy.SetDPIVector(preferredVector)
+	c.proxy.SetSplit(splitMode, splitSelected)
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
 	go c.performConnect(ctx, gen, done, activeProfile, mode, preferredTransport)
+	return nil
+}
+
+func (c *Controller) splitModeOrDefault() string {
+	if c.splitMode == "" {
+		return splittunnel.ModeAll
+	}
+	return c.splitMode
+}
+
+// SplitConfig returns the current split-tunneling mode and selected apps.
+func (c *Controller) SplitConfig() (string, []string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
+}
+
+// SetSplit configures split tunneling: "all", "selected" or "smart".
+func (c *Controller) SetSplit(mode string, selected []string) error {
+	m := splittunnel.NormalizeMode(mode)
+	sel := splittunnel.NormalizeSelected(selected)
+	c.mu.Lock()
+	c.splitMode = m
+	c.splitSelected = sel
+	c.mu.Unlock()
+	c.proxy.SetSplit(m, sel)
+	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 	return nil
 }
 

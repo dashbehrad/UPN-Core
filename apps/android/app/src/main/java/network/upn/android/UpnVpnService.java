@@ -395,9 +395,76 @@ public class UpnVpnService extends VpnService {
         for (String server : dnsServers) {
             builder.addDnsServer(server);
         }
+        applySplitTunnel(builder);
         builder.setBlocking(false);
         builder.setConfigureIntent(configureIntent());
         return builder.establish();
+    }
+
+    private void applySplitTunnel(Builder builder) {
+        SplitPrefs prefs = new SplitPrefs(this);
+        String mode = prefs.getMode();
+        if (SplitPrefs.MODE_SELECTED.equals(mode)) {
+            java.util.Set<String> selected = prefs.getSelectedPackages();
+            for (String pkg : selected) {
+                try {
+                    builder.addAllowedApplication(pkg);
+                } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+                }
+            }
+            if (selected.isEmpty()) {
+                Log.i(TAG, "Split tunneling: selected mode with no installed apps selected; all apps will be tunneled");
+            }
+            return;
+        }
+        if (SplitPrefs.MODE_SMART.equals(mode)) {
+            for (String pkg : IranianApps.PACKAGES) {
+                try {
+                    builder.addDisallowedApplication(pkg);
+                } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+                }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                for (android.net.IpPrefix prefix : iranIpPrefixes()) {
+                    try {
+                        builder.excludeRoute(prefix);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private static volatile java.util.List<android.net.IpPrefix> cachedIranPrefixes;
+
+    private java.util.List<android.net.IpPrefix> iranIpPrefixes() {
+        java.util.List<android.net.IpPrefix> cached = cachedIranPrefixes;
+        if (cached != null) {
+            return cached;
+        }
+        java.util.List<android.net.IpPrefix> list = new java.util.ArrayList<>();
+        try (java.io.InputStream in = getResources().openRawResource(R.raw.iran_cidrs);
+             java.io.BufferedReader reader = new java.io.BufferedReader(
+                     new java.io.InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                int slash = line.indexOf('/');
+                if (slash <= 0) {
+                    continue;
+                }
+                try {
+                    byte[] addr = InetAddress.getByName(line.substring(0, slash)).getAddress();
+                    int len = Integer.parseInt(line.substring(slash + 1));
+                    list.add(new android.net.IpPrefix(addr, len));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to load Iranian IP ranges for smart tunneling: " + e.getMessage());
+        }
+        cachedIranPrefixes = list;
+        return list;
     }
 
     private void startIoThreads(final InputStream netIn, final OutputStream netOut, int mtu, final long gen, final long myIfaceGen) {

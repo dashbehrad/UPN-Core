@@ -62,6 +62,8 @@ pub fn view<'a, Message: Clone + 'a>(
     current_mode: ConnectionMode,
     transport: TransportMode,
     dpi_vector: &'a str,
+    split_mode: &'a str,
+    split_selected_input: &'a str,
     dns_state: &'a DnsState,
     dns_mode_custom: bool,
     p_v4: &'a str,
@@ -73,6 +75,9 @@ pub fn view<'a, Message: Clone + 'a>(
     on_select_mode: impl Fn(ConnectionMode) -> Message + 'a,
     on_select_transport: impl Fn(TransportMode) -> Message + 'a,
     on_select_dpi: impl Fn(String) -> Message + 'a,
+    on_select_split_mode: impl Fn(String) -> Message + 'a,
+    on_split_input: impl Fn(String) -> Message + 'a,
+    on_save_split: Message,
     on_toggle_dns_custom: impl Fn(bool) -> Message + 'a,
     on_pv4: impl Fn(String) -> Message + 'a,
     on_sv4: impl Fn(String) -> Message + 'a,
@@ -216,6 +221,77 @@ pub fn view<'a, Message: Clone + 'a>(
     .width(Length::Fill)
     .style(card_style);
 
+    let split_selected_section: Element<'a, Message> = if split_mode == "selected" {
+        column![
+            text_input(
+                "Apps to tunnel (comma-separated, e.g. chrome.exe, firefox.exe)",
+                split_selected_input,
+            )
+            .on_input(on_split_input)
+            .style(input_style)
+            .padding(10),
+            button(text("Save selected apps").size(14))
+                .padding([9, 18])
+                .style(secondary_button_style)
+                .on_press(on_save_split),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        text("").size(1).into()
+    };
+
+    let split_card = container(
+        column![
+            text("Split Tunneling").size(16).color(TEXT_PRIMARY),
+            text("Choose which apps use the UPN tunnel.").size(12).color(TEXT_MUTED),
+            row![
+                button(text("All apps").size(14))
+                    .padding([9, 18])
+                    .style(if split_mode == "all" {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(on_select_split_mode("all".to_string())),
+                button(text("Only selected").size(14))
+                    .padding([9, 18])
+                    .style(if split_mode == "selected" {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(on_select_split_mode("selected".to_string())),
+                button(text("Smart (.ir / IR bypass)").size(14))
+                    .padding([9, 18])
+                    .style(if split_mode == "smart" {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
+                    .on_press(on_select_split_mode("smart".to_string())),
+            ]
+            .spacing(10),
+            split_selected_section,
+            text(match split_mode {
+                "selected" => {
+                    "Only the listed applications use the UPN tunnel; all other apps connect directly. If the list is empty every app is tunneled."
+                }
+                "smart" => {
+                    "Smart tunneling bypasses .ir domains, Iranian IP ranges and known Iranian apps; everything else uses the UPN tunnel."
+                }
+                _ => "All applications use the UPN tunnel.",
+            })
+            .size(12)
+            .color(TEXT_MUTED),
+        ]
+        .align_x(align)
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
     let extra_card = container(
         column![
             checkbox(loc.t("settings.startup"), prefs.launch_at_startup)
@@ -239,6 +315,7 @@ pub fn view<'a, Message: Clone + 'a>(
     let mut root = column![
         text(loc.t("settings.title")).size(22).color(TEXT_PRIMARY),
         mode_card,
+        split_card,
         dns_card,
         extra_card,
     ]

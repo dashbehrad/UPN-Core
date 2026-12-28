@@ -336,6 +336,18 @@ func (s *Server) dispatch(req Request) Response {
 			return errResp("InvalidRequest", "error.invalid_request", err.Error())
 		}
 		return okResp(s.ctrl.Status())
+	case "set_split":
+		var p struct {
+			Mode     string   `json:"mode"`
+			Selected []string `json:"selected"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		if err := s.ctrl.SetSplit(p.Mode, p.Selected); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		return okResp(s.ctrl.Status())
 	case "get_mode":
 		tun := s.ctrl.TUN().Status()
 		return okResp(map[string]any{

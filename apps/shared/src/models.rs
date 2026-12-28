@@ -127,6 +127,10 @@ fn default_dpi_vector() -> String {
     "auto".to_string()
 }
 
+fn default_split_mode() -> String {
+    "all".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StatusSnapshot {
     pub state: ConnectionState,
@@ -136,6 +140,10 @@ pub struct StatusSnapshot {
     pub transport: TransportMode,
     #[serde(default = "default_dpi_vector")]
     pub dpi_vector: String,
+    #[serde(default = "default_split_mode")]
+    pub split_mode: String,
+    #[serde(default)]
+    pub split_selected: Vec<String>,
     pub active_transport: String,
     pub exit_node: String,
     pub session_started_at: i64,

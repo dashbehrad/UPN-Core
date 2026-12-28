@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -31,8 +32,13 @@ import android.widget.Toast;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 public class MainActivity extends Activity implements TunnelState.Listener {
@@ -95,6 +101,13 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TextView transportActive;
     private Button dpiVectorButton;
     private TextView dpiVectorHint;
+
+    private RadioGroup splitModeGroup;
+    private RadioButton splitAll;
+    private RadioButton splitSelected;
+    private RadioButton splitSmart;
+    private Button splitSelectAppsButton;
+    private TextView splitSelectedSummary;
 
     private int activeTab = 0;
     private boolean pendingConnect = false;
@@ -163,6 +176,41 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         transportActive = findViewById(R.id.transportActive);
         dpiVectorButton = findViewById(R.id.dpiVectorButton);
         dpiVectorHint = findViewById(R.id.dpiVectorHint);
+
+        splitModeGroup = findViewById(R.id.splitModeGroup);
+        splitAll = findViewById(R.id.splitAll);
+        splitSelected = findViewById(R.id.splitSelected);
+        splitSmart = findViewById(R.id.splitSmart);
+        splitSelectAppsButton = findViewById(R.id.splitSelectAppsButton);
+        splitSelectedSummary = findViewById(R.id.splitSelectedSummary);
+
+        final SplitPrefs splitPrefs = new SplitPrefs(this);
+        String initialSplitMode = splitPrefs.getMode();
+        if (SplitPrefs.MODE_SELECTED.equals(initialSplitMode)) {
+            splitSelected.setChecked(true);
+        } else if (SplitPrefs.MODE_SMART.equals(initialSplitMode)) {
+            splitSmart.setChecked(true);
+        } else {
+            splitAll.setChecked(true);
+        }
+        updateSplitSelectionUi(splitPrefs);
+        splitModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            String mode = SplitPrefs.MODE_ALL;
+            if (checkedId == R.id.splitSelected) {
+                mode = SplitPrefs.MODE_SELECTED;
+            } else if (checkedId == R.id.splitSmart) {
+                mode = SplitPrefs.MODE_SMART;
+            }
+            if (!mode.equals(splitPrefs.getMode())) {
+                splitPrefs.setMode(mode);
+                TunnelState.Status state = TunnelState.get().status;
+                if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+                    Toast.makeText(this, "Split tunneling saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
+                }
+            }
+            updateSplitSelectionUi(splitPrefs);
+        });
+        splitSelectAppsButton.setOnClickListener(v -> showSplitAppPicker(splitPrefs));
 
         final DpiPrefs dpiPrefs = new DpiPrefs(this);
         updateDpiButton(dpiPrefs.get());
@@ -384,6 +432,73 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         refreshDnsActiveDisplay();
         handlePendingDnsResult(snapshot);
         updateTransportStatus();
+    }
+
+    private void updateSplitSelectionUi(SplitPrefs prefs) {
+        boolean selectedMode = SplitPrefs.MODE_SELECTED.equals(prefs.getMode());
+        splitSelectAppsButton.setVisibility(selectedMode ? View.VISIBLE : View.GONE);
+        splitSelectedSummary.setVisibility(selectedMode ? View.VISIBLE : View.GONE);
+        if (selectedMode) {
+            int count = prefs.getSelectedPackages().size();
+            splitSelectAppsButton.setText(count == 0
+                    ? "Select apps"
+                    : "Select apps (" + count + " selected)");
+            splitSelectedSummary.setText(count == 0
+                    ? "No apps selected — all apps will be tunneled."
+                    : "Only the selected apps use the VPN; other apps connect directly.");
+        }
+    }
+
+    private void showSplitAppPicker(SplitPrefs prefs) {
+        PackageManager pm = getPackageManager();
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> activities = pm.queryIntentActivities(intent, 0);
+        Set<String> seen = new HashSet<>();
+        List<String[]> entries = new ArrayList<>();
+        for (ResolveInfo info : activities) {
+            if (info.activityInfo == null) {
+                continue;
+            }
+            String pkg = info.activityInfo.packageName;
+            if (pkg == null || pkg.equals(getPackageName()) || !seen.add(pkg)) {
+                continue;
+            }
+            CharSequence label = info.loadLabel(pm);
+            entries.add(new String[]{label == null ? pkg : label.toString(), pkg});
+        }
+        Collections.sort(entries, (a, b) -> a[0].compareToIgnoreCase(b[0]));
+        if (entries.isEmpty()) {
+            Toast.makeText(this, "No installed apps found", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] labels = new String[entries.size()];
+        final String[] packages = new String[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            labels[i] = entries.get(i)[0];
+            packages[i] = entries.get(i)[1];
+        }
+        final Set<String> selected = prefs.getSelectedPackages();
+        final boolean[] checked = new boolean[packages.length];
+        for (int i = 0; i < packages.length; i++) {
+            checked[i] = selected.contains(packages[i]);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Tunnel only selected apps")
+                .setMultiChoiceItems(labels, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (dialog, which) -> {
+                    Set<String> chosen = new LinkedHashSet<>();
+                    for (int i = 0; i < packages.length; i++) {
+                        if (checked[i]) {
+                            chosen.add(packages[i]);
+                        }
+                    }
+                    prefs.setSelectedPackages(chosen);
+                    updateSplitSelectionUi(prefs);
+                    Toast.makeText(this, "Split tunneling apps saved", Toast.LENGTH_SHORT).show();
+                })
+                .show();
     }
 
     private void updateDpiButton(String vector) {
