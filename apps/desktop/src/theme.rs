@@ -51,7 +51,9 @@ pub fn hero_card_style(state: ConnectionState) -> impl Fn(&iced::Theme) -> conta
 
 pub fn badge_style(color: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba(color.r, color.g, color.b, 0.14))),
+        background: Some(Background::Color(Color::from_rgba(
+            color.r, color.g, color.b, 0.14,
+        ))),
         border: Border {
             color: Color::from_rgba(color.r, color.g, color.b, 0.4),
             width: 1.0,
@@ -168,9 +170,9 @@ pub fn input_style(_theme: &iced::Theme, status: text_input::Status) -> text_inp
 pub fn status_color(state: ConnectionState) -> Color {
     match state {
         ConnectionState::Connected => STATUS_CONNECTED,
-        ConnectionState::Connecting | ConnectionState::Reconnecting | ConnectionState::Disconnecting => {
-            STATUS_WARNING
-        }
+        ConnectionState::Connecting
+        | ConnectionState::Reconnecting
+        | ConnectionState::Disconnecting => STATUS_WARNING,
         ConnectionState::Error => STATUS_ERROR,
         ConnectionState::Disconnected => TEXT_MUTED,
     }

@@ -31,6 +31,7 @@ type LocalProxy struct {
 	upstreamEndpoint string
 	serverPeerID     string
 	clientID         string
+	authToken        string
 	rxBytes          atomic.Uint64
 	txBytes          atomic.Uint64
 	cancel           context.CancelFunc
@@ -40,12 +41,72 @@ func NewLocalProxy() *LocalProxy {
 	return &LocalProxy{}
 }
 
-func (p *LocalProxy) SetUpstream(endpoint, serverPeerID, clientID string) {
+func (p *LocalProxy) SetUpstream(endpoint, serverPeerID, clientID, authToken string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.upstreamEndpoint = endpoint
 	p.serverPeerID = serverPeerID
 	p.clientID = clientID
+	p.authToken = authToken
+}
+
+// upn1Header builds the UPN1 control line. Newer clients append their
+// enrollment auth token so the server can bind the session to the credential.
+func upn1Header(peerID, clientID, target, authToken string) string {
+	if authToken != "" {
+		return fmt.Sprintf("UPN1 %s %s %s %s\n", peerID, clientID, target, authToken)
+	}
+	return fmt.Sprintf("UPN1 %s %s %s\n", peerID, clientID, target)
+}
+
+// dialAndHandshake opens an authenticated UPN1 session to endpoint for target
+// and returns the connection after the server accepted it.
+func dialAndHandshake(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, string, error) {
+	dialer := &net.Dialer{Timeout: 8 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
+	if err != nil {
+		return nil, "", err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if _, err := conn.Write([]byte(upn1Header(peerID, clientID, target, authToken))); err != nil {
+		_ = conn.Close()
+		return nil, "", err
+	}
+	br := bufio.NewReaderSize(conn, 256)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		if errors.Is(err, io.EOF) {
+			return nil, "", errors.New("upstream closed before tunnel handshake")
+		}
+		return nil, "", err
+	}
+	if len(line) > 256 {
+		_ = conn.Close()
+		return nil, "", errors.New("upstream handshake response too long")
+	}
+	_ = conn.SetDeadline(time.Time{})
+	resp := strings.TrimSpace(line)
+	if strings.HasPrefix(resp, "OK") {
+		if br.Buffered() > 0 {
+			return &bufferedConn{Conn: conn, reader: br}, resp, nil
+		}
+		return conn, resp, nil
+	}
+	_ = conn.Close()
+	return nil, resp, fmt.Errorf("upstream rejected tunnel: %s", resp)
+}
+
+// bufferedConn preserves bytes already read past the handshake line.
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
 }
 
 func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
@@ -53,47 +114,25 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 	endpoint := p.upstreamEndpoint
 	peerID := p.serverPeerID
 	clientID := p.clientID
+	authToken := p.authToken
 	p.mu.Unlock()
 
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
 	if endpoint == "" {
+		dialer := &net.Dialer{Timeout: 8 * time.Second}
 		return dialer.DialContext(ctx, "tcp", target)
 	}
 
-	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
-	if err != nil {
-		return nil, err
+	conn, resp, err := dialAndHandshake(ctx, endpoint, peerID, clientID, target, authToken)
+	if err == nil {
+		return conn, nil
 	}
-
-	header := fmt.Sprintf("UPN1 %s %s %s\n", peerID, clientID, target)
-	if _, err := conn.Write([]byte(header)); err != nil {
-		_ = conn.Close()
-		return nil, err
+	// Transitional compatibility: servers predating token binding reply
+	// ERR invalid_header to the 5-field line. Retry once with the legacy header.
+	if authToken != "" && strings.Contains(resp, "ERR invalid_header") {
+		conn, _, legacyErr := dialAndHandshake(ctx, endpoint, peerID, clientID, target, "")
+		return conn, legacyErr
 	}
-	var respBuf [128]byte
-	var respLen int
-	one := make([]byte, 1)
-	for respLen < len(respBuf) {
-		n, rerr := conn.Read(one)
-		if rerr != nil || n == 0 {
-			_ = conn.Close()
-			if rerr != nil {
-				return nil, rerr
-			}
-			return nil, errors.New("upstream closed before tunnel handshake")
-		}
-		if one[0] == '\n' {
-			break
-		}
-		respBuf[respLen] = one[0]
-		respLen++
-	}
-	resp := strings.TrimSpace(string(respBuf[:respLen]))
-	if !strings.HasPrefix(resp, "OK") {
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream rejected tunnel: %s", resp)
-	}
-	return conn, nil
+	return nil, err
 }
 
 func (p *LocalProxy) Start(bindAddr string) (string, error) {
@@ -364,4 +403,50 @@ func ProbeEndpoint(ctx context.Context, endpoint string) (time.Duration, error) 
 	}
 	_ = conn.Close()
 	return time.Since(start), nil
+}
+
+var (
+	// ErrHandshakeRejected means the server refused our identity or token.
+	ErrHandshakeRejected = errors.New("server rejected tunnel credentials")
+	// ErrLegacyServer means the server predates session verification.
+	ErrLegacyServer = errors.New("server does not support session verification")
+)
+
+// VerifySession performs the UPN1 control handshake with the reserved "-"
+// target: the server authenticates the peer and client token, then confirms
+// the path with OK without dialing anything. This separates "endpoint
+// reachable" from "authenticated tunnel session established".
+func VerifySession(ctx context.Context, endpoint, peerID, clientID, authToken string) (time.Duration, error) {
+	start := time.Now()
+	plain := func(resp string, err error) (time.Duration, error) {
+		switch {
+		case err == nil:
+			return time.Since(start), nil
+		case strings.Contains(resp, "ERR unauthorized_client"), strings.Contains(resp, "ERR invalid_peer"):
+			return 0, fmt.Errorf("%w: %s", ErrHandshakeRejected, strings.TrimSpace(resp))
+		case strings.Contains(resp, "ERR invalid_header"),
+			strings.Contains(resp, "ERR invalid_target"),
+			strings.Contains(resp, "ERR dial_failed"):
+			return 0, ErrLegacyServer
+		default:
+			return 0, fmt.Errorf("session handshake failed: %w", err)
+		}
+	}
+
+	conn, resp, err := dialAndHandshake(ctx, endpoint, peerID, clientID, "-", authToken)
+	if err == nil {
+		_ = conn.Close()
+		return plain(resp, nil)
+	}
+	if authToken != "" && strings.Contains(resp, "ERR invalid_header") {
+		// Old server did not understand the token field. Try the legacy line
+		// to recognise whether it is merely legacy or rejects our credential.
+		conn, resp, err = dialAndHandshake(ctx, endpoint, peerID, clientID, "-", "")
+		if err == nil {
+			_ = conn.Close()
+			return plain(resp, nil)
+		}
+		return plain(resp, err)
+	}
+	return plain(resp, err)
 }

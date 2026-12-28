@@ -27,6 +27,7 @@ impl Default for AppPreferences {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     loc: Localizer,
     current_mode: ConnectionMode,
@@ -76,7 +77,9 @@ pub fn view<'a, Message: Clone + 'a>(
             ]
             .spacing(10),
             if current_mode == ConnectionMode::SystemProxy {
-                text(loc.t("settings.mode_proxy_note")).size(12).color(STATUS_WARNING)
+                text(loc.t("settings.mode_proxy_note"))
+                    .size(12)
+                    .color(STATUS_WARNING)
             } else {
                 text("").size(12)
             },
@@ -98,14 +101,30 @@ pub fn view<'a, Message: Clone + 'a>(
     let dns_card = container(
         column![
             text(loc.t("settings.dns")).size(16).color(TEXT_PRIMARY),
-            text(format!("{}: {}", loc.t("settings.dns_effective"), effective_dns))
-                .size(13)
-                .color(TEXT_MUTED),
+            text(format!(
+                "{}: {}",
+                loc.t("settings.dns_effective"),
+                effective_dns
+            ))
+            .size(13)
+            .color(TEXT_MUTED),
             checkbox(loc.t("settings.dns_custom"), dns_mode_custom).on_toggle(on_toggle_dns_custom),
-            text_input(loc.t("settings.dns_primary_v4"), p_v4).on_input(on_pv4).style(input_style).padding(10),
-            text_input(loc.t("settings.dns_secondary_v4"), s_v4).on_input(on_sv4).style(input_style).padding(10),
-            text_input(loc.t("settings.dns_primary_v6"), p_v6).on_input(on_pv6).style(input_style).padding(10),
-            text_input(loc.t("settings.dns_secondary_v6"), s_v6).on_input(on_sv6).style(input_style).padding(10),
+            text_input(loc.t("settings.dns_primary_v4"), p_v4)
+                .on_input(on_pv4)
+                .style(input_style)
+                .padding(10),
+            text_input(loc.t("settings.dns_secondary_v4"), s_v4)
+                .on_input(on_sv4)
+                .style(input_style)
+                .padding(10),
+            text_input(loc.t("settings.dns_primary_v6"), p_v6)
+                .on_input(on_pv6)
+                .style(input_style)
+                .padding(10),
+            text_input(loc.t("settings.dns_secondary_v6"), s_v6)
+                .on_input(on_sv6)
+                .style(input_style)
+                .padding(10),
             button(text(loc.t("action.save")).size(14))
                 .padding([10, 22])
                 .style(primary_button_style)
@@ -120,11 +139,16 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let extra_card = container(
         column![
-            checkbox(loc.t("settings.startup"), prefs.launch_at_startup).on_toggle(on_toggle_startup),
-            checkbox(loc.t("settings.minimize_tray"), prefs.minimize_to_tray).on_toggle(on_toggle_tray),
-            checkbox(loc.t("settings.auto_reconnect"), prefs.auto_reconnect).on_toggle(on_toggle_reconnect),
-            checkbox(loc.t("settings.start_minimized"), prefs.start_minimized).on_toggle(on_toggle_start_min),
-            checkbox(loc.t("settings.kill_switch"), prefs.kill_switch).on_toggle(on_toggle_kill_switch),
+            checkbox(loc.t("settings.startup"), prefs.launch_at_startup)
+                .on_toggle(on_toggle_startup),
+            checkbox(loc.t("settings.minimize_tray"), prefs.minimize_to_tray)
+                .on_toggle(on_toggle_tray),
+            checkbox(loc.t("settings.auto_reconnect"), prefs.auto_reconnect)
+                .on_toggle(on_toggle_reconnect),
+            checkbox(loc.t("settings.start_minimized"), prefs.start_minimized)
+                .on_toggle(on_toggle_start_min),
+            checkbox(loc.t("settings.kill_switch"), prefs.kill_switch)
+                .on_toggle(on_toggle_kill_switch),
         ]
         .align_x(align)
         .spacing(10),

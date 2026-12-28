@@ -3,10 +3,36 @@
 package ipc
 
 import (
+	"fmt"
 	"os"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// pipeSecurityAttributes builds a protected DACL that grants access only to
+// the current user, SYSTEM and Administrators, so other local accounts cannot
+// connect to the privileged Core pipe.
+func pipeSecurityAttributes() (*windows.SecurityAttributes, func(), error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, nil, err
+	}
+	sddl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;GA;;;SY)(A;;GA;;;BA)", user.User.Sid.String())
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, nil, err
+	}
+	attrs := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+		InheritHandle:      0,
+	}
+	release := func() {
+		_, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(sd)))
+	}
+	return attrs, release, nil
+}
 
 func (s *Server) ListenAndServe(pipePath string) error {
 	mutexName, err := windows.UTF16PtrFromString(`Local\UPNCoreDaemonMutex`)
@@ -28,6 +54,11 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	if err != nil {
 		return err
 	}
+	attrs, releaseAttrs, err := pipeSecurityAttributes()
+	if err != nil {
+		return fmt.Errorf("build named pipe security descriptor: %w", err)
+	}
+	defer releaseAttrs()
 
 	for {
 		h, err := windows.CreateNamedPipe(
@@ -38,7 +69,7 @@ func (s *Server) ListenAndServe(pipePath string) error {
 			64*1024,
 			64*1024,
 			0,
-			nil,
+			attrs,
 		)
 		if err != nil {
 			return err
@@ -51,6 +82,14 @@ func (s *Server) ListenAndServe(pipePath string) error {
 		}
 
 		f := os.NewFile(uintptr(h), pipePath)
-		go s.handleConn(f)
+		select {
+		case s.slots <- struct{}{}:
+			go func() {
+				defer func() { <-s.slots }()
+				s.handleConn(f)
+			}()
+		default:
+			_ = f.Close()
+		}
 	}
 }

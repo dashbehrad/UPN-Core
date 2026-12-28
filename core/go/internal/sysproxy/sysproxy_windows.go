@@ -3,23 +3,27 @@
 package sysproxy
 
 import (
-	"sync"
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-const internetSettingsKey = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+const (
+	internetSettingsKey  = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	defaultProxyOverride = `localhost;127.*;10.*;172.16.*;192.168.*;<local>`
+)
 
 var (
-	wininet                  = windows.NewLazySystemDLL("wininet.dll")
-	procInternetSetOptionW   = wininet.NewProc("InternetSetOptionW")
-	mu                       sync.Mutex
-	savedPrev                bool
-	prevProxyEnable          uint32
-	prevProxyServer          string
-	prevHadProxyServer       bool
+	wininet                = windows.NewLazySystemDLL("wininet.dll")
+	procInternetSetOptionW = wininet.NewProc("InternetSetOptionW")
 )
+
+type windowsBackend struct{}
+
+func newPlatformBackend() backend { return &windowsBackend{} }
 
 func notifyWinInet() {
 	const (
@@ -30,63 +34,143 @@ func notifyWinInet() {
 	_, _, _ = procInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
 }
 
-func Enable(proxyAddr string) error {
-	mu.Lock()
-	defer mu.Unlock()
+func (b *windowsBackend) Notify() { notifyWinInet() }
 
+func (b *windowsBackend) Read() (snapshot, error) {
+	var snap snapshot
+	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.QUERY_VALUE)
+	if err != nil {
+		return snap, err
+	}
+	defer k.Close()
+
+	if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
+		snap.ProxyEnable = uint32(v)
+	}
+	if v, _, err := k.GetStringValue("ProxyServer"); err == nil {
+		snap.ProxyServer = v
+		snap.HasProxyServer = true
+	}
+	if v, _, err := k.GetStringValue("ProxyOverride"); err == nil {
+		snap.ProxyOverride = v
+		snap.HasOverride = true
+	}
+	if v, _, err := k.GetStringValue("AutoConfigURL"); err == nil {
+		snap.AutoConfigURL = v
+		snap.HasAutoConfig = true
+	}
+	return snap, nil
+}
+
+func (b *windowsBackend) Apply(proxyAddr string) error {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, internetSettingsKey, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-
-	if !savedPrev {
-		if v, _, err := k.GetIntegerValue("ProxyEnable"); err == nil {
-			prevProxyEnable = uint32(v)
-		} else {
-			prevProxyEnable = 0
-		}
-		if s, _, err := k.GetStringValue("ProxyServer"); err == nil {
-			prevProxyServer = s
-			prevHadProxyServer = true
-		} else {
-			prevHadProxyServer = false
-		}
-		savedPrev = true
-	}
-
 	if err := k.SetDWordValue("ProxyEnable", 1); err != nil {
 		return err
 	}
 	if err := k.SetStringValue("ProxyServer", proxyAddr); err != nil {
 		return err
 	}
-	_ = k.SetStringValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;192.168.*;<local>")
-	notifyWinInet()
+	if err := k.SetStringValue("ProxyOverride", defaultProxyOverride); err != nil {
+		return err
+	}
 	return nil
 }
 
-func Disable() error {
-	mu.Lock()
-	defer mu.Unlock()
+func setOrDeleteString(k registry.Key, name, value string, present bool) error {
+	if present {
+		return k.SetStringValue(name, value)
+	}
+	if err := k.DeleteValue(name); err != nil && err != registry.ErrNotExist {
+		return err
+	}
+	return nil
+}
 
+func (b *windowsBackend) Restore(previous snapshot) error {
 	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-
-	if savedPrev {
-		_ = k.SetDWordValue("ProxyEnable", prevProxyEnable)
-		if prevHadProxyServer {
-			_ = k.SetStringValue("ProxyServer", prevProxyServer)
-		} else {
-			_ = k.DeleteValue("ProxyServer")
-		}
-		savedPrev = false
-	} else {
-		_ = k.SetDWordValue("ProxyEnable", 0)
+	if err := k.SetDWordValue("ProxyEnable", previous.ProxyEnable); err != nil {
+		return err
 	}
-	notifyWinInet()
+	if err := setOrDeleteString(k, "ProxyServer", previous.ProxyServer, previous.HasProxyServer); err != nil {
+		return err
+	}
+	if err := setOrDeleteString(k, "ProxyOverride", previous.ProxyOverride, previous.HasOverride); err != nil {
+		return err
+	}
+	if err := setOrDeleteString(k, "AutoConfigURL", previous.AutoConfigURL, previous.HasAutoConfig); err != nil {
+		return err
+	}
+	return nil
+}
+
+func transactionPath() string {
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		return filepath.Join(local, "UPN", "sysproxy-transaction.json")
+	}
+	return filepath.Join(os.TempDir(), "upn-sysproxy-transaction.json")
+}
+
+func (b *windowsBackend) ReadBackup() ([]byte, error) {
+	raw, err := os.ReadFile(transactionPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errNoBackup
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (b *windowsBackend) WriteBackup(data []byte) error {
+	path := transactionPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "sysproxy-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("commit transaction file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+func (b *windowsBackend) DeleteBackup() error {
+	if err := os.Remove(transactionPath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return nil
 }

@@ -20,8 +20,11 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -71,8 +74,27 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TextView configFeedback;
     private LinearLayout profilesList;
 
+    private RadioGroup dnsModeGroup;
+    private RadioButton dnsModeAuto;
+    private RadioButton dnsModeCustom;
+    private EditText dnsPrimaryV4;
+    private EditText dnsSecondaryV4;
+    private EditText dnsPrimaryV6;
+    private EditText dnsSecondaryV6;
+    private Button dnsSecondaryToggle;
+    private Button dnsSaveButton;
+    private Button dnsRestoreButton;
+    private CheckBox dnsProfileOverride;
+    private TextView dnsActiveValue;
+    private TextView dnsScopeHint;
+    private TextView dnsFeedback;
+
     private int activeTab = 0;
     private boolean pendingConnect = false;
+    private boolean dnsSecondaryVisible = false;
+    private boolean dnsLoadingForm = false;
+    private boolean dnsPendingApply = false;
+    private long dnsPendingRevision = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -113,6 +135,21 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         configFeedback = findViewById(R.id.configFeedback);
         profilesList = findViewById(R.id.profilesList);
 
+        dnsModeGroup = findViewById(R.id.dnsModeGroup);
+        dnsModeAuto = findViewById(R.id.dnsModeAuto);
+        dnsModeCustom = findViewById(R.id.dnsModeCustom);
+        dnsPrimaryV4 = findViewById(R.id.dnsPrimaryV4);
+        dnsSecondaryV4 = findViewById(R.id.dnsSecondaryV4);
+        dnsPrimaryV6 = findViewById(R.id.dnsPrimaryV6);
+        dnsSecondaryV6 = findViewById(R.id.dnsSecondaryV6);
+        dnsSecondaryToggle = findViewById(R.id.dnsSecondaryToggle);
+        dnsSaveButton = findViewById(R.id.dnsSaveButton);
+        dnsRestoreButton = findViewById(R.id.dnsRestoreButton);
+        dnsProfileOverride = findViewById(R.id.dnsProfileOverride);
+        dnsActiveValue = findViewById(R.id.dnsActiveValue);
+        dnsScopeHint = findViewById(R.id.dnsScopeHint);
+        dnsFeedback = findViewById(R.id.dnsFeedback);
+
         tabHome.setOnClickListener(v -> selectTab(0));
         tabConfigs.setOnClickListener(v -> selectTab(1));
         tabSettings.setOnClickListener(v -> selectTab(2));
@@ -120,6 +157,47 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         diagnosticsButton.setOnClickListener(v -> onDiagnosticsClicked());
         findViewById(R.id.importButton).setOnClickListener(v -> onImportClicked());
         findViewById(R.id.manualAddButton).setOnClickListener(v -> onManualAddClicked());
+
+        dnsModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            if (!dnsLoadingForm) {
+                updateDnsFieldState();
+            }
+        });
+        dnsSecondaryToggle.setOnClickListener(v -> {
+            dnsSecondaryVisible = !dnsSecondaryVisible;
+            if (!dnsSecondaryVisible) {
+                dnsSecondaryV4.setText("");
+                dnsSecondaryV6.setText("");
+            }
+            dnsSecondaryToggle.setText(dnsSecondaryVisible ? "Remove secondary DNS" : "Add secondary DNS");
+            updateDnsFieldState();
+            if (dnsSecondaryVisible && dnsModeCustom.isChecked()) {
+                dnsSecondaryV4.requestFocus();
+            }
+        });
+        dnsProfileOverride.setOnCheckedChangeListener((buttonView, checked) -> {
+            if (dnsLoadingForm) {
+                return;
+            }
+            Profile active = store.active();
+            DnsPrefs prefs = new DnsPrefs(this);
+            if (checked && active == null) {
+                setDnsLoading(true);
+                dnsProfileOverride.setChecked(false);
+                setDnsLoading(false);
+                showDnsFeedback("Select a profile before enabling a per-profile DNS override.", false);
+                return;
+            }
+            if (checked) {
+                DnsConfig override = prefs.getProfileOverride(active.id);
+                loadDnsForm(override != null ? override : prefs.getAppConfig());
+            } else {
+                loadDnsForm(prefs.getAppConfig());
+            }
+            updateDnsScopeHint();
+        });
+        dnsSaveButton.setOnClickListener(v -> onDnsSaveClicked());
+        dnsRestoreButton.setOnClickListener(v -> onDnsRestoreClicked());
 
         selectTab(0);
         renderProfiles();
@@ -147,6 +225,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         styleTab(tabHome, index == 0);
         styleTab(tabConfigs, index == 1);
         styleTab(tabSettings, index == 2);
+        if (index == 2) {
+            refreshDnsForm();
+        }
     }
 
     private void styleTab(TextView tab, boolean selected) {
@@ -256,6 +337,234 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 ? Math.max(0, System.currentTimeMillis() - snapshot.connectedAt)
                 : 0L;
         rowDuration.setText(formatDuration(durationMs));
+
+        refreshDnsActiveDisplay();
+        handlePendingDnsResult(snapshot);
+    }
+
+    private void setDnsLoading(boolean loading) {
+        dnsLoadingForm = loading;
+    }
+
+    private void refreshDnsForm() {
+        Profile active = store.active();
+        DnsPrefs prefs = new DnsPrefs(this);
+        setDnsLoading(true);
+        dnsProfileOverride.setEnabled(active != null);
+        boolean override = active != null && prefs.hasProfileOverride(active.id);
+        dnsProfileOverride.setChecked(override);
+        setDnsLoading(false);
+        DnsConfig cfg = override ? prefs.getProfileOverride(active.id) : prefs.getAppConfig();
+        loadDnsForm(cfg == null ? DnsConfig.automatic() : cfg);
+        updateDnsScopeHint();
+        refreshDnsActiveDisplay();
+    }
+
+    private void loadDnsForm(DnsConfig config) {
+        DnsConfig cfg = config == null ? DnsConfig.automatic() : config.normalized();
+        setDnsLoading(true);
+        if (cfg.isCustom()) {
+            dnsModeCustom.setChecked(true);
+        } else {
+            dnsModeAuto.setChecked(true);
+        }
+        setDnsLoading(false);
+        dnsPrimaryV4.setText(cfg.primaryV4);
+        dnsSecondaryV4.setText(cfg.secondaryV4);
+        dnsPrimaryV6.setText(cfg.primaryV6);
+        dnsSecondaryV6.setText(cfg.secondaryV6);
+        dnsSecondaryVisible = !cfg.secondaryV4.isEmpty() || !cfg.secondaryV6.isEmpty();
+        dnsSecondaryToggle.setText(dnsSecondaryVisible ? "Remove secondary DNS" : "Add secondary DNS");
+        dnsFeedback.setVisibility(View.GONE);
+        updateDnsFieldState();
+    }
+
+    private void updateDnsFieldState() {
+        boolean custom = dnsModeCustom.isChecked();
+        boolean showSecondary = custom && dnsSecondaryVisible;
+        setDnsFieldEnabled(dnsPrimaryV4, custom);
+        setDnsFieldEnabled(dnsPrimaryV6, custom);
+        setDnsFieldEnabled(dnsSecondaryV4, showSecondary);
+        setDnsFieldEnabled(dnsSecondaryV6, showSecondary);
+        dnsSecondaryV4.setVisibility(showSecondary ? View.VISIBLE : View.GONE);
+        dnsSecondaryV6.setVisibility(showSecondary ? View.VISIBLE : View.GONE);
+        dnsSecondaryToggle.setVisibility(custom ? View.VISIBLE : View.GONE);
+        dnsSecondaryToggle.setEnabled(custom);
+    }
+
+    private void setDnsFieldEnabled(EditText field, boolean enabled) {
+        field.setEnabled(enabled);
+        field.setAlpha(enabled ? 1f : 0.45f);
+    }
+
+    private void updateDnsScopeHint() {
+        Profile active = store.active();
+        if (dnsProfileOverride.isChecked() && active != null) {
+            dnsScopeHint.setText("Editing: DNS override for \"" + active.name + "\"");
+        } else if (active != null) {
+            dnsScopeHint.setText("Editing: application-wide DNS defaults for all profiles");
+        } else {
+            dnsScopeHint.setText("No active profile — editing application-wide DNS defaults");
+        }
+    }
+
+    private DnsConfig readDnsForm() {
+        boolean custom = dnsModeCustom.isChecked();
+        return new DnsConfig(
+                custom ? DnsConfig.MODE_CUSTOM : DnsConfig.MODE_AUTO,
+                fieldText(dnsPrimaryV4),
+                dnsSecondaryVisible ? fieldText(dnsSecondaryV4) : "",
+                fieldText(dnsPrimaryV6),
+                dnsSecondaryVisible ? fieldText(dnsSecondaryV6) : ""
+        ).normalized();
+    }
+
+    private static String fieldText(EditText field) {
+        return field.getText() == null ? "" : field.getText().toString();
+    }
+
+    private void onDnsSaveClicked() {
+        DnsConfig cfg = readDnsForm();
+        String error = DnsConfig.validate(cfg);
+        if (error != null) {
+            showDnsFeedback(error, false);
+            return;
+        }
+        Profile active = store.active();
+        boolean profileScope = dnsProfileOverride.isChecked();
+        if (profileScope && active == null) {
+            showDnsFeedback("Select a profile before saving a per-profile DNS override.", false);
+            return;
+        }
+        if (TunnelState.get().status == TunnelState.Status.CONNECTED) {
+            dnsPendingApply = true;
+            dnsPendingRevision = TunnelState.get().dnsRevision;
+            showDnsFeedback("Applying DNS to the VPN interface…", true);
+            sendApplyDns(cfg, profileScope, active);
+        } else {
+            DnsPrefs prefs = new DnsPrefs(this);
+            if (profileScope) {
+                prefs.setProfileOverride(active.id, cfg);
+            } else {
+                prefs.setAppConfig(cfg);
+            }
+            updateDnsScopeHint();
+            refreshDnsActiveDisplay();
+            showDnsFeedback("Saved. DNS will be applied to the VPN interface when you connect.", true);
+        }
+    }
+
+    private void onDnsRestoreClicked() {
+        Profile active = store.active();
+        boolean profileScope = dnsProfileOverride.isChecked() && active != null;
+        DnsConfig defaults = DnsConfig.automatic();
+        loadDnsForm(defaults);
+        if (TunnelState.get().status == TunnelState.Status.CONNECTED) {
+            dnsPendingApply = true;
+            dnsPendingRevision = TunnelState.get().dnsRevision;
+            showDnsFeedback("Restoring automatic DNS…", true);
+            sendApplyDns(defaults, profileScope, active);
+        } else {
+            DnsPrefs prefs = new DnsPrefs(this);
+            if (profileScope) {
+                prefs.clearProfileOverride(active.id);
+            } else {
+                prefs.setAppConfig(defaults);
+            }
+            refreshDnsActiveDisplay();
+            showDnsFeedback(profileScope
+                    ? "Profile override removed. Automatic DNS will be used for this profile."
+                    : "Restored application DNS defaults (Automatic DNS).", true);
+        }
+    }
+
+    private void sendApplyDns(DnsConfig cfg, boolean profileScope, Profile active) {
+        Intent intent = new Intent(this, UpnVpnService.class).setAction(UpnVpnService.ACTION_APPLY_DNS);
+        intent.putExtra(UpnVpnService.EXTRA_DNS_SCOPE, profileScope ? "profile" : "app");
+        if (profileScope && active != null) {
+            intent.putExtra(UpnVpnService.EXTRA_DNS_PROFILE_ID, active.id);
+        }
+        intent.putExtra(UpnVpnService.EXTRA_DNS_MODE, cfg.mode);
+        intent.putExtra(UpnVpnService.EXTRA_DNS_PRIMARY_V4, cfg.primaryV4);
+        intent.putExtra(UpnVpnService.EXTRA_DNS_SECONDARY_V4, cfg.secondaryV4);
+        intent.putExtra(UpnVpnService.EXTRA_DNS_PRIMARY_V6, cfg.primaryV6);
+        intent.putExtra(UpnVpnService.EXTRA_DNS_SECONDARY_V6, cfg.secondaryV6);
+        startService(intent);
+    }
+
+    private void handlePendingDnsResult(TunnelState.Snapshot snapshot) {
+        if (!dnsPendingApply) {
+            return;
+        }
+        if (snapshot.dnsError != null && !snapshot.dnsError.isEmpty()) {
+            dnsPendingApply = false;
+            String error = snapshot.dnsError;
+            refreshDnsForm();
+            showDnsFeedback(error, false);
+            return;
+        }
+        if (snapshot.dnsRevision != dnsPendingRevision) {
+            dnsPendingApply = false;
+            String message = "DNS applied and verified through the tunnel: " + snapshot.dns
+                    + " (" + dnsSourceLabel(snapshot.dnsSource) + ").";
+            refreshDnsForm();
+            showDnsFeedback(message, true);
+        }
+    }
+
+    private void refreshDnsActiveDisplay() {
+        if (dnsActiveValue == null) {
+            return;
+        }
+        TunnelState.Snapshot snapshot = TunnelState.get();
+        if (snapshot.status == TunnelState.Status.CONNECTED && snapshot.dns != null && !snapshot.dns.isEmpty()) {
+            dnsActiveValue.setText(snapshot.dns + " (" + dnsSourceLabel(snapshot.dnsSource) + ")\napplied to VPN interface and verified");
+            return;
+        }
+        Profile active = store.active();
+        DnsPrefs prefs = new DnsPrefs(this);
+        String serverDns = active == null ? "" : active.dnsPrimaryV4;
+        try {
+            DnsConfig.Effective eff = DnsConfig.resolveEffective(
+                    prefs.getAppConfig(),
+                    active == null ? null : prefs.getProfileOverride(active.id),
+                    serverDns,
+                    "1.1.1.1");
+            StringBuilder text = new StringBuilder(eff.serversDisplay())
+                    .append(" (")
+                    .append(eff.sourceLabel())
+                    .append(")\n");
+            if (snapshot.status == TunnelState.Status.CONNECTED) {
+                text.append("applying…");
+            } else {
+                text.append("not applied — VPN disconnected\nwill be applied on connect");
+            }
+            if (eff.ipv6 != null && !eff.ipv6.isEmpty()) {
+                text.append("\n").append(eff.notes);
+            }
+            dnsActiveValue.setText(text.toString());
+        } catch (IllegalArgumentException e) {
+            dnsActiveValue.setText("Not available: " + e.getMessage());
+        }
+    }
+
+    private static String dnsSourceLabel(String source) {
+        if ("profile".equals(source)) {
+            return "profile override";
+        }
+        if ("app".equals(source)) {
+            return "application custom DNS";
+        }
+        if ("server".equals(source)) {
+            return "server-provided";
+        }
+        return "automatic";
+    }
+
+    private void showDnsFeedback(String message, boolean success) {
+        dnsFeedback.setText(message);
+        dnsFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
+        dnsFeedback.setVisibility(View.VISIBLE);
     }
 
     private void onConnectClicked() {
@@ -411,6 +720,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                     setConfigFeedback("Imported \"" + profile.name + "\".", true);
                     renderProfiles();
                     refreshHome();
+                    refreshDnsForm();
                     selectTab(0);
                 });
             } catch (final ProfileImporter.ImportException e) {
@@ -538,6 +848,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 store.select(profile.id);
                 renderProfiles();
                 refreshHome();
+                refreshDnsForm();
             });
             actions.addView(select);
         }
@@ -566,6 +877,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                     store.delete(profile.id);
                     renderProfiles();
                     refreshHome();
+                    refreshDnsForm();
                 })
                 .show();
     }

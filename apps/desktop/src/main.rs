@@ -79,6 +79,7 @@ struct UpnDesktopApp {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum Message {
     Tick,
     TrayPoll,
@@ -161,7 +162,7 @@ impl UpnDesktopApp {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TrayPoll => {
-                while let Ok(cmd) = self.tray_rx.try_recv() {
+                if let Ok(cmd) = self.tray_rx.try_recv() {
                     match cmd {
                         tray::TrayCommand::Show => {
                             return iced::window::get_latest().and_then(|id| {
@@ -223,21 +224,36 @@ impl UpnDesktopApp {
             Message::Connect => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.connect(None).await.map(|_| ()).map_err(|e| e.to_string()) },
+                    async move {
+                        ipc.connect(None)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
                     Message::ActionResult,
                 );
             }
             Message::Disconnect => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.disconnect().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    async move {
+                        ipc.disconnect()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
                     Message::ActionResult,
                 );
             }
             Message::CancelConnect => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.cancel_connect().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    async move {
+                        ipc.cancel_connect()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
                     Message::ActionResult,
                 );
             }
@@ -268,7 +284,12 @@ impl UpnDesktopApp {
             Message::RunDiagnostics => {
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.run_diagnostics().await.map(|_| ()).map_err(|e| e.to_string()) },
+                    async move {
+                        ipc.run_diagnostics()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
                     Message::ActionResult,
                 );
             }
@@ -284,9 +305,7 @@ impl UpnDesktopApp {
                         self.feedback = None;
                         return Task::perform(
                             async move {
-                                ipc.import_profile(&prof)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
+                                ipc.import_profile(&prof).await.map_err(|e| e.to_string())?;
                                 ipc.list_profiles().await.map_err(|e| e.to_string())
                             },
                             Message::ProfilesUpdated,
@@ -327,7 +346,12 @@ impl UpnDesktopApp {
             Message::DnsSv6(v) => self.dns_sv6 = v,
             Message::SaveDns => {
                 let cfg = DnsConfig {
-                    mode: if self.dns_mode_custom { "custom" } else { "auto" }.into(),
+                    mode: if self.dns_mode_custom {
+                        "custom"
+                    } else {
+                        "auto"
+                    }
+                    .into(),
                     primary_v4: self.dns_pv4.clone(),
                     secondary_v4: self.dns_sv4.clone(),
                     primary_v6: self.dns_pv6.clone(),
@@ -335,7 +359,12 @@ impl UpnDesktopApp {
                 };
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.set_dns(&cfg).await.map(|_| ()).map_err(|e| e.to_string()) },
+                    async move {
+                        ipc.set_dns(&cfg)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    },
                     Message::ActionResult,
                 );
             }
@@ -417,14 +446,17 @@ impl UpnDesktopApp {
             ),
         };
 
-        container(column![nav, container(body).padding(20).height(Length::Fill)])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::BG_PRIMARY)),
-                text_color: Some(theme::TEXT_PRIMARY),
-                ..Default::default()
-            })
-            .into()
+        container(column![
+            nav,
+            container(body).padding(20).height(Length::Fill)
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(theme::BG_PRIMARY)),
+            text_color: Some(theme::TEXT_PRIMARY),
+            ..Default::default()
+        })
+        .into()
     }
 }

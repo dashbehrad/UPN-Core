@@ -125,6 +125,7 @@ final class ProfileImporter {
             if (profile.clientId.isEmpty()) {
                 throw new ImportException("Configuration profile has no client credentials.");
             }
+            profile.authToken = creds.optString("auth_token", "").trim();
 
             String endpoint = firstEndpoint(p.optJSONArray("server_endpoints"));
             if (endpoint.isEmpty()) {
@@ -137,10 +138,18 @@ final class ProfileImporter {
 
             JSONObject dnsDefaults = p.optJSONObject("dns_defaults");
             if (dnsDefaults != null) {
-                String primary = dnsDefaults.optString("primary_v4", "").trim();
-                if (!primary.isEmpty()) {
-                    profile.dns = primary;
-                }
+                DnsConfig dns = new DnsConfig(
+                        dnsDefaults.optString("mode", "auto"),
+                        dnsDefaults.optString("primary_v4", ""),
+                        dnsDefaults.optString("secondary_v4", ""),
+                        dnsDefaults.optString("primary_v6", ""),
+                        dnsDefaults.optString("secondary_v6", "")
+                ).normalized();
+                profile.dnsMode = dns.isCustom() && DnsConfig.validate(dns) == null ? dns.mode : "auto";
+                profile.dnsPrimaryV4 = DnsConfig.isValidIpv4(dns.primaryV4) ? dns.primaryV4 : "";
+                profile.dnsSecondaryV4 = DnsConfig.isValidIpv4(dns.secondaryV4) ? dns.secondaryV4 : "";
+                profile.dnsPrimaryV6 = DnsConfig.isValidIpv6(dns.primaryV6) ? dns.primaryV6 : "";
+                profile.dnsSecondaryV6 = DnsConfig.isValidIpv6(dns.secondaryV6) ? dns.secondaryV6 : "";
             }
             int mtu = p.optInt("mtu", 1380);
             if (mtu < 576 || mtu > 9000) {

@@ -3,7 +3,9 @@ use upn_shared::{
     StatusSnapshot,
 };
 
-use crate::server_mgmt::{is_server_installed, ClientRecord, ServerConfig, CLIENTS_DB_PATH, SERVER_CONFIG_PATH};
+use crate::server_mgmt::{
+    is_server_installed, ClientRecord, ServerConfig, CLIENTS_DB_PATH, SERVER_CONFIG_PATH,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {

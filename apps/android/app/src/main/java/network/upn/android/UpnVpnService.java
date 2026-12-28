@@ -26,6 +26,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -33,12 +36,26 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
 import java.util.regex.Pattern;
 
 public class UpnVpnService extends VpnService {
     private static final String TAG = "UpnVpnService";
     public static final String ACTION_CONNECT = "network.upn.android.action.CONNECT";
     public static final String ACTION_DISCONNECT = "network.upn.android.action.DISCONNECT";
+    public static final String ACTION_APPLY_DNS = "network.upn.android.action.APPLY_DNS";
+
+    public static final String EXTRA_DNS_SCOPE = "dns_scope";
+    public static final String EXTRA_DNS_PROFILE_ID = "dns_profile_id";
+    public static final String EXTRA_DNS_MODE = "dns_mode";
+    public static final String EXTRA_DNS_PRIMARY_V4 = "dns_primary_v4";
+    public static final String EXTRA_DNS_SECONDARY_V4 = "dns_secondary_v4";
+    public static final String EXTRA_DNS_PRIMARY_V6 = "dns_primary_v6";
+    public static final String EXTRA_DNS_SECONDARY_V6 = "dns_secondary_v6";
 
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "upn_tunnel";
@@ -46,12 +63,28 @@ public class UpnVpnService extends VpnService {
     private static final int FALLBACK_MTU = 1400;
     private static final String FALLBACK_DNS = "1.1.1.1";
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+    // IPv6 traffic is captured into the VPN with a black-hole route: UPN2 only
+    // carries IPv4, so this stops IPv6 traffic and IPv6 DNS from leaking out of
+    // the physical network while the tunnel is connected.
+    private static final String IPV6_SINK_ADDRESS = "fd00:7570:6e::2";
+    private static final int DNS_PROBE_TIMEOUT_MS = 2500;
+    private static final String DNS_PROBE_HOST = "example.com";
 
     private final Object lock = new Object();
     private final Object writeLock = new Object();
     private volatile boolean active = false;
     private volatile boolean stopping = false;
     private volatile long generation = 0;
+    private volatile long ifaceGen = 0;
+    private volatile FileDescriptor currentTunFd;
+    private volatile List<String> activeDnsServers = Collections.emptyList();
+    private volatile String activeDnsSource = "";
+    private volatile String activeVpnIp = "";
+    private volatile int activeMtu = DEFAULT_MTU;
+    private volatile String activeServerDns = FALLBACK_DNS;
+    private volatile String activeProfileId = "";
+    private volatile OutputStream tunnelOut;
+    private final Random dnsRandom = new Random();
     private Socket socket;
     private ParcelFileDescriptor tunPfd;
 
@@ -66,10 +99,33 @@ public class UpnVpnService extends VpnService {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        // A live DNS update interrupted by a crash never advanced the stored
+        // preferences, so clearing the transaction marker restores a
+        // consistent previous configuration.
+        new DnsPrefs(this).recoverInterruptedTransaction();
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_DISCONNECT.equals(action)) {
             stopTunnel("Disconnected");
+            return START_NOT_STICKY;
+        }
+        if (ACTION_APPLY_DNS.equals(action)) {
+            final DnsConfig requested = new DnsConfig(
+                    intent.getStringExtra(EXTRA_DNS_MODE),
+                    intent.getStringExtra(EXTRA_DNS_PRIMARY_V4),
+                    intent.getStringExtra(EXTRA_DNS_SECONDARY_V4),
+                    intent.getStringExtra(EXTRA_DNS_PRIMARY_V6),
+                    intent.getStringExtra(EXTRA_DNS_SECONDARY_V6)
+            ).normalized();
+            final String scope = intent.getStringExtra(EXTRA_DNS_SCOPE);
+            final String profileId = intent.getStringExtra(EXTRA_DNS_PROFILE_ID);
+            Thread worker = new Thread(() -> applyDnsConfig(requested, scope, profileId), "upn-dns-apply");
+            worker.start();
             return START_NOT_STICKY;
         }
         if (!ACTION_CONNECT.equals(action)) {
@@ -110,6 +166,8 @@ public class UpnVpnService extends VpnService {
             s.publicIp = "";
             s.mtu = 0;
             s.dns = "";
+            s.dnsSource = "";
+            s.dnsError = "";
             s.rttMs = -1;
             s.rxBytes = 0;
             s.txBytes = 0;
@@ -124,37 +182,73 @@ public class UpnVpnService extends VpnService {
 
     private void runConnect(Profile profile) {
         long startNs = System.nanoTime();
-        Socket sock = new Socket();
+        Socket sock = null;
         ParcelFileDescriptor pfd = null;
         try {
-            synchronized (lock) {
-                socket = sock;
-            }
             Endpoint endpoint = parseEndpoint(profile.endpoint);
             InetSocketAddress address = new InetSocketAddress(endpoint.host, endpoint.port);
             if (address.isUnresolved()) {
                 throw new UnknownHostException("Cannot resolve server host " + endpoint.host);
             }
-            sock.setTcpNoDelay(true);
-            sock.setKeepAlive(true);
-            boolean protectedOk = protectSocket(sock);
-            sock.connect(address, 10000);
-            if (!protectedOk) {
-                protectedOk = protectSocket(sock);
-            }
-            if (!protectedOk) {
-                throw new IOException("Could not protect the tunnel socket from the VPN.");
-            }
-            int rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
-            sock.setSoTimeout(10000);
+            boolean useToken = profile.hasAuthToken();
+            String reply = null;
+            int rttMs = 1;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sock = new Socket();
+                synchronized (lock) {
+                    if (stopping || !active) {
+                        throw new IOException("Connection cancelled.");
+                    }
+                    socket = sock;
+                }
+                sock.setTcpNoDelay(true);
+                sock.setKeepAlive(true);
+                boolean protectedOk = protectSocket(sock);
+                sock.connect(address, 10000);
+                if (!protectedOk) {
+                    protectedOk = protectSocket(sock);
+                }
+                if (!protectedOk) {
+                    throw new IOException("Could not protect the tunnel socket from the VPN.");
+                }
+                if (attempt == 0) {
+                    rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
+                }
+                sock.setSoTimeout(10000);
 
-            String header = "UPN2 " + profile.peerId.trim() + " " + profile.clientId.trim() + "\n";
-            OutputStream netOut = sock.getOutputStream();
-            netOut.write(header.getBytes(StandardCharsets.UTF_8));
-            netOut.flush();
+                StringBuilder header = new StringBuilder("UPN2 ")
+                        .append(profile.peerId.trim())
+                        .append(' ')
+                        .append(profile.clientId.trim());
+                if (useToken) {
+                    header.append(' ').append(profile.authToken.trim());
+                }
+                header.append('\n');
+                OutputStream netOut = sock.getOutputStream();
+                netOut.write(header.toString().getBytes(StandardCharsets.UTF_8));
+                netOut.flush();
 
-            String reply = readLine(sock.getInputStream(), 256);
-            if (reply == null) {
+                reply = readLine(sock.getInputStream(), 256);
+                if (reply == null) {
+                    throw new IOException("Server closed the connection during the handshake.");
+                }
+                if (reply.startsWith("ERR invalid_header") && useToken) {
+                    // Transitional compatibility: upnd versions before token
+                    // binding reject the extra header field. Retry once with
+                    // the legacy header instead of failing the connection.
+                    useToken = false;
+                    synchronized (lock) {
+                        if (socket == sock) {
+                            socket = null;
+                        }
+                    }
+                    closeQuietly(sock);
+                    sock = null;
+                    continue;
+                }
+                break;
+            }
+            if (reply == null || sock == null) {
                 throw new IOException("Server closed the connection during the handshake.");
             }
             if (!reply.startsWith("OK ")) {
@@ -176,35 +270,56 @@ public class UpnVpnService extends VpnService {
             if (mtu < 1280 || mtu > 1500) {
                 mtu = FALLBACK_MTU;
             }
-            String dns = FALLBACK_DNS;
-            if (parts.length >= 4 && IPV4_PATTERN.matcher(parts[3]).matches()) {
-                dns = parts[3];
+            String serverDns = FALLBACK_DNS;
+            if (parts.length >= 4 && DnsConfig.isValidIpv4(parts[3])) {
+                serverDns = parts[3];
+            } else if (DnsConfig.isValidIpv4(profile.dnsPrimaryV4)) {
+                serverDns = profile.dnsPrimaryV4;
             }
             sock.setSoTimeout(0);
 
-            Builder builder = new Builder();
-            builder.setSession("UPN");
-            builder.setMtu(mtu);
-            builder.addAddress(vpnIp, 32);
-            builder.addRoute("0.0.0.0", 0);
-            builder.addDnsServer(dns);
-            builder.setBlocking(false);
-            builder.setConfigureIntent(configureIntent());
-            pfd = builder.establish();
+            DnsPrefs dnsPrefs = new DnsPrefs(this);
+            final DnsConfig.Effective effective;
+            try {
+                effective = DnsConfig.resolveEffective(
+                        dnsPrefs.getAppConfig(),
+                        dnsPrefs.getProfileOverride(profile.id),
+                        serverDns,
+                        FALLBACK_DNS);
+            } catch (IllegalArgumentException e) {
+                throw new IOException(e.getMessage());
+            }
+            if (effective.interfaceServers.isEmpty()) {
+                throw new IOException("No IPv4 DNS server is available for the VPN interface.");
+            }
+
+            pfd = establishInterface(vpnIp, mtu, effective.interfaceServers);
             if (pfd == null) {
                 throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
             }
+            final long gen = generation;
+            long myIfaceGen;
             synchronized (lock) {
                 if (stopping || !active) {
                     throw new IOException("Connection cancelled.");
                 }
                 tunPfd = pfd;
+                currentTunFd = pfd.getFileDescriptor();
+                ifaceGen++;
+                myIfaceGen = ifaceGen;
             }
+            activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
+            activeDnsSource = effective.source;
+            activeVpnIp = vpnIp;
+            activeMtu = mtu;
+            activeServerDns = serverDns;
+            activeProfileId = profile.id;
 
             final int finalMtu = mtu;
-            final String finalDns = dns;
+            final int finalRttMs = rttMs;
+            final String activeDns = effective.serversDisplay();
+            final String activeSource = effective.source;
             final long connectedAt = System.currentTimeMillis();
-            final long gen = generation;
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.CONNECTED;
                 s.message = "";
@@ -212,8 +327,10 @@ public class UpnVpnService extends VpnService {
                 s.vpnIp = vpnIp;
                 s.publicIp = "";
                 s.mtu = finalMtu;
-                s.dns = finalDns;
-                s.rttMs = rttMs;
+                s.dns = activeDns;
+                s.dnsSource = activeSource;
+                s.dnsError = "";
+                s.rttMs = finalRttMs;
                 s.rxBytes = 0;
                 s.txBytes = 0;
                 s.rxSpeed = 0;
@@ -221,7 +338,7 @@ public class UpnVpnService extends VpnService {
                 s.connectedAt = connectedAt;
             });
             updateNotification(profile.name + " • " + vpnIp);
-            startIoThreads(sock, pfd, mtu, gen);
+            startIoThreads(sock, mtu, gen, myIfaceGen);
         } catch (Exception e) {
             closeQuietly(pfd);
             synchronized (lock) {
@@ -236,8 +353,30 @@ public class UpnVpnService extends VpnService {
         }
     }
 
-    private void startIoThreads(final Socket sock, final ParcelFileDescriptor pfd, int mtu, final long gen) {
-        final FileDescriptor tunFd = pfd.getFileDescriptor();
+    private ParcelFileDescriptor establishInterface(String vpnIp, int mtu, List<String> dnsServers) throws IOException {
+        Builder builder = new Builder();
+        builder.setSession("UPN");
+        builder.setMtu(mtu);
+        builder.addAddress(vpnIp, 32);
+        builder.addRoute("0.0.0.0", 0);
+        try {
+            // Capture IPv6 into the tunnel so IPv6 traffic and IPv6 DNS cannot
+            // escape through the physical network. UPN2 only carries IPv4, so
+            // captured IPv6 packets are dropped by the tun reader.
+            builder.addAddress(IPV6_SINK_ADDRESS, 128);
+            builder.addRoute("::", 0);
+        } catch (Exception e) {
+            Log.w(TAG, "IPv6 leak protection route could not be added: " + e.getMessage());
+        }
+        for (String server : dnsServers) {
+            builder.addDnsServer(server);
+        }
+        builder.setBlocking(false);
+        builder.setConfigureIntent(configureIntent());
+        return builder.establish();
+    }
+
+    private void startIoThreads(final Socket sock, int mtu, final long gen, final long myIfaceGen) {
         final InputStream netIn;
         final OutputStream netOut;
         try {
@@ -248,64 +387,8 @@ public class UpnVpnService extends VpnService {
             return;
         }
 
-        Thread tunRx = new Thread(() -> {
-            byte[] buf = new byte[32768];
-            byte[] frame = new byte[32768 + 2];
-            StructPollfd[] pollFds = new StructPollfd[]{new StructPollfd()};
-            pollFds[0].fd = tunFd;
-            pollFds[0].events = (short) OsConstants.POLLIN;
-            try {
-                while (!stopping && gen == generation) {
-                    pollFds[0].revents = 0;
-                    int ready;
-                    try {
-                        ready = Os.poll(pollFds, 500);
-                    } catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EINTR) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    if (ready <= 0) {
-                        continue;
-                    }
-                    short revents = pollFds[0].revents;
-                    if ((revents & OsConstants.POLLIN) == 0) {
-                        if ((revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) {
-                            break;
-                        }
-                        continue;
-                    }
-                    int n;
-                    try {
-                        n = Os.read(tunFd, buf, 0, buf.length);
-                    } catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    if (n < 20 || ((buf[0] >> 4) & 0x0f) != 4) {
-                        continue;
-                    }
-                    frame[0] = (byte) ((n >> 8) & 0xff);
-                    frame[1] = (byte) (n & 0xff);
-                    System.arraycopy(buf, 0, frame, 2, n);
-                    synchronized (writeLock) {
-                        netOut.write(frame, 0, n + 2);
-                        netOut.flush();
-                    }
-                    txBytesAdd(n);
-                }
-                if (!stopping && gen == generation) {
-                    failTunnel("The VPN interface closed unexpectedly.");
-                }
-            } catch (ErrnoException | IOException e) {
-                if (!stopping && gen == generation) {
-                    failTunnel("Tunnel connection lost while sending: " + safeMessage(e));
-                }
-            }
-        }, "upn-tun-rx");
+        tunnelOut = netOut;
+        startTunReader(gen, myIfaceGen);
 
         Thread netRx = new Thread(() -> {
             try {
@@ -325,7 +408,19 @@ public class UpnVpnService extends VpnService {
                     if (((packet[0] >> 4) & 0x0f) != 4) {
                         continue;
                     }
-                    writeTunPacket(tunFd, packet);
+                    FileDescriptor fd = currentTunFd;
+                    if (fd == null) {
+                        continue;
+                    }
+                    try {
+                        writeTunPacket(fd, packet);
+                    } catch (ErrnoException e) {
+                        // The interface may be replaced during a live DNS update.
+                        if (e.errno == OsConstants.EBADF || e.errno == OsConstants.ENODEV || e.errno == OsConstants.EINVAL) {
+                            continue;
+                        }
+                        throw e;
+                    }
                     rxBytesAdd(len);
                 }
                 if (!stopping && gen == generation) {
@@ -391,10 +486,310 @@ public class UpnVpnService extends VpnService {
             }
         }, "upn-public-ip");
 
-        tunRx.start();
         netRx.start();
         sampler.start();
         publicIp.start();
+    }
+
+    /** Starts a reader for the given interface generation and packet tunnel generation. */
+    private void startTunReader(final long tunnelGen, final long myIfaceGen) {
+        final FileDescriptor tunFd = currentTunFd;
+        if (tunFd == null) {
+            return;
+        }
+        Thread tunRx = new Thread(() -> {
+            byte[] buf = new byte[32768];
+            byte[] frame = new byte[32768 + 2];
+            StructPollfd[] pollFds = new StructPollfd[]{new StructPollfd()};
+            pollFds[0].fd = tunFd;
+            pollFds[0].events = (short) OsConstants.POLLIN;
+            try {
+                while (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    pollFds[0].revents = 0;
+                    int ready;
+                    try {
+                        ready = Os.poll(pollFds, 500);
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.EINTR) {
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (ready <= 0) {
+                        continue;
+                    }
+                    short revents = pollFds[0].revents;
+                    if ((revents & OsConstants.POLLIN) == 0) {
+                        if ((revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    int n;
+                    try {
+                        n = Os.read(tunFd, buf, 0, buf.length);
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) {
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (n < 20 || ((buf[0] >> 4) & 0x0f) != 4) {
+                        // IPv6 (captured for leak protection) and malformed
+                        // packets are dropped; UPN2 carries IPv4 only.
+                        continue;
+                    }
+                    OutputStream out = tunnelOut;
+                    if (out == null) {
+                        continue;
+                    }
+                    frame[0] = (byte) ((n >> 8) & 0xff);
+                    frame[1] = (byte) (n & 0xff);
+                    System.arraycopy(buf, 0, frame, 2, n);
+                    synchronized (writeLock) {
+                        out.write(frame, 0, n + 2);
+                        out.flush();
+                    }
+                    txBytesAdd(n);
+                }
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    failTunnel("The VPN interface closed unexpectedly.");
+                }
+            } catch (ErrnoException | IOException e) {
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    failTunnel("Tunnel connection lost while sending: " + safeMessage(e));
+                }
+            }
+        }, "upn-tun-rx");
+        tunRx.start();
+    }
+
+    /**
+     * Applies a DNS preference change. While connected, the VPN interface is
+     * re-established with the new DNS servers on the existing tunnel socket,
+     * resolution is verified through the tunnel, and the previous interface
+     * configuration is restored if either step fails. Preferences are only
+     * persisted after the change was actually applied and verified.
+     */
+    private void applyDnsConfig(DnsConfig requested, String scope, String profileId) {
+        DnsConfig cfg = requested == null ? DnsConfig.automatic() : requested.normalized();
+        String validationError = DnsConfig.validate(cfg);
+        if (validationError != null) {
+            setDnsError(validationError);
+            return;
+        }
+        DnsPrefs prefs = new DnsPrefs(this);
+        boolean editingActiveProfile = "profile".equals(scope) && profileId != null && !profileId.isEmpty();
+        boolean activeNow;
+        synchronized (lock) {
+            activeNow = active && !stopping && tunPfd != null;
+        }
+        if (!activeNow || (editingActiveProfile && !profileId.equals(activeProfileId))) {
+            if (editingActiveProfile) {
+                prefs.setProfileOverride(profileId, cfg);
+            } else {
+                prefs.setAppConfig(cfg);
+            }
+            TunnelState.update(s -> {
+                s.dnsError = "";
+                s.message = "";
+            });
+            if (!activeNow) {
+                stopSelf();
+            }
+            return;
+        }
+
+        final String vpnIp = activeVpnIp;
+        final int mtu = activeMtu;
+        final List<String> prevServers = new ArrayList<>(activeDnsServers);
+        final String prevServersDisplay = DnsConfig.join(prevServers);
+        final String prevSource = activeDnsSource;
+
+        DnsConfig appCfg = editingActiveProfile ? prefs.getAppConfig() : cfg;
+        DnsConfig overrideCfg = editingActiveProfile ? cfg : prefs.getProfileOverride(activeProfileId);
+        final DnsConfig.Effective effective;
+        try {
+            effective = DnsConfig.resolveEffective(appCfg, overrideCfg, activeServerDns, FALLBACK_DNS);
+        } catch (IllegalArgumentException e) {
+            setDnsError(e.getMessage());
+            return;
+        }
+        if (effective.interfaceServers.isEmpty()) {
+            setDnsError("No IPv4 DNS server is available for the VPN interface.");
+            return;
+        }
+
+        if (effective.interfaceServers.equals(prevServers) && effective.source.equals(prevSource)) {
+            persistDns(prefs, cfg, editingActiveProfile, profileId);
+            final String display = effective.serversDisplay();
+            final String source = effective.source;
+            TunnelState.update(s -> {
+                s.dns = display;
+                s.dnsSource = source;
+                s.dnsError = "";
+                s.dnsRevision++;
+            });
+            return;
+        }
+
+        prefs.beginTransaction(prevServersDisplay, prevSource, activeProfileId);
+
+        ParcelFileDescriptor newPfd;
+        try {
+            newPfd = establishInterface(vpnIp, mtu, effective.interfaceServers);
+        } catch (Exception e) {
+            newPfd = null;
+        }
+        if (newPfd == null) {
+            prefs.clearTransaction();
+            setDnsError("Could not apply DNS: Android did not grant the updated VPN interface. Previous DNS kept (" + prevServersDisplay + ").");
+            return;
+        }
+        if (!swapInterface(newPfd, mtu)) {
+            closeQuietly(newPfd);
+            prefs.clearTransaction();
+            setDnsError("Could not apply DNS because the tunnel is shutting down.");
+            return;
+        }
+
+        boolean verified = verifyDnsResolution(effective.interfaceServers.get(0));
+        if (!verified) {
+            ParcelFileDescriptor rollbackPfd = null;
+            try {
+                rollbackPfd = establishInterface(vpnIp, mtu, prevServers);
+            } catch (Exception e) {
+                Log.w(TAG, "DNS rollback interface establishment failed: " + safeMessage(e));
+            }
+            if (rollbackPfd != null) {
+                if (!swapInterface(rollbackPfd, mtu)) {
+                    closeQuietly(rollbackPfd);
+                }
+            }
+            prefs.clearTransaction();
+            setDnsError("DNS server " + effective.interfaceServers.get(0)
+                    + " did not answer through the tunnel. Previous DNS restored (" + prevServersDisplay + ").");
+            return;
+        }
+
+        persistDns(prefs, cfg, editingActiveProfile, profileId);
+        prefs.clearTransaction();
+        activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
+        activeDnsSource = effective.source;
+        final String display = effective.serversDisplay();
+        final String source = effective.source;
+        TunnelState.update(s -> {
+            s.dns = display;
+            s.dnsSource = source;
+            s.dnsError = "";
+            s.dnsRevision++;
+        });
+        updateNotification(TunnelState.get().profileName + " • " + vpnIp);
+    }
+
+    private void persistDns(DnsPrefs prefs, DnsConfig cfg, boolean profileScope, String profileId) {
+        if (profileScope) {
+            prefs.setProfileOverride(profileId, cfg);
+        } else {
+            prefs.setAppConfig(cfg);
+        }
+    }
+
+    private boolean swapInterface(ParcelFileDescriptor newPfd, int mtu) {
+        ParcelFileDescriptor old;
+        final long tunnelGen;
+        final long newIfaceGen;
+        synchronized (lock) {
+            if (stopping || !active) {
+                return false;
+            }
+            old = tunPfd;
+            tunPfd = newPfd;
+            currentTunFd = newPfd.getFileDescriptor();
+            ifaceGen++;
+            newIfaceGen = ifaceGen;
+            tunnelGen = generation;
+        }
+        closeQuietly(old);
+        activeMtu = mtu;
+        startTunReader(tunnelGen, newIfaceGen);
+        return true;
+    }
+
+    private void setDnsError(String message) {
+        Log.w(TAG, "DNS update failed: " + message);
+        TunnelState.update(s -> s.dnsError = message);
+    }
+
+    /**
+     * Sends a real DNS query through the VPN interface to the configured
+     * resolver. The socket is not protected, so it follows the VPN path and
+     * proves that both the interface DNS setting and the tunnel forwarding
+     * work end to end.
+     */
+    private boolean verifyDnsResolution(String serverIp) {
+        if (!DnsConfig.isValidIpv4(serverIp)) {
+            return false;
+        }
+        byte[] query = buildDnsQuery(DNS_PROBE_HOST, dnsRandom.nextInt(0x10000) & 0xffff);
+        InetAddress resolver;
+        try {
+            resolver = InetAddress.getByName(serverIp);
+        } catch (Exception e) {
+            return false;
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            DatagramSocket socket = null;
+            try {
+                socket = new DatagramSocket();
+                socket.setSoTimeout(DNS_PROBE_TIMEOUT_MS);
+                socket.send(new DatagramPacket(query, query.length, resolver, 53));
+                byte[] buf = new byte[512];
+                DatagramPacket response = new DatagramPacket(buf, buf.length);
+                socket.receive(response);
+                if (response.getLength() >= 12
+                        && (buf[0] & 0xff) == (query[0] & 0xff)
+                        && (buf[1] & 0xff) == (query[1] & 0xff)
+                        && (buf[2] & 0x80) != 0) {
+                    return true;
+                }
+            } catch (Exception e) {
+                Log.d(TAG, "DNS probe to " + serverIp + " attempt " + (attempt + 1) + " failed: " + safeMessage(e));
+            } finally {
+                if (socket != null) {
+                    socket.close();
+                }
+            }
+        }
+        return false;
+    }
+
+    private static byte[] buildDnsQuery(String host, int txid) {
+        byte[] labels = host.getBytes(StandardCharsets.US_ASCII);
+        int size = 12 + 1 + labels.length + 1 + 4;
+        byte[] q = new byte[size];
+        q[0] = (byte) ((txid >> 8) & 0xff);
+        q[1] = (byte) (txid & 0xff);
+        q[2] = 0x01; // standard query, recursion desired
+        q[3] = 0x00;
+        q[5] = 0x01; // one question
+        int pos = 12;
+        int labelStart = 0;
+        for (int i = 0; i <= labels.length; i++) {
+            if (i == labels.length || labels[i] == '.') {
+                int len = i - labelStart;
+                q[pos++] = (byte) len;
+                System.arraycopy(labels, labelStart, q, pos, len);
+                pos += len;
+                labelStart = i + 1;
+            }
+        }
+        q[pos++] = 0x00; // root label
+        q[pos++] = 0x00;
+        q[pos++] = 0x01; // QTYPE A
+        q[pos++] = 0x00;
+        q[pos++] = 0x01; // QCLASS IN
+        return q;
     }
 
     private static void writeTunPacket(FileDescriptor fd, byte[] packet) throws ErrnoException, InterruptedIOException {
@@ -444,11 +839,15 @@ public class UpnVpnService extends VpnService {
             generation++;
         }
         closeTunnelResources();
+        clearActiveDns();
         if (wasActive) {
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.DISCONNECTED;
                 s.message = reason;
                 s.vpnIp = "";
+                s.dns = "";
+                s.dnsSource = "";
+                s.dnsError = "";
                 s.rxSpeed = 0;
                 s.txSpeed = 0;
                 s.connectedAt = 0;
@@ -467,10 +866,14 @@ public class UpnVpnService extends VpnService {
             active = false;
         }
         closeTunnelResources();
+        clearActiveDns();
         TunnelState.update(s -> {
             s.status = TunnelState.Status.ERROR;
             s.message = message;
             s.vpnIp = "";
+            s.dns = "";
+            s.dnsSource = "";
+            s.dnsError = "";
             s.rxSpeed = 0;
             s.txSpeed = 0;
             s.connectedAt = 0;
@@ -479,12 +882,24 @@ public class UpnVpnService extends VpnService {
         stopSelf();
     }
 
+    /** DNS state is per VPN session; nothing remains applied after disconnect. */
+    private void clearActiveDns() {
+        activeDnsServers = Collections.emptyList();
+        activeDnsSource = "";
+        activeVpnIp = "";
+        activeProfileId = "";
+        new DnsPrefs(this).clearTransaction();
+    }
+
     private void closeTunnelResources() {
         ParcelFileDescriptor pfd;
         Socket sock;
         synchronized (lock) {
             pfd = tunPfd;
             tunPfd = null;
+            currentTunFd = null;
+            tunnelOut = null;
+            ifaceGen++;
             sock = socket;
             socket = null;
         }
@@ -506,6 +921,22 @@ public class UpnVpnService extends VpnService {
             generation++;
         }
         closeTunnelResources();
+        if (!active) {
+            // The OS tore down the VPN interface (process death or revocation):
+            // no DNS configuration remains active on the device.
+            TunnelState.update(s -> {
+                if (s.status == TunnelState.Status.CONNECTED) {
+                    s.status = TunnelState.Status.DISCONNECTED;
+                    s.vpnIp = "";
+                    s.dns = "";
+                    s.dnsSource = "";
+                    s.dnsError = "";
+                    s.rxSpeed = 0;
+                    s.txSpeed = 0;
+                    s.connectedAt = 0;
+                }
+            });
+        }
         super.onDestroy();
     }
 

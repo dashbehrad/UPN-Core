@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"errors"
 	"net"
+
+	"github.com/upn-network/upn/core/go/internal/netpolicy"
 )
 
 type Config struct {
@@ -13,6 +15,7 @@ type Config struct {
 	Subnet    string
 	MTU       int
 	DNS       string
+	Policy    netpolicy.Policy
 }
 
 // RawServer is only implemented on Linux servers.

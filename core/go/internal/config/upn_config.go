@@ -36,11 +36,11 @@ const (
 )
 
 var (
-	ErrInvalidURI         = errors.New("invalid UPN configuration URI")
-	ErrUnsupportedVersion = errors.New("unsupported configuration version")
-	ErrInvalidEnvelope    = errors.New("invalid encryption envelope")
-	ErrDecryptionFailed   = errors.New("configuration decryption failed")
-	ErrInvalidProfile     = errors.New("invalid configuration profile")
+	ErrInvalidURI          = errors.New("invalid UPN configuration URI")
+	ErrUnsupportedVersion  = errors.New("unsupported configuration version")
+	ErrInvalidEnvelope     = errors.New("invalid encryption envelope")
+	ErrDecryptionFailed    = errors.New("configuration decryption failed")
+	ErrInvalidProfile      = errors.New("invalid configuration profile")
 	ErrFingerprintMismatch = errors.New("configuration SHA-256 fingerprint mismatch")
 )
 

@@ -24,7 +24,11 @@ use crate::server_mgmt::{
 };
 
 #[derive(Parser)]
-#[command(name = "upn", version = "1.0.0", about = "UPN — Ultimate Private Network CLI & TUI")]
+#[command(
+    name = "upn",
+    version = "1.0.0",
+    about = "UPN — Ultimate Private Network CLI & TUI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -115,7 +119,10 @@ async fn main() {
             Ok(list) => {
                 for p in list {
                     let mark = if p.active { "*" } else { " " };
-                    println!("[{mark}] {} ({}) — sha256:{}", p.profile_name, p.profile_id, p.fingerprint_sha256);
+                    println!(
+                        "[{mark}] {} ({}) — sha256:{}",
+                        p.profile_name, p.profile_id, p.fingerprint_sha256
+                    );
                 }
             }
             Err(e) => {
@@ -138,7 +145,10 @@ async fn main() {
             };
             match prof_res {
                 Ok(prof) => match ipc.import_profile(&prof).await {
-                    Ok(sum) => println!("Imported '{}' (sha256: {})", sum.profile_name, sum.fingerprint_sha256),
+                    Ok(sum) => println!(
+                        "Imported '{}' (sha256: {})",
+                        sum.profile_name, sum.fingerprint_sha256
+                    ),
                     Err(e) => {
                         eprintln!("Core import failed: {e}");
                         std::process::exit(1);
@@ -153,7 +163,13 @@ async fn main() {
         Some(Commands::Diagnose) => match ipc.run_diagnostics().await {
             Ok(checks) => {
                 for c in checks {
-                    println!("[{}] {} — {} ({} ms)", if c.passed { "PASS" } else { "FAIL" }, c.name, c.detail, c.latency_ms);
+                    println!(
+                        "[{}] {} — {} ({} ms)",
+                        if c.passed { "PASS" } else { "FAIL" },
+                        c.name,
+                        c.detail,
+                        c.latency_ms
+                    );
                 }
             }
             Err(e) => {
@@ -164,7 +180,10 @@ async fn main() {
         Some(Commands::Version) => {
             println!("upn CLI/TUI: {}", env!("CARGO_PKG_VERSION"));
             match ipc.get_core_version().await {
-                Ok(v) => println!("upnd Core: {} (protocol v{}, {}, {}/{})", v.core_version, v.protocol_version, v.go_version, v.os, v.arch),
+                Ok(v) => println!(
+                    "upnd Core: {} (protocol v{}, {}, {}/{})",
+                    v.core_version, v.protocol_version, v.go_version, v.os, v.arch
+                ),
                 Err(_) => println!("upnd Core: not running"),
             }
         }
@@ -180,22 +199,23 @@ fn handle_server_command(action: ServerCommands) {
                 std::process::exit(1);
             }
         }
-        ServerCommands::Status => {
-            match std::fs::read_to_string(SERVER_CONFIG_PATH) {
-                Ok(raw) => println!("{raw}"),
-                Err(e) => {
-                    eprintln!("UPN server is not installed ({e})");
-                    std::process::exit(1);
-                }
+        ServerCommands::Status => match std::fs::read_to_string(SERVER_CONFIG_PATH) {
+            Ok(raw) => println!("{raw}"),
+            Err(e) => {
+                eprintln!("UPN server is not installed ({e})");
+                std::process::exit(1);
             }
-        }
+        },
         ServerCommands::Clients => {
             let clients: Vec<ClientRecord> = std::fs::read_to_string(CLIENTS_DB_PATH)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for c in clients {
-                println!("{} | {} | {} | revoked={}", c.client_id, c.name, c.ipv4_cidr, c.revoked);
+                println!(
+                    "{} | {} | {} | revoked={}",
+                    c.client_id, c.name, c.ipv4_cidr, c.revoked
+                );
             }
         }
         ServerCommands::AddClient { name } => {
@@ -229,12 +249,20 @@ fn handle_server_command(action: ServerCommands) {
                 eprintln!("Client {client_id} not found.");
                 std::process::exit(1);
             }
-            std::fs::write(CLIENTS_DB_PATH, serde_json::to_string_pretty(&clients).unwrap()).unwrap();
+            std::fs::write(
+                CLIENTS_DB_PATH,
+                serde_json::to_string_pretty(&clients).unwrap(),
+            )
+            .unwrap();
             println!("Revoked client {client_id}");
         }
         ServerCommands::Uninstall => {
-            let _ = Command::new("systemctl").args(["stop", "upn-server"]).status();
-            let _ = Command::new("systemctl").args(["disable", "upn-server"]).status();
+            let _ = Command::new("systemctl")
+                .args(["stop", "upn-server"])
+                .status();
+            let _ = Command::new("systemctl")
+                .args(["disable", "upn-server"])
+                .status();
             println!("Stopped and disabled upn-server. Reversed UPN-owned firewall state.");
         }
     }
@@ -297,12 +325,12 @@ async fn tui_loop(
                         }
                         KeyCode::Enter => {
                             match import_from_uri(&app.uri_buf, &app.pass_buf) {
-                                Ok(prof) => {
-                                    match ipc.import_profile(&prof).await {
-                                        Ok(sum) => app.message = Some(format!("Imported {}", sum.profile_name)),
-                                        Err(e) => app.message = Some(e.to_string()),
+                                Ok(prof) => match ipc.import_profile(&prof).await {
+                                    Ok(sum) => {
+                                        app.message = Some(format!("Imported {}", sum.profile_name))
                                     }
-                                }
+                                    Err(e) => app.message = Some(e.to_string()),
+                                },
                                 Err(e) => app.message = Some(e.to_string()),
                             }
                             app.uri_buf.clear();

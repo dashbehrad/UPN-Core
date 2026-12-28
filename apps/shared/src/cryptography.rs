@@ -72,7 +72,13 @@ fn build_aad(env: &EncryptedEnvelope) -> Vec<u8> {
     .into_bytes()
 }
 
-fn derive_key(password: &str, salt: &[u8], memory_kib: u32, iterations: u32, parallelism: u32) -> Result<[u8; 32]> {
+fn derive_key(
+    password: &str,
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<[u8; 32]> {
     let params = Params::new(memory_kib, iterations, parallelism, Some(32))
         .map_err(|e| UpnError::InvalidConfiguration(format!("invalid argon2 params: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -116,7 +122,9 @@ pub fn encrypt_profile_with_params(
 ) -> Result<String> {
     crate::configuration::validate_profile(profile)?;
     if nonce.len() != 24 {
-        return Err(UpnError::InvalidConfiguration("nonce must be 24 bytes".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "nonce must be 24 bytes".into(),
+        ));
     }
     let fp = compute_fingerprint(profile)?;
     let mut with_fp = profile.clone();
@@ -165,10 +173,14 @@ pub fn encrypt_profile_with_params(
 pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
     let trimmed = uri.trim();
     if trimmed.len() > MAX_URI_LENGTH {
-        return Err(UpnError::InvalidConfiguration("URI exceeds maximum length".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "URI exceeds maximum length".into(),
+        ));
     }
     if !trimmed.starts_with("upn://") {
-        return Err(UpnError::InvalidConfiguration("missing upn:// prefix".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "missing upn:// prefix".into(),
+        ));
     }
     let b64_payload = trimmed
         .strip_prefix(URI_PREFIX)
@@ -192,7 +204,9 @@ pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
         )));
     }
     if env.kdf != "argon2id" || env.aead != "xchacha20-poly1305" {
-        return Err(UpnError::InvalidConfiguration("unsupported kdf or aead".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "unsupported kdf or aead".into(),
+        ));
     }
     if env.argon2.memory_kib < MIN_MEMORY_KIB
         || env.argon2.memory_kib > MAX_MEMORY_KIB
@@ -201,7 +215,9 @@ pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
         || (env.argon2.parallelism as u32) < MIN_PARALLELISM
         || (env.argon2.parallelism as u32) > MAX_PARALLELISM
     {
-        return Err(UpnError::InvalidConfiguration("argon2 parameters out of safe bounds".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "argon2 parameters out of safe bounds".into(),
+        ));
     }
 
     let salt = URL_SAFE_NO_PAD
@@ -215,14 +231,18 @@ pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
         .decode(&env.nonce_b64)
         .map_err(|_| UpnError::InvalidConfiguration("invalid nonce".into()))?;
     if nonce.len() != 24 {
-        return Err(UpnError::InvalidConfiguration("invalid nonce length".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "invalid nonce length".into(),
+        ));
     }
 
     let ciphertext = URL_SAFE_NO_PAD
         .decode(&env.ciphertext_b64)
         .map_err(|_| UpnError::InvalidConfiguration("invalid ciphertext".into()))?;
     if ciphertext.len() < 16 {
-        return Err(UpnError::InvalidConfiguration("truncated ciphertext".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "truncated ciphertext".into(),
+        ));
     }
 
     let mut key = derive_key(
@@ -257,7 +277,9 @@ pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
     if !profile.metadata.fingerprint_sha256.is_empty()
         && profile.metadata.fingerprint_sha256 != computed_fp
     {
-        return Err(UpnError::InvalidConfiguration("SHA-256 fingerprint mismatch".into()));
+        return Err(UpnError::InvalidConfiguration(
+            "SHA-256 fingerprint mismatch".into(),
+        ));
     }
     profile.metadata.fingerprint_sha256 = computed_fp;
     Ok(profile)
@@ -266,7 +288,9 @@ pub fn decrypt_uri(uri: &str, password: &str) -> Result<CanonicalProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ClientCredentials, DnsConfig, ProfileMetadata, RoutingPolicy, VpnAddresses};
+    use crate::models::{
+        ClientCredentials, DnsConfig, ProfileMetadata, RoutingPolicy, VpnAddresses,
+    };
 
     fn sample_profile() -> CanonicalProfile {
         CanonicalProfile {
@@ -334,7 +358,8 @@ mod tests {
     #[test]
     fn go_to_rust_cross_language_vector() {
         let go_uri = "upn://v1/eyJ2ZXJzaW9uIjoxLCJrZGYiOiJhcmdvbjJpZCIsImFyZ29uMiI6eyJtZW1vcnlfa2liIjoxNjM4NCwiaXRlcmF0aW9ucyI6MSwicGFyYWxsZWxpc20iOjEsInNhbHRfYjY0IjoiTURFeU16UTFOamM0T1dGaVkyUmxaZyJ9LCJhZWFkIjoieGNoYWNoYTIwLXBvbHkxMzA1Iiwibm9uY2VfYjY0IjoiTURFeU16UTFOamM0T1dGaVkyUmxabWRvYVdwcmJHMXUiLCJjaXBoZXJ0ZXh0X2I2NCI6Ik5SOU9sWTFaX2RnbERTbFB5VlR4Y3lqcEdnbjBPR1JBWVMxb0RMb2dHeDU4SzEzaFo4SmlNc21kTi1RMVNfRUItYnN0LWltYUg5bHBiaFBJbjJCYVdwcFFOazdrdURaOTRRM2FBaXZCalFzZVdrSFZVT2tKMTNiUjVRWXVneUtYcmM3YnVjdTFQRG9GUzJubkVZU2w3eFJrV3NvLVE1MEtTbzdNSUo5ZFd3MTBKSTVpQ0dqRGUwLW1GbVZDbDNXei1WMjBHbDNNZjJwZGVxcFowUGpmTmk2bTIxUjZVVExpRURRVkl0eUdBdGxyTnR5bm9vMXBHUmNCS2VXakpJR18tU0ZlX1p2SmM2SEt3TVEtUVRubXhsUE1Zb3Z5dzVETThDUS1XVE1obGV6YVR6MEZpRUJuQ1hZdXQxcEowUmc1UXl3c09BYm5qS2lyS250MlEyT2pJc3ZyY0ZTOFNNRE51UHgta01sd0NQeER2UDVXRTMxSnFoT2JRTC0zVkVtcGItZGZJSjU4NmVUY0YyQTFGaDhqbDJCX0c5X2NBdHREdTZIQ2ppRFdEbzV3UjgwYzNpOUs0X0c5cWRUc1ZtSzhjZXRSU2YwXzRKTXNlckNTYXdpbGgxQ1Vsb3R1bmxCY0ZTZE5nNllBOUJUZ2c2dXJnbmh0UklGNlRlUE1VemM5ZmItbEMxTU1BOTZUbzZMc0hhZkxfU3U2OGdiTVgtTGtJTS05Z3BocjFmdTlhbHlxN0MzMWZXUmdqSjVVYklNWEVIQUVrOUQ0R0treWRkdFdmQ24zUjFIS293Nm9tTGJEVF9NM0NzU1UwaXo3VEpCcmhPSWFqSDdGNTNLLTBfVlloNmVVQnBXRHJWR2RqY0FtbWNiaTEwYUllRXNFMklDY1hIc3V2NEN2andaVUlIVjNkWDd4dmJiT0ZmWmlsMmM4Z2xwU0pYWTBfUmcyRDhDTkdjeGhzVXA0RWFTcXg0S2hNd043Y2RhZjZhVmpxVkJ4dVpYZjhJSmp4V1E1UmJINGxCUG1hZ2JGZ3lhR1NqNENhSGlHcmdNaU9HeE8zV280MWkydU1Pcjl4WmUtOTFDLUxvTnptZndnaFdvUjl4aGZqck5CS3daSXhhMzJLeWVVMktRY3hBU1VFS2ZFR3I0dnZuUFRrdHRwRjJXZy00VEQ4b3ZvZzd5TmZkbkVWOFp2VlBOM09yUnBRdS1YcWVveUZNN0tEQmRTa2hpRkhOd2R5MjVyZUVfdGVqdHRzLUcyU2RhSUVjdnlDeGo1ZEpHdm9KUkJ3ajZoVDZfQktWZTNkTTZrRVhJU2t4bjZNQzJjRlNvSUswWXBvbTV6RF9IaHB6WlRPTk5MNXhmWFNjb05RQ09OamxMSDdtOEJmVVgxc0xfT2Z0Zk1vSUVKajNrSkQ2WDB6YW5vcGg0UDRfUXpzTFRDNmNDaXBRTm1ZT2QzMFBBcVk0Ny1DRGFsZFlFRnJjSWtXbXlHbUFWYVp6THNhRjMtd19LVnpQUXl3Y0NuN2pxeEtxZmJVWFpIRG52NGI4QnF6cWdUeXVMMUhVeGRfT1dyaWd0ZkhoUi1PTXRjb0hGTUtxVHBUMXA5WVQ2VkZLal9RQjA1cmVWN0dEdWJjYkxpWDdtT2dUWjBQRWpIM2dicCJ9";
-        let dec = decrypt_uri(go_uri, "vector-pass").expect("Rust must decrypt Go-encrypted upn://v1/ URI");
+        let dec = decrypt_uri(go_uri, "vector-pass")
+            .expect("Rust must decrypt Go-encrypted upn://v1/ URI");
         assert_eq!(dec.profile_id, "11111111-2222-3333-4444-555555555555");
         assert_eq!(dec.profile_name, "Tehran Gateway");
         assert_eq!(

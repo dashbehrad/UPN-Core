@@ -129,6 +129,11 @@ jobs:
           cargo build --release --package upn-terminal
           cp target/release/upn "upn-linux-${{ matrix.arch }}"
 
+      - name: Stage service unit and installer for release
+        run: |
+          cp server/service/upn-server.service upn-server.service
+          cp server/installer/install.sh install.sh
+
       - name: Publish Linux Release Assets
         uses: softprops/action-gh-release@v2
         with:
@@ -137,6 +142,8 @@ jobs:
           files: |
             upnd-linux-${{ matrix.arch }}
             upn-linux-${{ matrix.arch }}
+            upn-server.service
+            install.sh
 
   build-android-apk:
     name: Build Android APK (UPN-Android-v1.0.0.apk)
@@ -186,3 +193,23 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: UPN-Android-v*.apk
+
+  publish-checksums:
+    name: Publish checksums.txt
+    needs: [build-windows-exe, build-linux, build-android-apk]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Compute and upload release checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --clobber
+          cd dist
+          rm -f checksums.txt checksums.txt.sig
+          sha256sum * > checksums.txt
+          cat checksums.txt
+          gh release upload "$TAG" checksums.txt --clobber

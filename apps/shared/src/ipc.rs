@@ -69,7 +69,10 @@ impl IpcClient {
         let socket_path = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             PathBuf::from(xdg).join("upn").join("upnd.sock")
         } else {
-            PathBuf::from("/tmp/upn-core-v1.sock")
+            // Must match ipc.DefaultSocketPath(): a per-user private directory
+            // instead of a predictable path in world-writable /tmp.
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/upn-{uid}")).join("upnd.sock")
         };
         #[cfg(not(windows))]
         let token_path = socket_path
@@ -81,8 +84,8 @@ impl IpcClient {
     }
 
     fn load_token(&self) -> Result<String> {
-        let raw = std::fs::read_to_string(&self.token_path)
-            .map_err(|_| UpnError::CoreNotRunning)?;
+        let raw =
+            std::fs::read_to_string(&self.token_path).map_err(|_| UpnError::CoreNotRunning)?;
         let tok = raw.trim().to_string();
         if tok.len() < 64 {
             return Err(UpnError::PermissionDenied("invalid IPC token".into()));
@@ -99,8 +102,8 @@ impl IpcClient {
             operation,
             payload,
         };
-        let mut encoded = serde_json::to_vec(&req)
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        let mut encoded =
+            serde_json::to_vec(&req).map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
         encoded.push(b'\n');
 
         let line = timeout(DEFAULT_TIMEOUT, self.send_and_recv(encoded))
@@ -191,7 +194,8 @@ impl IpcClient {
     }
 
     pub async fn import_profile(&self, profile: &CanonicalProfile) -> Result<ProfileSummary> {
-        self.call("import_profile", json!({ "profile": profile })).await
+        self.call("import_profile", json!({ "profile": profile }))
+            .await
     }
 
     pub async fn remove_profile(&self, profile_id: &str) -> Result<()> {
