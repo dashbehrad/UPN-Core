@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -54,6 +55,7 @@ type RawServer struct {
 	policy   netpolicy.Policy
 	tun      tunDevice
 	tunMu    sync.Mutex
+	dead     atomic.Bool
 	gateway  [4]byte
 	prefix   int
 	poolFrom uint32
@@ -133,7 +135,11 @@ func New(cfg Config) (*RawServer, error) {
 }
 
 func createTun(name string) (*os.File, error) {
-	f, err := os.OpenFile(tunDevicePath, os.O_RDWR, 0)
+	// Open the device through syscall.Open and wrap it with os.NewFile so the
+	// fd stays in blocking mode. Letting os.OpenFile register the TUN fd with
+	// Go's runtime poller can surface ErrNotPollable from epoll, which kills
+	// the TUN read loop and silently drops all return traffic to clients.
+	fd, err := syscall.Open(tunDevicePath, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", tunDevicePath, err)
 	}
@@ -144,13 +150,13 @@ func createTun(name string) (*os.File, error) {
 	}
 	copy(ifr.Name[:], name)
 	ifr.Flags = ifFFlagTun | ifFFlagNoPi
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(tunSetIFF), uintptr(unsafe.Pointer(&ifr)))
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(tunSetIFF), uintptr(unsafe.Pointer(&ifr)))
 	runtime.KeepAlive(&ifr)
 	if errno != 0 {
-		_ = f.Close()
+		_ = syscall.Close(fd)
 		return nil, fmt.Errorf("TUNSETIFF %s: %w", name, errno)
 	}
-	return f, nil
+	return os.NewFile(uintptr(fd), tunDevicePath), nil
 }
 
 func runCmd(name string, args ...string) (string, error) {
@@ -236,12 +242,13 @@ func (s *RawServer) setupNAT() {
 }
 
 func (s *RawServer) readLoop() {
+	defer s.dead.Store(true)
 	buf := make([]byte, 65535)
 	for {
 		n, err := s.tun.Read(buf)
 		if err != nil {
 			if !errors.Is(err, os.ErrClosed) {
-				log.Printf("upn: raw tunnel read error: %v", err)
+				log.Printf("upn: raw tunnel read error: %v (new tunnel clients will be rejected)", err)
 			}
 			return
 		}
@@ -267,6 +274,9 @@ func (s *RawServer) readLoop() {
 
 // Reserve allocates a client IPv4 address and marks it as in use.
 func (s *RawServer) Reserve() ([4]byte, error) {
+	if s.dead.Load() {
+		return [4]byte{}, errors.New("raw tunnel device is not readable")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := uint32(0); i < s.poolSize; i++ {
