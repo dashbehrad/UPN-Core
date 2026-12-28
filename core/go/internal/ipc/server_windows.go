@@ -4,11 +4,60 @@ package ipc
 
 import (
 	"fmt"
+	"log"
+	"net"
 	"os"
+	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func loopbackPortPath() string {
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		return filepath.Join(local, "UPN", "ipc-port")
+	}
+	return filepath.Join(os.TempDir(), "ipc-port")
+}
+
+// listenLoopback serves the same authenticated NDJSON protocol over a
+// loopback TCP port and advertises the port in a file next to the IPC token.
+// The desktop prefers this transport on Windows because it works regardless
+// of named-pipe integrity level, ACL, or instance availability issues; the
+// named pipe remains available for compatibility.
+func (s *Server) listenLoopback() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Printf("warning: loopback IPC listener unavailable: %v", err)
+		return err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	portPath := loopbackPortPath()
+	if err := os.MkdirAll(filepath.Dir(portPath), 0o700); err == nil {
+		if err := os.WriteFile(portPath, []byte(fmt.Sprintf("%d\n", port)), 0o600); err != nil {
+			log.Printf("warning: write loopback IPC port file: %v", err)
+		}
+	}
+	log.Printf("upnd loopback IPC listening on 127.0.0.1:%d", port)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case s.slots <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-s.slots }()
+					s.handleConn(c)
+				}(conn)
+			default:
+				_ = conn.Close()
+			}
+		}
+	}()
+	return nil
+}
 
 // pipeSecurityAttributes builds a protected DACL that grants access only to
 // the current user, SYSTEM and Administrators, so other local accounts cannot
@@ -59,9 +108,15 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	if err != nil {
 		return err
 	}
-	attrs, err := pipeSecurityAttributes()
-	if err != nil {
-		return fmt.Errorf("build named pipe security descriptor: %w", err)
+	loopbackErr := s.listenLoopback()
+
+	attrs, pipeErr := pipeSecurityAttributes()
+	if pipeErr != nil {
+		if loopbackErr == nil {
+			log.Printf("warning: named pipe unavailable (%v); serving loopback TCP IPC only", pipeErr)
+			select {}
+		}
+		return fmt.Errorf("build named pipe security descriptor: %w", pipeErr)
 	}
 
 	// Keep several pipe instances listening concurrently. The desktop app
@@ -73,7 +128,19 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	for i := 0; i < concurrentListeners; i++ {
 		go func() { errCh <- s.servePipe(pipeName, attrs, pipePath) }()
 	}
-	return <-errCh
+	var lastErr error
+	for stopped := 0; stopped < concurrentListeners; stopped++ {
+		lastErr = <-errCh
+		log.Printf("warning: named pipe listener stopped: %v", lastErr)
+	}
+	if loopbackErr == nil {
+		log.Printf("warning: all named pipe listeners stopped; serving loopback TCP IPC only")
+		select {}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("named pipe listeners stopped and loopback TCP unavailable: %v", loopbackErr)
 }
 
 func (s *Server) servePipe(pipeName *uint16, attrs *windows.SecurityAttributes, pipePath string) error {

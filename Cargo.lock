@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "upn-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "iced",
  "serde",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "upn-shared"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "argon2",
  "base64",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "upn-terminal"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "crossterm",

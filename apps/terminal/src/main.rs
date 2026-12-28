@@ -26,7 +26,7 @@ use crate::server_mgmt::{
 #[derive(Parser)]
 #[command(
     name = "upn",
-    version = "1.0.0",
+    version,
     about = "UPN — Ultimate Private Network CLI & TUI"
 )]
 struct Cli {

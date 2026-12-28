@@ -40,7 +40,12 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 	}
 
 	if tok, ok, err := readToken(tokenPath); err != nil {
-		return "", err
+		// A stale token file that the current user cannot read (for example one
+		// left behind by an elevated process under another account) would block
+		// the core forever. Try to replace it; only fail if it cannot be removed.
+		if removeErr := os.Remove(tokenPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			return "", err
+		}
 	} else if ok {
 		if err := secureTokenFile(tokenPath); err != nil {
 			return "", err

@@ -18,9 +18,13 @@ pub fn view<'a, Message: Clone + 'a>(
         (Page::Settings, loc.t("nav.settings")),
     ];
 
-    let version_badge = container(text("v1.0.0").size(11).color(ACCENT_CYAN))
-        .padding([3, 8])
-        .style(badge_style(ACCENT_CYAN));
+    let version_badge = container(
+        text(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .size(11)
+            .color(ACCENT_CYAN),
+    )
+    .padding([3, 8])
+    .style(badge_style(ACCENT_CYAN));
 
     let mut nav_row = row![
         text("UPN").size(20).color(TEXT_PRIMARY),

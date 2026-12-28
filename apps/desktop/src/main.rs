@@ -20,8 +20,20 @@ use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
 
 fn is_core_unavailable_message(message: &str) -> bool {
-    message == upn_shared::UpnError::CoreNotRunning.to_string()
+    message.starts_with(&upn_shared::UpnError::CoreNotRunning.to_string())
         || message.starts_with("Permission denied")
+}
+
+fn core_log_tail() -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let path = std::path::PathBuf::from(local).join("UPN").join("upnd.log");
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().take(160).collect())
 }
 
 fn daemon_candidates() -> Vec<std::path::PathBuf> {
@@ -40,7 +52,7 @@ fn daemon_candidates() -> Vec<std::path::PathBuf> {
     candidates
 }
 
-fn ensure_daemon_running() {
+fn ensure_daemon_running() -> Result<(), String> {
     let exe_name = if cfg!(windows) { "upnd.exe" } else { "upnd" };
     let candidate = daemon_candidates()
         .into_iter()
@@ -59,11 +71,13 @@ fn ensure_daemon_running() {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let _ = cmd.spawn();
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not launch upnd: {e}"))
 }
 
 pub fn main() -> iced::Result {
-    ensure_daemon_running();
+    let _ = ensure_daemon_running();
 
     let initial_uri = std::env::args()
         .nth(1)
@@ -239,6 +253,7 @@ impl UpnDesktopApp {
             }
             Message::Polled(st, mt, pr, dn) => {
                 let core_ok = st.is_ok();
+                let status_err = st.as_ref().err().cloned();
                 if let Ok(s) = st {
                     self.status = s;
                 }
@@ -259,9 +274,29 @@ impl UpnDesktopApp {
                     {
                         self.feedback = None;
                     }
-                } else if self.last_core_launch.elapsed() >= Duration::from_secs(3) {
-                    self.last_core_launch = Instant::now();
-                    ensure_daemon_running();
+                } else {
+                    let mut launch_err = None;
+                    if self.last_core_launch.elapsed() >= Duration::from_secs(3) {
+                        self.last_core_launch = Instant::now();
+                        if let Err(err) = ensure_daemon_running() {
+                            launch_err = Some(err);
+                        }
+                    }
+                    let can_replace = self.feedback.is_none()
+                        || self
+                            .feedback
+                            .as_deref()
+                            .is_some_and(is_core_unavailable_message);
+                    if can_replace {
+                        let base = status_err
+                            .unwrap_or_else(|| upn_shared::UpnError::CoreNotRunning.to_string());
+                        let detail = launch_err
+                            .or_else(|| core_log_tail().map(|line| format!("upnd log: {line}")));
+                        self.feedback = Some(match detail {
+                            Some(detail) => format!("{base} ({detail})"),
+                            None => base,
+                        });
+                    }
                 }
             }
             Message::Navigate(p) => self.page = p,

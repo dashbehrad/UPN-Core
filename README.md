@@ -2,9 +2,9 @@
   <img src="assets/upn-logo.png" alt="UPN Shield Logo" width="140" />
 </p>
 
-<h1 align="center">UPN-Core — Ultimate Private Network (v1.0.0)</h1>
+<h1 align="center">UPN-Core — Ultimate Private Network (v1.0.1)</h1>
 
-**UPN-Core** (`v1.0.0`) is the core platform for **UPN (Ultimate Private Network)** — a modular private network and encrypted tunneling system featuring a Go core daemon (`upnd`), Rust desktop and terminal applications (`iced` GUI and `ratatui` TUI/CLI), and authenticated local IPC and configuration protocols.
+**UPN-Core** (`v1.0.1`) is the core platform for **UPN (Ultimate Private Network)** — a modular private network and encrypted tunneling system featuring a Go core daemon (`upnd`), Rust desktop and terminal applications (`iced` GUI and `ratatui` TUI/CLI), and authenticated local IPC and configuration protocols.
 
 ## Features
 
@@ -120,22 +120,22 @@ upn server uninstall
 
 ## Android App (`apps/android`)
 
-The Android client (`network.upn.android`, version **1.0.0**) creates a real system VPN
+The Android client (`network.upn.android`, version **1.0.1**) creates a real system VPN
 with Android's `VpnService` and tunnels all device IPv4 traffic to your UPN server over
 the **UPN2** raw-IPv4-over-TCP protocol.
 
 ### Requirements
 
 - Android 8.0+ (API 26+)
-- UPN server running `upnd` **v1.0.0 or newer** (UPN2 tunnel mode). Update the server
+- UPN server running `upnd` **v1.0.1 or newer** (UPN2 tunnel mode). Update the server
   binary from the latest release, then `sudo systemctl restart upn-server`. The server
   creates an `upn-srv0` TUN device, enables IPv4 forwarding, and configures NAT
   (`iptables` or `nftables`) for the server subnet (`10.88.0.0/24`).
-- The prebuilt APK is attached to the `v1.0.0` GitHub release as `UPN-Android-v1.0.0.apk`.
+- The prebuilt APK is attached to the `v1.0.1` GitHub release as `UPN-Android-v1.0.1.apk`.
 
 ### Setup
 
-1. Install `UPN-Android-v1.0.0.apk` on the device (allow install from unknown sources).
+1. Install `UPN-Android-v1.0.1.apk` on the device (allow install from unknown sources).
 2. Open UPN, go to **Configurations**, paste your `upn://v1/...` configuration URI and
    the export password you set during `upn server install`, then tap **Import profile**.
    Alternatively add a profile manually with the server endpoint, Peer ID, and Client ID.

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">UPN</string>
-    <string name="version_name">v1.0.0</string>
+    <string name="version_name">v1.0.1</string>
     <string name="vpn_channel_name">UPN tunnel</string>
     <string name="vpn_channel_description">Shows the active UPN VPN tunnel status</string>
     <string name="vpn_notification_title">UPN tunnel active</string>

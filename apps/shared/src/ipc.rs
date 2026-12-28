@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
@@ -14,6 +14,40 @@ use crate::models::{
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn exchange<S>(mut stream: S, encoded: &[u8]) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(encoded)
+        .await
+        .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+    if line.is_empty() {
+        return Err(UpnError::CoreNotRunning);
+    }
+    Ok(line)
+}
+
+#[cfg(windows)]
+async fn loopback_exchange(port: u16, encoded: &[u8]) -> Result<String> {
+    use tokio::net::TcpStream;
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|_| UpnError::CoreNotRunning)?;
+    exchange(stream, encoded).await
+}
 
 #[derive(Debug, Serialize)]
 struct IpcRequest<'a> {
@@ -142,55 +176,44 @@ impl IpcClient {
     #[cfg(not(windows))]
     async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
         use tokio::net::UnixStream;
-        let mut stream = UnixStream::connect(&self.socket_path)
+        let stream = UnixStream::connect(&self.socket_path)
             .await
             .map_err(|_| UpnError::CoreNotRunning)?;
-        stream
-            .write_all(&encoded)
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
-        Ok(line)
+        exchange(stream, &encoded).await
     }
 
     #[cfg(windows)]
     async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let mut client =
-            ClientOptions::new()
-                .open(&self.socket_path)
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::PermissionDenied => UpnError::PermissionDenied(
-                        "UPN Core IPC access was denied; run UPN as the same user".into(),
-                    ),
-                    _ => UpnError::CoreNotRunning,
-                })?;
-        client
-            .write_all(&encoded)
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
-        client
-            .flush()
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+        // Prefer the loopback TCP endpoint the core advertises next to the
+        // token: it is unaffected by named-pipe integrity/ACL problems. Fall
+        // back to the named pipe when the port file is absent or stale.
+        if let Some(port) = self.loopback_port() {
+            if let Ok(line) = loopback_exchange(port, &encoded).await {
+                return Ok(line);
+            }
+        }
+        self.pipe_exchange(&encoded).await
+    }
 
-        let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
-        Ok(line)
+    #[cfg(windows)]
+    fn loopback_port(&self) -> Option<u16> {
+        let port_path = self.token_path.parent()?.join("ipc-port");
+        let raw = std::fs::read_to_string(port_path).ok()?;
+        raw.trim().parse::<u16>().ok()
+    }
+
+    #[cfg(windows)]
+    async fn pipe_exchange(&self, encoded: &[u8]) -> Result<String> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let client = ClientOptions::new()
+            .open(&self.socket_path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => UpnError::PermissionDenied(
+                    "UPN Core IPC access was denied; run UPN as the same user".into(),
+                ),
+                _ => UpnError::CoreNotRunning,
+            })?;
+        exchange(client, encoded).await
     }
 
     pub async fn get_status(&self) -> Result<StatusSnapshot> {
