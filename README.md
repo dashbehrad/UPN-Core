@@ -121,8 +121,23 @@ Available in **Settings → Split Tunneling** on Windows, Linux desktop and Andr
 
 - On Android 13+ smart mode also calls `VpnService.Builder.excludeRoute()` for Iranian IP
   ranges; on older Android versions known Iranian apps are excluded from the VPN.
+- In **Tunnel only selected apps** mode, Android also offers **Bypass selected apps**
+  (like v2rayNG's per-app bypass): selected apps skip the VPN and every other app is
+  tunneled.
 - Windows/Linux smart mode applies the bypass in the local proxy (per-connection process
   detection + domain/IP checks).
+
+### Android tunnel settings (v2rayNG-inspired)
+
+Inside the existing **Settings → Tunnel Defaults** card (no UI redesign):
+
+| Setting | Behaviour |
+| --- | --- |
+| **MTU override** | Optional 1280–1500 MTU for the VPN interface; clamped to the server-provided MTU and applied on next connect |
+| **Bypass LAN** | Default on. Uses v2rayNG's public route list so private/local IPv4 and IPv6 ranges stay on the physical network; IPv6 global unicast still goes through the VPN with fast ICMPv6 fallback |
+| **Bypass selected apps** | Per-app bypass mode from v2rayNG (tunnel everything else) |
+| **Always-on VPN** | Service handles Android always-on restarts (`null` / `VpnService.SERVICE_INTERFACE` intents, `START_STICKY`) and declares `SUPPORTS_ALWAYS_ON` |
+| **Metered** | VPN is marked unmetered and inherits the underlying network's metered state (`setMetered(false)`) |
 
 ---
 
@@ -423,6 +438,10 @@ share the same authenticated UPN1/UPN2 protocol. The server listens on the confi
 
 Thanks to [DrAlanK/Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows)
 for the DPI-evasion research and techniques.
+
+Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for its Android VPN/tunnel
+settings design — Bypass LAN public route list, per-app bypass mode, VPN MTU override,
+`setMetered(false)` and always-on VPN handling were adapted for the UPN Android client.
 
 ## License
 

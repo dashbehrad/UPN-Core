@@ -16,6 +16,7 @@ public class SplitPrefs {
     private static final String PREFS = "upn_split_tunnel";
     private static final String KEY_MODE = "mode";
     private static final String KEY_SELECTED = "selected_packages";
+    private static final String KEY_BYPASS_SELECTED = "bypass_selected";
 
     private final SharedPreferences prefs;
 
@@ -55,6 +56,15 @@ public class SplitPrefs {
             }
         }
         prefs.edit().putString(KEY_SELECTED, arr.toString()).apply();
+    }
+
+    /** When true, selected apps bypass the VPN and every other app is tunneled. */
+    public boolean isBypassSelected() {
+        return prefs.getBoolean(KEY_BYPASS_SELECTED, false);
+    }
+
+    public void setBypassSelected(boolean bypass) {
+        prefs.edit().putBoolean(KEY_BYPASS_SELECTED, bypass).apply();
     }
 
     public static String normalize(String mode) {

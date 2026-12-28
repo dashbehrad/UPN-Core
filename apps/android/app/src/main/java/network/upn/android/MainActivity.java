@@ -16,7 +16,9 @@ import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -108,6 +110,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private RadioButton splitSmart;
     private Button splitSelectAppsButton;
     private TextView splitSelectedSummary;
+    private CheckBox splitBypassApps;
+
+    private EditText vpnMtuInput;
+    private CheckBox bypassLanCheck;
+    private TextView routesValue;
 
     private int activeTab = 0;
     private boolean pendingConnect = false;
@@ -183,8 +190,59 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         splitSmart = findViewById(R.id.splitSmart);
         splitSelectAppsButton = findViewById(R.id.splitSelectAppsButton);
         splitSelectedSummary = findViewById(R.id.splitSelectedSummary);
+        splitBypassApps = findViewById(R.id.splitBypassApps);
 
+        vpnMtuInput = findViewById(R.id.vpnMtuInput);
+        bypassLanCheck = findViewById(R.id.bypassLanCheck);
+        routesValue = findViewById(R.id.routesValue);
+
+        final TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
+        int storedMtu = tunnelPrefs.getMtu();
+        if (storedMtu > 0) {
+            vpnMtuInput.setText(String.valueOf(storedMtu));
+        }
+        bypassLanCheck.setChecked(tunnelPrefs.isBypassLan());
+        updateRoutesDisplay(tunnelPrefs);
+        vpnMtuInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String raw = s.toString().trim();
+                if (raw.isEmpty()) {
+                    tunnelPrefs.setMtu(0);
+                    return;
+                }
+                try {
+                    int value = Integer.parseInt(raw);
+                    if (value >= 1280 && value <= 1500) {
+                        tunnelPrefs.setMtu(value);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        });
+        bypassLanCheck.setOnCheckedChangeListener((buttonView, checked) -> {
+            tunnelPrefs.setBypassLan(checked);
+            updateRoutesDisplay(tunnelPrefs);
+            notifyTunnelSettingsChanged();
+        });
         final SplitPrefs splitPrefs = new SplitPrefs(this);
+        splitBypassApps.setChecked(splitPrefs.isBypassSelected());
+        splitBypassApps.setOnCheckedChangeListener((buttonView, checked) -> {
+            if (splitPrefs.isBypassSelected() != checked) {
+                splitPrefs.setBypassSelected(checked);
+                notifyTunnelSettingsChanged();
+            }
+            updateSplitSelectionUi(splitPrefs);
+        });
+
         String initialSplitMode = splitPrefs.getMode();
         if (SplitPrefs.MODE_SELECTED.equals(initialSplitMode)) {
             splitSelected.setChecked(true);
@@ -434,18 +492,43 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         updateTransportStatus();
     }
 
+    private void notifyTunnelSettingsChanged() {
+        TunnelState.Status state = TunnelState.get().status;
+        if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+            Toast.makeText(this, "Tunnel settings saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void updateRoutesDisplay(TunnelPrefs prefs) {
+        if (routesValue == null) {
+            return;
+        }
+        routesValue.setText(prefs.isBypassLan()
+                ? "Public ranges only (LAN bypassed)"
+                : "0.0.0.0/0 + ::/0 sink via VPN");
+    }
+
     private void updateSplitSelectionUi(SplitPrefs prefs) {
         boolean selectedMode = SplitPrefs.MODE_SELECTED.equals(prefs.getMode());
         splitSelectAppsButton.setVisibility(selectedMode ? View.VISIBLE : View.GONE);
         splitSelectedSummary.setVisibility(selectedMode ? View.VISIBLE : View.GONE);
+        splitBypassApps.setVisibility(selectedMode ? View.VISIBLE : View.GONE);
         if (selectedMode) {
+            boolean bypass = prefs.isBypassSelected();
+            splitBypassApps.setChecked(bypass);
             int count = prefs.getSelectedPackages().size();
             splitSelectAppsButton.setText(count == 0
                     ? "Select apps"
                     : "Select apps (" + count + " selected)");
-            splitSelectedSummary.setText(count == 0
-                    ? "No apps selected — all apps will be tunneled."
-                    : "Only the selected apps use the VPN; other apps connect directly.");
+            if (bypass) {
+                splitSelectedSummary.setText(count == 0
+                        ? "No apps selected — all apps use the VPN."
+                        : "Selected apps bypass the VPN; all other apps use it.");
+            } else {
+                splitSelectedSummary.setText(count == 0
+                        ? "No apps selected — all apps will be tunneled."
+                        : "Only the selected apps use the VPN; other apps connect directly.");
+            }
         }
     }
 

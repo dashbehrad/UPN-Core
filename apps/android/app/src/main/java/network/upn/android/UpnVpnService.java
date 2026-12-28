@@ -71,6 +71,18 @@ public class UpnVpnService extends VpnService {
             (byte) 0xfd, 0x00, 0x75, 0x70, 0x00, 0x6e, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
     };
+    // Public IPv4 ranges used when "Bypass LAN" is enabled. Adopted from
+    // v2rayNG's routed IP list so private/local destinations stay outside the
+    // VPN while all public IPv4 traffic is captured.
+    private static final String[] ROUTED_IPV4 = {
+            "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6", "16.0.0.0/4", "32.0.0.0/3",
+            "64.0.0.0/2", "128.0.0.0/3", "160.0.0.0/5", "168.0.0.0/6", "172.0.0.0/12",
+            "172.32.0.0/11", "172.64.0.0/10", "172.128.0.0/9", "173.0.0.0/8", "174.0.0.0/7",
+            "176.0.0.0/4", "192.0.0.0/9", "192.128.0.0/11", "192.160.0.0/13",
+            "192.169.0.0/16", "192.170.0.0/15", "192.172.0.0/14", "192.176.0.0/12",
+            "192.192.0.0/10", "193.0.0.0/8", "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5",
+            "208.0.0.0/4", "240.0.0.0/4",
+    };
     private static final int DNS_PROBE_TIMEOUT_MS = 2500;
     private static final String DNS_PROBE_HOST = "example.com";
 
@@ -119,6 +131,9 @@ public class UpnVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        // Android always-on VPN restarts the service with a null intent or the
+        // VpnService.SERVICE_INTERFACE action (like v2rayNG handles).
+        boolean systemStart = intent == null || VpnService.SERVICE_INTERFACE.equals(action);
         if (ACTION_DISCONNECT.equals(action)) {
             stopTunnel("Disconnected");
             return START_NOT_STICKY;
@@ -135,9 +150,9 @@ public class UpnVpnService extends VpnService {
             final String profileId = intent.getStringExtra(EXTRA_DNS_PROFILE_ID);
             Thread worker = new Thread(() -> applyDnsConfig(requested, scope, profileId), "upn-dns-apply");
             worker.start();
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
-        if (!ACTION_CONNECT.equals(action)) {
+        if (!ACTION_CONNECT.equals(action) && !systemStart) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -153,7 +168,7 @@ public class UpnVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         startTunnel(profile);
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     private void startTunnel(final Profile profile) {
@@ -393,18 +408,47 @@ public class UpnVpnService extends VpnService {
         }
     }
 
+    private static void addRouteCidr(Builder builder, String cidr) {
+        try {
+            int slash = cidr.indexOf('/');
+            builder.addRoute(cidr.substring(0, slash), Integer.parseInt(cidr.substring(slash + 1)));
+        } catch (Exception e) {
+            Log.w(TAG, "Skipping invalid route " + cidr + ": " + e.getMessage());
+        }
+    }
+
     private ParcelFileDescriptor establishInterface(String vpnIp, int mtu, List<String> dnsServers) throws IOException {
+        TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
+        int effectiveMtu = mtu;
+        int overrideMtu = tunnelPrefs.getMtu();
+        if (overrideMtu >= 1280 && overrideMtu <= 1500 && overrideMtu < effectiveMtu) {
+            effectiveMtu = overrideMtu;
+        }
+        boolean bypassLan = tunnelPrefs.isBypassLan();
         Builder builder = new Builder();
         builder.setSession("UPN");
-        builder.setMtu(mtu);
+        builder.setMtu(effectiveMtu);
         builder.addAddress(vpnIp, 32);
-        builder.addRoute("0.0.0.0", 0);
+        if (bypassLan) {
+            // v2rayNG-style Bypass LAN: only public ranges are routed to the
+            // VPN; private LAN destinations keep using the physical network.
+            for (String cidr : ROUTED_IPV4) {
+                addRouteCidr(builder, cidr);
+            }
+        } else {
+            builder.addRoute("0.0.0.0", 0);
+        }
         try {
-            // Capture IPv6 into the tunnel so IPv6 traffic and IPv6 DNS cannot
-            // escape through the physical network. UPN2 only carries IPv4, so
-            // captured IPv6 packets are dropped by the tun reader.
+            // Capture global IPv6 into the tunnel so IPv6 traffic cannot leak;
+            // the tun reader rejects it with ICMPv6 unreachable so apps fall
+            // back to IPv4 immediately. With Bypass LAN enabled, local IPv6
+            // (link-local/ULA) stays on the physical network.
             builder.addAddress(IPV6_SINK_ADDRESS, 128);
-            builder.addRoute("::", 0);
+            if (bypassLan) {
+                builder.addRoute("2000::", 3);
+            } else {
+                builder.addRoute("::", 0);
+            }
         } catch (Exception e) {
             Log.w(TAG, "IPv6 leak protection route could not be added: " + e.getMessage());
         }
@@ -423,9 +467,14 @@ public class UpnVpnService extends VpnService {
         String mode = prefs.getMode();
         if (SplitPrefs.MODE_SELECTED.equals(mode)) {
             java.util.Set<String> selected = prefs.getSelectedPackages();
+            boolean bypassSelected = prefs.isBypassSelected();
             for (String pkg : selected) {
                 try {
-                    builder.addAllowedApplication(pkg);
+                    if (bypassSelected) {
+                        builder.addDisallowedApplication(pkg);
+                    } else {
+                        builder.addAllowedApplication(pkg);
+                    }
                 } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
                 }
             }
