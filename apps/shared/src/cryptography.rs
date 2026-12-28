@@ -327,11 +327,30 @@ mod tests {
                 exclude_cidrs: vec!["192.168.0.0/16".into()],
             },
             server_endpoints: vec!["vpn.upn.example:8443".into()],
+            server_pin: String::new(),
             vpn_addresses: VpnAddresses {
                 ipv4_cidr: "10.88.0.2/24".into(),
                 ipv6_cidr: "fd88::2/64".into(),
             },
         }
+    }
+
+    #[test]
+    fn canonical_bytes_preserve_html_characters() {
+        let mut profile = sample_profile();
+        profile.metadata.notes = "<b>&".into();
+        let bytes = canonical_bytes(&profile).unwrap();
+        assert!(bytes.windows(4).any(|window| window == b"<b>&"));
+        assert!(!bytes.windows(6).any(|window| window == b"\\u003c"));
+    }
+
+    #[test]
+    fn server_pin_roundtrips() {
+        let mut profile = sample_profile();
+        profile.server_pin = "YWJjZA==".into();
+        let encoded = serde_json::to_vec(&profile).unwrap();
+        let decoded: CanonicalProfile = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.server_pin, "YWJjZA==");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+# Historical report — superseded by the pinned-TLS 1.0.1 behavior; the test results below are not current verification, and the earlier `clippy` pass claim was not confirmed.
+
 # UPN-Core Stabilization Report
 
 Date: 2026-12-28
@@ -59,7 +61,7 @@ Environment: Amazon Linux 2023 sandbox, Go 1.23.4, Rust 1.101.0 (rustfmt/clippy 
 | `GOOS=linux GOARCH=arm64 go build ./...`, `GOOS=darwin go build ./...` | pass |
 | `go test ./internal/netpolicy/ -run '^$' -bench . -benchmem -count=3` | ~93 ns/op, 0 B/op, 0 allocs/op |
 | `cargo fmt --check` | pass (workspace formatted) |
-| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | pass |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | historical report claimed pass; not confirmed for the final behavior |
 | `cargo test --workspace` | pass (upn-shared 2 tests, upn-terminal 3 tests, desktop 0 tests) |
 | `gradle --no-daemon testDebugUnitTest assembleDebug assembleRelease` | BUILD SUCCESSFUL, 10/10 unit tests pass, `app-debug.apk` and `app-release-unsigned.apk` produced |
 | `bash -n server/installer/install.sh` | pass |

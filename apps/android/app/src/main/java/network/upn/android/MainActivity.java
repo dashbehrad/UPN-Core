@@ -423,8 +423,16 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         String label;
         switch (snapshot.status) {
             case CONNECTED:
-                label = "Connected";
-                stateColor = color(R.color.status_success);
+                if (snapshot.message.startsWith("Handshake OK — data path not verified")) {
+                    label = "Handshake only";
+                    stateColor = color(R.color.status_warning);
+                } else if (snapshot.publicIp == null || snapshot.publicIp.isEmpty()) {
+                    label = "Verifying…";
+                    stateColor = color(R.color.status_warning);
+                } else {
+                    label = "Connected";
+                    stateColor = color(R.color.status_success);
+                }
                 break;
             case CONNECTING:
                 label = "Connecting…";
@@ -471,7 +479,10 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             refreshHome();
         }
 
-        if (snapshot.status == TunnelState.Status.ERROR && !snapshot.message.isEmpty()) {
+        if ((snapshot.status == TunnelState.Status.ERROR
+                || (snapshot.status == TunnelState.Status.CONNECTED
+                && snapshot.message.startsWith("Handshake OK — data path not verified")))
+                && !snapshot.message.isEmpty()) {
             errorBanner.setText(snapshot.message);
             errorBanner.setVisibility(View.VISIBLE);
         } else {

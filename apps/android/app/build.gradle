@@ -3,6 +3,11 @@ plugins {
 }
 
 def keystorePath = System.getenv('UPN_KEYSTORE_PATH')
+def releaseKeystorePassword = System.getenv('UPN_KEYSTORE_PASSWORD')
+def releaseKeyAlias = System.getenv('UPN_KEY_ALIAS')
+def releaseKeyPassword = System.getenv('UPN_KEY_PASSWORD')
+def versionCodeValue = (System.getenv('UPN_VERSION_CODE') ?: '10000').toInteger()
+def versionNameValue = System.getenv('UPN_VERSION_NAME') ?: '1.0.1'
 
 android {
     namespace 'network.upn.android'
@@ -12,17 +17,17 @@ android {
         applicationId 'network.upn.android'
         minSdk 26
         targetSdk 34
-        versionCode 10000
-        versionName '1.0.0'
+        versionCode versionCodeValue
+        versionName versionNameValue
     }
 
-    if (keystorePath) {
-        signingConfigs {
+    signingConfigs {
+        if (keystorePath) {
             release {
                 storeFile file(keystorePath)
-                storePassword System.getenv('UPN_KEYSTORE_PASSWORD')
-                keyAlias System.getenv('UPN_KEY_ALIAS')
-                keyPassword System.getenv('UPN_KEY_PASSWORD')
+                storePassword releaseKeystorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
             }
         }
     }
@@ -44,6 +49,18 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    boolean buildsReleaseArtifact = graph.allTasks.any { task ->
+        task.name == 'assembleRelease' || task.name == 'bundleRelease'
+    }
+    boolean hasReleaseSigningEnv = [keystorePath, releaseKeystorePassword, releaseKeyAlias, releaseKeyPassword].every { value ->
+        value != null && !value.trim().isEmpty()
+    }
+    if (buildsReleaseArtifact && !hasReleaseSigningEnv) {
+        throw new GradleException('Release builds require a signing keystore. Provide UPN_KEYSTORE_PATH, UPN_KEYSTORE_PASSWORD, UPN_KEY_ALIAS, and UPN_KEY_PASSWORD.')
     }
 }
 

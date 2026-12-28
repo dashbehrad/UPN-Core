@@ -3,6 +3,7 @@ package transport
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -36,10 +37,14 @@ func TestDialWSUPstreamEchoAndHalfClose(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	pin, err := CertPin(srv.Certificate())
+	if err != nil {
+		t.Fatal(err)
+	}
 	endpoint := strings.TrimPrefix(srv.URL, "https://")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := dialWSUPstream(ctx, endpoint, "peer-1", "client-1", "example.com:80", "token-1")
+	conn, err := dialWSUPstream(ctx, endpoint, "peer-1", "client-1", "example.com:80", "token-1", pin)
 	if err != nil {
 		t.Fatalf("dialWSUPstream: %v", err)
 	}
@@ -65,5 +70,22 @@ func TestDialWSUPstreamEchoAndHalfClose(t *testing.T) {
 	rest, _ := io.ReadAll(conn)
 	if len(rest) != 0 {
 		t.Fatalf("unexpected trailing data: %q", rest)
+	}
+}
+
+func TestDialWSRejectsUnpinnedOrMismatchedServer(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request reached an unpinned server")
+	}))
+	defer srv.Close()
+	endpoint := strings.TrimPrefix(srv.URL, "https://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := dialWSClient(ctx, endpoint, ""); !errors.Is(err, ErrServerPinMissing) {
+		t.Fatalf("empty pin error = %v, want ErrServerPinMissing", err)
+	}
+	_, otherPin := newTestCert(t)
+	if _, err := dialWSClient(ctx, endpoint, otherPin); !errors.Is(err, ErrServerPinMismatch) {
+		t.Fatalf("wrong pin error = %v, want ErrServerPinMismatch", err)
 	}
 }

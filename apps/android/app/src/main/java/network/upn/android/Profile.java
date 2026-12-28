@@ -18,6 +18,7 @@ public final class Profile {
     public String dnsSecondaryV6 = "";
     public int mtu = 1380;
     public String fingerprint = "";
+    public String serverPin = "";
     public long createdAt = 0L;
 
     public Profile() {
@@ -47,6 +48,7 @@ public final class Profile {
         o.put("dns_secondary_v6", dnsSecondaryV6 == null ? "" : dnsSecondaryV6);
         o.put("mtu", mtu);
         o.put("fingerprint", fingerprint);
+        o.put("server_pin", serverPin == null ? "" : serverPin);
         o.put("created_at", createdAt);
         return o;
     }
@@ -72,6 +74,7 @@ public final class Profile {
         p.dnsSecondaryV6 = o.optString("dns_secondary_v6", "");
         p.mtu = o.optInt("mtu", 1380);
         p.fingerprint = o.optString("fingerprint", "");
+        p.serverPin = o.optString("server_pin", "");
         p.createdAt = o.optLong("created_at", 0L);
         return p;
     }

@@ -2,7 +2,14 @@ package controller
 
 import (
 	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -10,30 +17,66 @@ import (
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
+	"github.com/upn-network/upn/core/go/transport"
 	"github.com/upn-network/upn/core/go/tunnel"
 )
 
 const ctrlTestToken = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff"
 
-// fakeUpn1Server implements the subset of the UPN1 listener used by the
-// controller: probe connections (closed immediately), session verification
-// (target "-") and legacy-server behaviour.
+// fakeUpn1Server implements the subset of the TLS-only UPN1 listener used by
+// the controller: probe connections (closed immediately) and session
+// verification (target "-").
 type fakeUpn1Server struct {
 	ln       net.Listener
 	token    string
-	legacy   bool
+	pin      string
 	block    chan struct{}
 	mu       sync.Mutex
 	sessions int
 }
 
-func startFakeUpn1(t *testing.T, token string, legacy bool) *fakeUpn1Server {
+func testServerCertificate(t *testing.T) (tls.Certificate, string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &fakeUpn1Server{ln: ln, token: token, legacy: legacy}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "peer-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := transport.CertPin(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, pin
+}
+
+func startFakeUpn1(t *testing.T, token string) *fakeUpn1Server {
+	t.Helper()
+	cert, pin := testServerCertificate(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeUpn1Server{ln: ln, token: token, pin: pin}
 	go s.serve()
 	t.Cleanup(func() { _ = ln.Close() })
 	return s
@@ -54,24 +97,16 @@ func (s *fakeUpn1Server) handle(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
-		return // endpoint probe: no header sent
+		return // probe or failed handshake: no header sent
 	}
 	parts := strings.Fields(line)
-	if s.legacy && len(parts) > 4 {
-		_, _ = conn.Write([]byte("ERR invalid_header\n"))
-		return
-	}
-	if len(parts) != 5 {
-		_, _ = conn.Write([]byte("ERR dial_failed\n"))
+	if len(parts) != 5 || parts[0] != "UPN1" {
+		_, _ = conn.Write([]byte("ERR unauthorized_client\n"))
 		return
 	}
 	peerID, clientID, target, token := parts[1], parts[2], parts[3], parts[4]
 	if peerID != "peer-test" {
-		_, _ = conn.Write([]byte("ERR invalid_peer\n"))
-		return
-	}
-	if s.legacy {
-		_, _ = conn.Write([]byte("ERR dial_failed\n"))
+		_, _ = conn.Write([]byte("ERR unauthorized_client\n"))
 		return
 	}
 	if token != s.token || clientID != "client-1" {
@@ -97,7 +132,7 @@ func (s *fakeUpn1Server) sessionCount() int {
 	return s.sessions
 }
 
-func testProfile(endpoint, token string) config.CanonicalProfile {
+func testProfile(endpoint, token, pin string) config.CanonicalProfile {
 	return config.CanonicalProfile{
 		AllowedTransports: []string{"quic", "tcp_tls"},
 		ClientCredentials: config.ClientCredentials{ClientID: "client-1", PublicKey: "pk", AuthToken: token},
@@ -109,10 +144,11 @@ func testProfile(endpoint, token string) config.CanonicalProfile {
 		ProfileName:       "Test",
 		ProtocolVersion:   1,
 		ServerEndpoints:   []string{endpoint},
+		ServerPin:         pin,
 	}
 }
 
-func newTestController(t *testing.T, endpoint, token string) *Controller {
+func newTestController(t *testing.T, endpoint, token, pin string) *Controller {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
@@ -120,7 +156,7 @@ func newTestController(t *testing.T, endpoint, token string) *Controller {
 	if err := c.SetTransport(TransportTCP); err != nil {
 		t.Fatalf("set tcp transport: %v", err)
 	}
-	if _, err := c.Profiles().Import(testProfile(endpoint, token)); err != nil {
+	if _, err := c.Profiles().Import(testProfile(endpoint, token, pin)); err != nil {
 		t.Fatalf("import profile: %v", err)
 	}
 	return c
@@ -142,8 +178,8 @@ func waitForState(t *testing.T, c *Controller, want ConnectionState) StatusSnaps
 }
 
 func TestConnectVerifiesSessionAndDisconnectRestores(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, false)
-	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken)
+	srv := startFakeUpn1(t, ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, srv.pin)
 
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -172,8 +208,8 @@ func TestConnectVerifiesSessionAndDisconnectRestores(t *testing.T) {
 }
 
 func TestConnectFailsWhenServerRejectsCredentials(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, false)
-	c := newTestController(t, srv.ln.Addr().String(), "wrong-token-wrong-token-wrong-token")
+	srv := startFakeUpn1(t, ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), "wrong-token-wrong-token-wrong-token", srv.pin)
 
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -190,26 +226,46 @@ func TestConnectFailsWhenServerRejectsCredentials(t *testing.T) {
 	}
 }
 
-func TestConnectKeepsLegacyServerWorkingButUnverified(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, true)
-	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken)
+func TestConnectRejectsPinMismatch(t *testing.T) {
+	srv := startFakeUpn1(t, ctrlTestToken)
+	_, otherPin := testServerCertificate(t)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, otherPin)
 
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	st := waitForState(t, c, StateConnected)
-	if st.SessionVerified {
-		t.Fatal("legacy server cannot verify the session and must not claim it did")
+	st := waitForState(t, c, StateError)
+	if !strings.Contains(st.LastError, "pin mismatch") {
+		t.Fatalf("last_error = %q, want pin mismatch", st.LastError)
 	}
-	if err := c.Disconnect(); err != nil {
-		t.Fatal(err)
+	if st.SessionVerified || st.LocalProxyAddr != "" {
+		t.Fatalf("mismatched server left data plane active: %+v", st)
+	}
+	if srv.sessionCount() != 0 {
+		t.Fatal("no session may be established with a server whose key does not match the pin")
+	}
+}
+
+func TestConnectRejectsProfileWithoutPin(t *testing.T) {
+	srv := startFakeUpn1(t, ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, "")
+
+	if err := c.Connect(""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	st := waitForState(t, c, StateError)
+	if !strings.Contains(st.LastError, "no server key pin") {
+		t.Fatalf("last_error = %q, want missing pin message", st.LastError)
+	}
+	if st.SessionVerified || st.LocalProxyAddr != "" {
+		t.Fatalf("profile without pin left data plane active: %+v", st)
 	}
 }
 
 func TestCancelConnectRecoversWithoutLateStateChange(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, false)
+	srv := startFakeUpn1(t, ctrlTestToken)
 	srv.block = make(chan struct{})
-	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, srv.pin)
 
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -248,9 +304,9 @@ func TestCancelConnectRecoversWithoutLateStateChange(t *testing.T) {
 }
 
 func TestDisconnectDuringConnectIsSafe(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, false)
+	srv := startFakeUpn1(t, ctrlTestToken)
 	srv.block = make(chan struct{})
-	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, srv.pin)
 	if err := c.Connect(""); err != nil {
 		t.Fatal(err)
 	}
@@ -274,8 +330,8 @@ func TestDisconnectDuringConnectIsSafe(t *testing.T) {
 }
 
 func TestTUNModeIsRejectedInsteadOfSimulated(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken, false)
-	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken)
+	srv := startFakeUpn1(t, ctrlTestToken)
+	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, srv.pin)
 	err := c.SetMode(ModeTUN)
 	if !errors.Is(err, tunnel.ErrNotImplemented) {
 		t.Fatalf("SetMode(TUN) error = %v, want ErrNotImplemented", err)

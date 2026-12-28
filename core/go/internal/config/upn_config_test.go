@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -115,4 +117,82 @@ func TestFixedVectorFingerprintDeterminism(t *testing.T) {
 	}
 	t.Logf("VECTOR_FINGERPRINT=%s", fp1)
 	t.Logf("VECTOR_URI=%s", uri)
+}
+
+func TestCanonicalBytesDoesNotHTMLEscape(t *testing.T) {
+	p := sampleTestProfile()
+	p.Metadata.Notes = `a <b> & "c" </b>`
+	raw, err := CanonicalBytes(p)
+	if err != nil {
+		t.Fatalf("CanonicalBytes: %v", err)
+	}
+	if !strings.Contains(string(raw), `a <b> & \"c\" </b>`) {
+		t.Fatalf("canonical bytes HTML-escaped the payload: %s", raw)
+	}
+	if strings.Contains(string(raw), `\u003c`) || strings.Contains(string(raw), `\u0026`) {
+		t.Fatalf("canonical bytes contain HTML escapes: %s", raw)
+	}
+	// The encrypted roundtrip must keep the same bytes and fingerprint.
+	uri, err := EncryptProfile(p, "html-pass")
+	if err != nil {
+		t.Fatalf("EncryptProfile: %v", err)
+	}
+	got, err := DecryptURI(uri, "html-pass")
+	if err != nil {
+		t.Fatalf("DecryptURI: %v", err)
+	}
+	fp1, _ := ComputeFingerprint(p)
+	fp2, _ := ComputeFingerprint(*got)
+	if fp1 != fp2 {
+		t.Fatalf("fingerprint changed after roundtrip: %s != %s", fp1, fp2)
+	}
+	if got.Metadata.Notes != p.Metadata.Notes {
+		t.Fatalf("notes = %q, want %q", got.Metadata.Notes, p.Metadata.Notes)
+	}
+}
+
+func TestServerPinValidationAndRoundTrip(t *testing.T) {
+	pin := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAB}, 32))
+	p := sampleTestProfile()
+	p.ServerPin = pin
+	uri, err := EncryptProfile(p, "pin-pass")
+	if err != nil {
+		t.Fatalf("EncryptProfile: %v", err)
+	}
+	got, err := DecryptURI(uri, "pin-pass")
+	if err != nil {
+		t.Fatalf("DecryptURI: %v", err)
+	}
+	if got.ServerPin != pin {
+		t.Fatalf("server_pin = %q, want %q", got.ServerPin, pin)
+	}
+	raw, err := CanonicalBytes(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"server_pin":"`+pin+`"`) {
+		t.Fatalf("canonical bytes missing server_pin: %s", raw)
+	}
+	// A profile without a pin must not serialise the field at all.
+	withoutPin := sampleTestProfile()
+	rawWithout, err := CanonicalBytes(withoutPin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawWithout), "server_pin") {
+		t.Fatalf("empty server_pin must be omitted: %s", rawWithout)
+	}
+
+	bad := []string{
+		"not-base64!!",
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 16)),
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 31)),
+	}
+	for _, badPin := range bad {
+		q := sampleTestProfile()
+		q.ServerPin = badPin
+		if err := ValidateProfile(&q); err == nil {
+			t.Fatalf("ValidateProfile accepted malformed pin %q", badPin)
+		}
+	}
 }

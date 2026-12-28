@@ -84,7 +84,7 @@ func New(cfg Config) (*RawServer, error) {
 		cfg.DNS = "1.1.1.1"
 	}
 	if cfg.Subnet == "" {
-		cfg.Subnet = "10.77.0.0/24"
+		cfg.Subnet = DefaultTunnelSubnet
 	}
 	ip, ipnet, err := net.ParseCIDR(cfg.Subnet)
 	if err != nil {

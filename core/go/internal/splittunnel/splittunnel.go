@@ -5,6 +5,7 @@ package splittunnel
 
 import (
 	"net/netip"
+	"path"
 	"strings"
 )
 
@@ -36,12 +37,38 @@ func NormalizeMode(mode string) string {
 	}
 }
 
+// normalizeAppName reduces a process name or path to its lowercase base name
+// without an .exe suffix. Both / and \ path separators are recognised because
+// the proxy may see Windows paths while running on another platform in tests.
+func normalizeAppName(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.ReplaceAll(n, "\\", "/")
+	n = path.Base(n)
+	if n == "." || n == "/" {
+		return ""
+	}
+	return strings.TrimSuffix(n, ".exe")
+}
+
+// appTokens splits a process name into lowercase alphanumeric words so a
+// keyword only matches a whole word: "shad" matches "shad.exe" but not
+// "shadowsocks.exe", and "blu" matches "blubank" but not "bluetooth".
+func appTokens(name string) []string {
+	base := normalizeAppName(name)
+	if base == "" {
+		return nil
+	}
+	return strings.FieldsFunc(base, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+}
+
 // NormalizeSelected trims, lowercases and de-duplicates app names.
 func NormalizeSelected(list []string) []string {
 	seen := make(map[string]struct{}, len(list))
 	out := make([]string, 0, len(list))
 	for _, item := range list {
-		name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(item)), ".exe")
+		name := normalizeAppName(item)
 		if name == "" {
 			continue
 		}
@@ -86,31 +113,37 @@ var iranianAppKeywords = []string{
 }
 
 // IsIranianApp matches a process/app name against known Iranian applications.
+// Matching is on whole name tokens only, so unrelated apps whose names merely
+// contain a keyword (shadowsocks for "shad", bluetooth for "blu") are not
+// misclassified.
 func IsIranianApp(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
-	if n == "" {
+	tokens := appTokens(name)
+	if len(tokens) == 0 {
 		return false
 	}
-	for _, keyword := range iranianAppKeywords {
-		if strings.Contains(n, keyword) {
-			return true
+	for _, token := range tokens {
+		for _, keyword := range iranianAppKeywords {
+			if token == keyword {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// AppSelected reports whether the given process/app matches the selected list.
+// AppSelected reports whether the given process/app exactly matches an entry
+// of the selected list (base name, case-insensitive, optional .exe suffix).
 func AppSelected(app string, selected []string) bool {
-	normApp := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(app), ".exe"))
+	normApp := normalizeAppName(app)
 	if normApp == "" {
 		return false
 	}
 	for _, item := range selected {
-		want := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(item), ".exe"))
+		want := normalizeAppName(item)
 		if want == "" {
 			continue
 		}
-		if want == normApp || strings.Contains(normApp, want) {
+		if want == normApp {
 			return true
 		}
 	}

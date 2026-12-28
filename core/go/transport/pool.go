@@ -6,17 +6,17 @@ import (
 	"strings"
 )
 
-func (p *LocalProxy) takePooled(ctx context.Context, endpoint, mode string) (net.Conn, error) {
-	key := mode + "|" + endpoint
+func (p *LocalProxy) takePooled(ctx context.Context, endpoint, mode, pin string) (net.Conn, error) {
+	key := mode + "|" + endpoint + "|" + pin
 	p.mu.Lock()
 	pool := p.pool
 	if pool == nil || p.poolKey != key {
 		old := pool
 		var dial func(context.Context) (net.Conn, error)
 		if mode == "wss" {
-			dial = func(dctx context.Context) (net.Conn, error) { return dialWSClient(dctx, endpoint) }
+			dial = func(dctx context.Context) (net.Conn, error) { return dialWSClient(dctx, endpoint, pin) }
 		} else {
-			dial = func(dctx context.Context) (net.Conn, error) { return dialTuned(dctx, endpoint) }
+			dial = func(dctx context.Context) (net.Conn, error) { return dialTLSClient(dctx, endpoint, pin) }
 		}
 		pool = newWarmPool(dial)
 		p.pool = pool
@@ -31,8 +31,8 @@ func (p *LocalProxy) takePooled(ctx context.Context, endpoint, mode string) (net
 	return pool.take(ctx)
 }
 
-func (p *LocalProxy) dialTCPPooled(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, error) {
-	conn, err := p.takePooled(ctx, endpoint, "tcp")
+func (p *LocalProxy) dialTCPPooled(ctx context.Context, endpoint, peerID, clientID, target, authToken, pin string) (net.Conn, error) {
+	conn, err := p.takePooled(ctx, endpoint, "tcp", pin)
 	if err != nil {
 		return nil, err
 	}
@@ -40,13 +40,11 @@ func (p *LocalProxy) dialTCPPooled(ctx context.Context, endpoint, peerID, client
 	if err == nil {
 		return first, nil
 	}
-	// One fresh retry (covers stale warm sockets), with legacy header fallback
-	// for servers predating token binding.
-	return p.retryFresh(ctx, endpoint, peerID, clientID, target, authToken, resp, err, false)
+	return p.retryFresh(ctx, endpoint, peerID, clientID, target, authToken, pin, resp, err, false)
 }
 
-func (p *LocalProxy) dialWSPooled(ctx context.Context, endpoint, peerID, clientID, target, authToken string) (net.Conn, error) {
-	conn, err := p.takePooled(ctx, endpoint, "wss")
+func (p *LocalProxy) dialWSPooled(ctx context.Context, endpoint, peerID, clientID, target, authToken, pin string) (net.Conn, error) {
+	conn, err := p.takePooled(ctx, endpoint, "wss", pin)
 	if err != nil {
 		return nil, err
 	}
@@ -54,35 +52,30 @@ func (p *LocalProxy) dialWSPooled(ctx context.Context, endpoint, peerID, clientI
 	if err == nil {
 		return first, nil
 	}
-	return p.retryFresh(ctx, endpoint, peerID, clientID, target, authToken, resp, err, true)
+	return p.retryFresh(ctx, endpoint, peerID, clientID, target, authToken, pin, resp, err, true)
 }
 
-func (p *LocalProxy) retryFresh(ctx context.Context, endpoint, peerID, clientID, target, authToken, resp string, firstErr error, ws bool) (net.Conn, error) {
+// retryFresh retries once on a freshly dialed connection, because a pooled
+// socket may have been closed by the server while idle. The credential line is
+// never dropped or altered: a server that rejects the token is reported as
+// ErrHandshakeRejected (fail closed).
+func (p *LocalProxy) retryFresh(ctx context.Context, endpoint, peerID, clientID, target, authToken, pin, resp string, firstErr error, ws bool) (net.Conn, error) {
 	dial := func() (net.Conn, error) {
 		if ws {
-			return dialWSClient(ctx, endpoint)
+			return dialWSClient(ctx, endpoint, pin)
 		}
-		return dialTuned(ctx, endpoint)
+		return dialTLSClient(ctx, endpoint, pin)
 	}
-	useLegacy := authToken != "" && strings.Contains(resp, "ERR invalid_header")
-	for attempt := 0; attempt < 2; attempt++ {
-		fresh, derr := dial()
-		if derr != nil {
-			return nil, firstErr
-		}
-		line := authToken
-		if useLegacy {
-			line = ""
-		}
-		c, resp2, lerr := handshakeUPN1(ctx, fresh, peerID, clientID, target, line)
-		if lerr == nil {
-			return c, nil
-		}
-		if authToken != "" && strings.Contains(resp2, "ERR invalid_header") && !useLegacy {
-			useLegacy = true
-			continue
-		}
-		return nil, lerr
+	fresh, derr := dial()
+	if derr != nil {
+		return nil, firstErr
 	}
-	return nil, firstErr
+	c, resp2, lerr := handshakeUPN1(ctx, fresh, peerID, clientID, target, authToken)
+	if lerr == nil {
+		return c, nil
+	}
+	if strings.Contains(resp2, "ERR unauthorized_client") || strings.Contains(resp, "ERR unauthorized_client") {
+		return nil, ErrHandshakeRejected
+	}
+	return nil, lerr
 }

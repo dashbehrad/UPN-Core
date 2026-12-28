@@ -66,7 +66,69 @@ func readWSBytes(t *testing.T, ws *websocket.Conn, want int) []byte {
 	return out
 }
 
-func TestTunnelListenerWebSocketAndTCP(t *testing.T) {
+func startTestListener(t *testing.T, allowRaw bool, policy netpolicy.Policy, clientsPath string) (string, *tls.Config) {
+	t.Helper()
+	dir := t.TempDir()
+	tlsCfg, err := serverTLSConfig(serverFileConfig{
+		Domain:      "localhost",
+		TLSCertPath: filepath.Join(dir, "fullchain.pem"),
+		TLSKeyPath:  filepath.Join(dir, "privkey.pem"),
+	})
+	if err != nil {
+		t.Fatalf("serverTLSConfig: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	rt := &tunnelRuntime{
+		expectedPeerID: "peer-1",
+		clients:        newClientStore(clientsPath),
+		getRaw: func() (*servervpn.RawServer, error) {
+			return nil, errors.New("raw tunnel disabled in test")
+		},
+		policy:     policy,
+		allowRaw:   allowRaw,
+		limiter:    newIPLimiter(authAttemptsPerMinute, authBurst),
+		handshakes: make(chan struct{}, maxHandshakeConcurrency),
+		peers:      make(chan struct{}, 8),
+	}
+	go serveTunnelListener(ln, rt, tlsCfg)
+	return ln.Addr().String(), tlsCfg
+}
+
+func TestTunnelListenerRequiresTLS(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	clientsPath := writeClientsFixture(t, token)
+	policy, err := netpolicy.New(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := startTestListener(t, true, policy, clientsPath)
+
+	// Plain WebSocket (ws://) must be refused: every listener is TLS-only.
+	ws, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/upn", nil)
+	if err == nil {
+		_ = ws.Close()
+		t.Fatal("plaintext ws:// must be rejected")
+	}
+
+	// Plain TCP UPN1 must be dropped without an answer.
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "UPN1 peer-1 client-1 - "+token+"\n")
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 16)
+	if n, err := conn.Read(buf); n != 0 || err == nil {
+		t.Fatalf("plaintext TCP must be rejected, got %q err=%v", buf[:n], err)
+	}
+}
+
+func TestTunnelListenerWSSAndRawTLS(t *testing.T) {
 	const token = "0123456789abcdef0123456789abcdef0123456789abcdef"
 	clientsPath := writeClientsFixture(t, token)
 	echoLn := startEchoServer(t)
@@ -74,49 +136,15 @@ func TestTunnelListenerWebSocketAndTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	tlsCfg := serverTLSConfig(serverFileConfig{Domain: "localhost"})
-	if tlsCfg == nil {
-		t.Fatal("server TLS config was not generated")
-	}
-	go serveTunnelListener(ln, "peer-1", clientsPath, func() (*servervpn.RawServer, error) {
-		return nil, errors.New("raw tunnel disabled in test")
-	}, policy, tlsCfg)
-
-	// WebSocket upgrade shares the same port as plain UPN connections.
-	ws, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/upn", nil)
-	if err != nil {
-		t.Fatalf("ws dial: %v", err)
-	}
-	defer ws.Close()
+	addr, _ := startTestListener(t, true, policy, clientsPath)
 	header := "UPN1 peer-1 client-1 " + echoLn.Addr().String() + " " + token + "\n"
-	if err := ws.WriteMessage(websocket.BinaryMessage, []byte(header)); err != nil {
-		t.Fatal(err)
-	}
-	reply := readWSBytes(t, ws, len("OK\n"))
-	if string(reply) != "OK\n" {
-		t.Fatalf("ws reply = %q", reply)
-	}
-	if err := ws.WriteMessage(websocket.BinaryMessage, []byte("hello ws")); err != nil {
-		t.Fatal(err)
-	}
-	echoed := readWSBytes(t, ws, len("hello ws"))
-	if string(echoed) != "hello ws" {
-		t.Fatalf("ws echo = %q", echoed)
-	}
-	_ = ws.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 
-	// WSS (TLS WebSocket) must work on the same port as plain WS/TCP.
+	// WSS (TLS WebSocket).
 	wssDialer := websocket.Dialer{
 		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
 		HandshakeTimeout: 5 * time.Second,
 	}
-	wss, _, err := wssDialer.Dial("wss://"+ln.Addr().String()+"/upn", nil)
+	wss, _, err := wssDialer.Dial("wss://"+addr+"/upn", nil)
 	if err != nil {
 		t.Fatalf("wss dial: %v", err)
 	}
@@ -136,26 +164,58 @@ func TestTunnelListenerWebSocketAndTCP(t *testing.T) {
 	_ = wss.WriteControl(websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 
-	// Plain TCP sharing the same port must keep working.
-	conn, err := net.Dial("tcp", ln.Addr().String())
+	// Raw UPN1 inside TLS on the same port.
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Write([]byte(header)); err != nil {
 		t.Fatal(err)
 	}
 	br := bufio.NewReader(conn)
 	line, err := br.ReadString('\n')
 	if err != nil || strings.TrimSpace(line) != "OK" {
-		t.Fatalf("tcp reply = %q err=%v", line, err)
+		t.Fatalf("tls tcp reply = %q err=%v", line, err)
 	}
-	if _, err := conn.Write([]byte("hello tcp")); err != nil {
+	if _, err := conn.Write([]byte("hello tls")); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf := make([]byte, len("hello tcp"))
-	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "hello tcp" {
-		t.Fatalf("tcp echo = %q err=%v", buf, err)
+	buf := make([]byte, len("hello tls"))
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "hello tls" {
+		t.Fatalf("tls tcp echo = %q err=%v", buf, err)
 	}
+}
+
+func TestWebSocketOnlyListenerRejectsRawTLS(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	clientsPath := writeClientsFixture(t, token)
+	policy, err := netpolicy.New(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := startTestListener(t, false, policy, clientsPath)
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = io.WriteString(conn, "UPN1 peer-1 client-1 - "+token+"\n")
+	buf := make([]byte, 16)
+	if n, err := conn.Read(buf); n != 0 || err == nil {
+		t.Fatalf("raw stream on a WebSocket-only listener must be rejected, got %q err=%v", buf[:n], err)
+	}
+
+	// WSS still works on the same WebSocket-only listener.
+	wssDialer := websocket.Dialer{
+		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		HandshakeTimeout: 5 * time.Second,
+	}
+	wss, _, err := wssDialer.Dial("wss://"+addr+"/upn", nil)
+	if err != nil {
+		t.Fatalf("wss dial on ws-only listener: %v", err)
+	}
+	_ = wss.Close()
 }

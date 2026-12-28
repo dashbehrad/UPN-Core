@@ -126,6 +126,7 @@ final class ProfileImporter {
                 throw new ImportException("Configuration profile has no client credentials.");
             }
             profile.authToken = creds.optString("auth_token", "").trim();
+            profile.serverPin = p.optString("server_pin", "").trim();
 
             String endpoint = firstEndpoint(p.optJSONArray("server_endpoints"));
             if (endpoint.isEmpty()) {

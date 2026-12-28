@@ -13,11 +13,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -37,9 +40,20 @@ import (
 	"github.com/upn-network/upn/core/go/internal/netpolicy"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
 	"github.com/upn-network/upn/core/go/internal/wsconn"
+	"github.com/upn-network/upn/core/go/transport"
 )
 
-const CoreVersion = "1.0.0"
+const CoreVersion = "1.0.1"
+
+const (
+	defaultMaxPeers         = 250
+	handshakeTimeout        = 10 * time.Second
+	maxHandshakeConcurrency = 64
+	authAttemptsPerMinute   = 20
+	authBurst               = 20
+	relayIdleTimeout        = 15 * time.Minute
+	maxHeaderLineBytes      = 2048
+)
 
 type serverFileConfig struct {
 	QuicPort            *uint16  `json:"quic_port"`
@@ -56,6 +70,7 @@ type serverFileConfig struct {
 	Domain              string   `json:"domain"`
 	TLSCertPath         string   `json:"tls_cert_path"`
 	TLSKeyPath          string   `json:"tls_key_path"`
+	MaxPeers            uint32   `json:"max_peers"`
 }
 
 type clientRecord struct {
@@ -88,20 +103,62 @@ func validAuthToken(tok string) bool {
 	return true
 }
 
-// authorized reports whether clientID belongs to an active client and, when
-// the enrollment record carries a bound auth token hash, whether the presented
-// token matches it. Records created before token binding was introduced have
-// no hash and keep accepting their client ID so existing deployments do not
-// break during rollout.
-func authorized(clientsPath, clientID, presentedToken string) bool {
-	if clientID == "" || len(clientID) > 128 {
-		return false
-	}
-	recs, err := loadClientRecords(clientsPath)
+// clientStore caches clients.json and only re-reads it when the file's size or
+// modification time changes, so a busy server does not parse the file for
+// every tunnel handshake.
+type clientStore struct {
+	path string
+
+	mu   sync.Mutex
+	mod  time.Time
+	size int64
+	recs []clientRecord
+	ok   bool
+}
+
+func newClientStore(path string) *clientStore {
+	return &clientStore{path: path}
+}
+
+func (s *clientStore) snapshot() []clientRecord {
+	info, err := os.Stat(s.path)
 	if err != nil {
+		s.mu.Lock()
+		s.recs = nil
+		s.ok = false
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ok && info.ModTime().Equal(s.mod) && info.Size() == s.size {
+		return s.recs
+	}
+	recs, err := loadClientRecords(s.path)
+	if err != nil {
+		log.Printf("warning: cannot load clients file %s: %v", s.path, err)
+		s.recs = nil
+		s.ok = false
+		return nil
+	}
+	s.recs = recs
+	s.ok = true
+	s.mod = info.ModTime()
+	s.size = info.Size()
+	return recs
+}
+
+// authorized reports whether clientID belongs to an active client and whether
+// the presented token matches the SHA-256 hash bound to that enrollment.
+// Records without a bound hash are rejected: there is no unauthenticated
+// legacy mode.
+func (s *clientStore) authorized(clientID, presentedToken string) bool {
+	if clientID == "" || len(clientID) > 128 || !validAuthToken(presentedToken) {
 		return false
 	}
-	for _, r := range recs {
+	sum := sha256.Sum256([]byte(presentedToken))
+	presentedHash := hex.EncodeToString(sum[:])
+	for _, r := range s.snapshot() {
 		if subtle.ConstantTimeCompare([]byte(r.ClientID), []byte(clientID)) != 1 {
 			continue
 		}
@@ -110,13 +167,9 @@ func authorized(clientsPath, clientID, presentedToken string) bool {
 		}
 		want := strings.ToLower(strings.TrimSpace(r.AuthTokenSHA256))
 		if want == "" {
-			return true
-		}
-		if !validAuthToken(presentedToken) {
 			return false
 		}
-		sum := sha256.Sum256([]byte(presentedToken))
-		return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(want)) == 1
+		return subtle.ConstantTimeCompare([]byte(presentedHash), []byte(want)) == 1
 	}
 	return false
 }
@@ -130,22 +183,151 @@ func peerMatches(expectedPeerID, peerID string) bool {
 	return subtle.ConstantTimeCompare([]byte(expectedPeerID), []byte(peerID)) == 1
 }
 
-func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
+// tokenBucket is a single client IP's handshake allowance.
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// ipLimiter bounds how fast one remote IP can open tunnel connections, which
+// limits online guessing of client IDs and tokens and blunt connection floods.
+type ipLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	rate    float64
+	burst   float64
+	now     func() time.Time
+	lastGC  time.Time
+}
+
+func newIPLimiter(perMinute, burst float64) *ipLimiter {
+	return &ipLimiter{
+		buckets: make(map[string]*tokenBucket),
+		rate:    perMinute / 60.0,
+		burst:   burst,
+		now:     time.Now,
+	}
+}
+
+func (l *ipLimiter) allow(key string) bool {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.lastGC) > time.Minute {
+		for k, b := range l.buckets {
+			if now.Sub(b.last) > 10*time.Minute {
+				delete(l.buckets, k)
+			}
+		}
+		l.lastGC = now
+	}
+	b := l.buckets[key]
+	if b == nil {
+		b = &tokenBucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	b.tokens = math.Min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// tunnelRuntime holds the state shared by every tunnel listener: the client
+// store, egress policy, concurrency limits and the lazy raw-tunnel server.
+type tunnelRuntime struct {
+	expectedPeerID string
+	clients        *clientStore
+	getRaw         rawTunnelGetter
+	policy         netpolicy.Policy
+	// allowRaw is true on listeners that accept raw UPN1/UPN2 streams inside
+	// TLS; WebSocket-only listeners reject anything that is not an upgrade.
+	allowRaw   bool
+	limiter    *ipLimiter
+	handshakes chan struct{}
+	peers      chan struct{}
+}
+
+func (rt *tunnelRuntime) acquirePeer() bool {
+	if rt.peers == nil {
+		return true
+	}
+	select {
+	case rt.peers <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (rt *tunnelRuntime) releasePeer() {
+	if rt.peers != nil {
+		<-rt.peers
+	}
+}
+
+func remoteIP(addr net.Addr) string {
+	if addr == nil {
+		return "unknown"
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
+}
+
+// authorize checks the peer identity and client token. Failures always answer
+// with the same ERR unauthorized_client line so a prober cannot tell whether
+// the peer id, the client id or the token was wrong.
+func (rt *tunnelRuntime) authorize(c net.Conn, remote, peerID, clientID, token string) bool {
+	if !peerMatches(rt.expectedPeerID, peerID) || !rt.clients.authorized(clientID, token) {
+		log.Printf("upnd auth failed from %s (client=%q)", remote, clientID)
+		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
+		return false
+	}
+	if !rt.acquirePeer() {
+		log.Printf("upnd max_peers reached; rejecting client %q from %s", clientID, remote)
+		_, _ = c.Write([]byte("ERR server_busy\n"))
+		return false
+	}
+	return true
+}
+
+// readHeaderLine reads the first protocol line with a hard length cap so a
+// client cannot make the server allocate an unbounded buffer.
+func readHeaderLine(br *bufio.Reader) (string, error) {
+	line, err := br.ReadSlice('\n')
+	if err != nil {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return "", errors.New("header line too long")
+		}
+		return "", err
+	}
+	if len(line) > maxHeaderLineBytes {
+		return "", errors.New("header line too long")
+	}
+	return string(line), nil
+}
+
+func (rt *tunnelRuntime) handleTunnelConn(c net.Conn, remote string) {
 	defer c.Close()
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	br := bufio.NewReader(c)
-	line, err := br.ReadString('\n')
+	br := bufio.NewReaderSize(c, 4096)
+	_ = c.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	line, err := readHeaderLine(br)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
-	parts := strings.Fields(strings.TrimSpace(line))
+	parts := strings.Fields(line)
 	if len(parts) == 0 {
 		_, _ = c.Write([]byte("ERR invalid_header\n"))
 		return
 	}
 	if parts[0] == "UPN2" {
-		handleRawTunnelConn(c, br, parts, expectedPeerID, clientsPath, getRaw)
+		rt.handleRawTunnelConn(c, br, parts, remote)
 		return
 	}
 	if parts[0] != "UPN1" || (len(parts) != 4 && len(parts) != 5) {
@@ -157,14 +339,10 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 	if len(parts) == 5 {
 		authToken = parts[4]
 	}
-	if !peerMatches(expectedPeerID, peerID) {
-		_, _ = c.Write([]byte("ERR invalid_peer\n"))
+	if !rt.authorize(c, remote, peerID, clientID, authToken) {
 		return
 	}
-	if !authorized(clientsPath, clientID, authToken) {
-		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
-		return
-	}
+	defer rt.releasePeer()
 
 	// Reserved target: confirm an authenticated session without dialing any
 	// destination. Used by the client to verify the tunnel control path.
@@ -185,7 +363,7 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 	}
 
 	resolveCtx, cancelResolve := context.WithTimeout(context.Background(), netpolicy.ResolveTimeout)
-	addr, err := policy.ResolveAllowed(resolveCtx, host)
+	addr, err := rt.policy.ResolveAllowed(resolveCtx, host)
 	cancelResolve()
 	if err != nil {
 		if errors.Is(err, netpolicy.ErrDestinationDenied) {
@@ -197,29 +375,31 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 	}
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	remote, err := dialer.Dial("tcp", net.JoinHostPort(addr.String(), portStr))
+	remoteConn, err := dialer.Dial("tcp", net.JoinHostPort(addr.String(), portStr))
 	if err != nil {
 		_, _ = c.Write([]byte("ERR dial_failed\n"))
 		return
 	}
-	defer remote.Close()
+	defer remoteConn.Close()
 
 	if _, err := c.Write([]byte("OK\n")); err != nil {
 		return
 	}
 
+	client := &idleConn{Conn: c, idle: relayIdleTimeout}
+	upstream := &idleConn{Conn: remoteConn, idle: relayIdleTimeout}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(remote, br)
-		if tc, ok := remote.(*net.TCPConn); ok {
+		_, _ = io.Copy(upstream, br)
+		if tc, ok := remoteConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(c, remote)
+		_, _ = io.Copy(client, upstream)
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -227,10 +407,22 @@ func handleServerTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getR
 	wg.Wait()
 }
 
+// idleConn refreshes the read deadline before every read so an abandoned
+// relayed connection does not hold a goroutine and file descriptor forever.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
 // handleRawTunnelConn upgrades an authenticated UPN2 connection into a raw IPv4
 // tunnel: the server assigns a VPN address, NATs client packets to the internet
 // and relays return traffic back over the same TCP stream.
-func handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, expectedPeerID, clientsPath string, getRaw rawTunnelGetter) {
+func (rt *tunnelRuntime) handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, remote string) {
 	if len(parts) != 3 && len(parts) != 4 {
 		_, _ = c.Write([]byte("ERR invalid_header\n"))
 		return
@@ -240,15 +432,11 @@ func handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, expectedP
 	if len(parts) == 4 {
 		authToken = parts[3]
 	}
-	if !peerMatches(expectedPeerID, peerID) {
-		_, _ = c.Write([]byte("ERR invalid_peer\n"))
+	if !rt.authorize(c, remote, peerID, clientID, authToken) {
 		return
 	}
-	if !authorized(clientsPath, clientID, authToken) {
-		_, _ = c.Write([]byte("ERR unauthorized_client\n"))
-		return
-	}
-	rawSrv, err := getRaw()
+	defer rt.releasePeer()
+	rawSrv, err := rt.getRaw()
 	if err != nil {
 		log.Printf("warning: raw tunnel unavailable: %v", err)
 		_, _ = c.Write([]byte("ERR tunnel_unavailable\n"))
@@ -271,6 +459,32 @@ func handleRawTunnelConn(c net.Conn, br *bufio.Reader, parts []string, expectedP
 	log.Printf("upnd raw tunnel client %s disconnected", clientID)
 }
 
+// publicDNSResolver returns the resolver if it is a usable public unicast IP.
+// Loopback, private, link-local and unspecified addresses are refused so the
+// server never advertises an address that is meaningless or dangerous to a
+// remote client.
+func publicDNSResolver(s string) (string, bool) {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return "", false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return "", false
+	}
+	return ip.String(), true
+}
+
+func serverDNSResolver(resolvers []string) string {
+	for _, r := range resolvers {
+		if valid, ok := publicDNSResolver(r); ok {
+			return valid
+		}
+		log.Printf("warning: ignoring unusable DNS resolver %q advertised to tunnel clients", r)
+	}
+	return "1.1.1.1"
+}
+
 func startServerListeners(cfgPath string) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -283,7 +497,14 @@ func startServerListeners(cfgPath string) {
 		return
 	}
 	clientsPath := filepath.Join(filepath.Dir(cfgPath), "clients.json")
-	tlsCfg := serverTLSConfig(cfg)
+	tlsCfg, err := serverTLSConfig(cfg)
+	if err != nil {
+		log.Printf("error: TLS is required for every tunnel listener but could not be configured: %v", err)
+		return
+	}
+	if strings.TrimSpace(cfg.ServerPeerID) == "" {
+		log.Printf("warning: server_peer_id is empty; any peer id will be accepted")
+	}
 
 	policy, perr := netpolicy.New(cfg.AllowPrivateTargets, cfg.AllowedTargetCIDRs)
 	if perr != nil {
@@ -291,14 +512,16 @@ func startServerListeners(cfgPath string) {
 		policy = netpolicy.StrictPolicy()
 	}
 
+	subnet := strings.TrimSpace(cfg.IPv4Subnet)
+	if subnet == "" {
+		subnet = servervpn.DefaultTunnelSubnet
+	}
 	vpnCfg := servervpn.Config{
 		Interface: "upn-srv0",
-		Subnet:    cfg.IPv4Subnet,
+		Subnet:    subnet,
 		MTU:       int(cfg.MTU),
 		Policy:    policy,
-	}
-	if len(cfg.DNSResolvers) > 0 {
-		vpnCfg.DNS = cfg.DNSResolvers[0]
+		DNS:       serverDNSResolver(cfg.DNSResolvers),
 	}
 	var rawMu sync.Mutex
 	var rawSrv *servervpn.RawServer
@@ -316,28 +539,51 @@ func startServerListeners(cfgPath string) {
 		return rawSrv, nil
 	}
 
-	listenTCP := func(port uint16, label string) {
+	maxPeers := int(cfg.MaxPeers)
+	if maxPeers <= 0 {
+		maxPeers = defaultMaxPeers
+	}
+	clients := newClientStore(clientsPath)
+	limiter := newIPLimiter(authAttemptsPerMinute, authBurst)
+	handshakes := make(chan struct{}, maxHandshakeConcurrency)
+	peers := make(chan struct{}, maxPeers)
+
+	listenTCP := func(port uint16, label string, allowRaw bool) {
 		addr := fmt.Sprintf("0.0.0.0:%d", port)
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			log.Printf("warning: failed to listen %s TCP on %s: %v", label, addr, err)
 			return
 		}
-		log.Printf("upnd server listening %s TCP/WebSocket/WSS on %s", label, addr)
-		go serveTunnelListener(ln, cfg.ServerPeerID, clientsPath, getRaw, policy, tlsCfg)
+		mode := "WSS only"
+		if allowRaw {
+			mode = "WSS + UPN1/UPN2 over TLS"
+		}
+		log.Printf("upnd server listening %s TLS on %s (%s, max_peers=%d)", label, addr, mode, maxPeers)
+		rt := &tunnelRuntime{
+			expectedPeerID: cfg.ServerPeerID,
+			clients:        clients,
+			getRaw:         getRaw,
+			policy:         policy,
+			allowRaw:       allowRaw,
+			limiter:        limiter,
+			handshakes:     handshakes,
+			peers:          peers,
+		}
+		go serveTunnelListener(ln, rt, tlsCfg)
 	}
 
 	if cfg.QuicPort != nil && *cfg.QuicPort > 0 {
-		listenTCP(*cfg.QuicPort, "primary")
+		listenTCP(*cfg.QuicPort, "primary", true)
 	}
 	if cfg.TcpTlsPort != nil && *cfg.TcpTlsPort > 0 {
-		listenTCP(*cfg.TcpTlsPort, "tcp_tls")
+		listenTCP(*cfg.TcpTlsPort, "tcp_tls", true)
 	}
 	if cfg.WsPort != nil && *cfg.WsPort > 0 {
-		listenTCP(*cfg.WsPort, "ws_tls")
+		listenTCP(*cfg.WsPort, "ws_tls", false)
 	}
 	if cfg.RelayPort != nil && *cfg.RelayPort > 0 {
-		listenTCP(*cfg.RelayPort, "relay")
+		listenTCP(*cfg.RelayPort, "relay", true)
 	}
 }
 
@@ -350,42 +596,37 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// serverTLSConfig loads the configured certificate pair or generates a
-// self-signed certificate so WSS (TLS WebSocket) works out of the box.
-func serverTLSConfig(cfg serverFileConfig) *tls.Config {
-	base := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
+func certHost(cfg serverFileConfig) string {
+	if host := strings.TrimSpace(cfg.Domain); host != "" {
+		return host
 	}
-	certFile := strings.TrimSpace(cfg.TLSCertPath)
-	keyFile := strings.TrimSpace(cfg.TLSKeyPath)
-	if certFile == "" {
-		certFile = "/etc/upn/certs/fullchain.pem"
+	if ep := strings.TrimSpace(cfg.PublicEndpoint); ep != "" {
+		if host, _, err := net.SplitHostPort(ep); err == nil && host != "" {
+			return host
+		}
+		return strings.Trim(ep, "[]")
 	}
-	if keyFile == "" {
-		keyFile = "/etc/upn/certs/privkey.pem"
+	return "upn.local"
+}
+
+// generateSelfSigned creates a persistent self-signed certificate and private
+// key at the configured paths. It is only called when neither file exists, so
+// the server key (and therefore the profile's server_pin) stays stable across
+// restarts.
+func generateSelfSigned(certFile, keyFile, host string) (tls.Certificate, error) {
+	if err := os.MkdirAll(filepath.Dir(certFile), 0o750); err != nil {
+		return tls.Certificate{}, err
 	}
-	if cert, err := tls.LoadX509KeyPair(certFile, keyFile); err == nil {
-		base.Certificates = []tls.Certificate{cert}
-		log.Printf("upnd TLS enabled with certificate %s", certFile)
-		return base
-	}
-	host := strings.TrimSpace(cfg.Domain)
-	if host == "" || host == strings.TrimSpace(cfg.PublicEndpoint) {
-		host = strings.TrimSpace(cfg.PublicEndpoint)
-	}
-	if host == "" {
-		host = "upn.local"
+	if err := os.MkdirAll(filepath.Dir(keyFile), 0o750); err != nil {
+		return tls.Certificate{}, err
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		log.Printf("warning: TLS key generation failed: %v", err)
-		return nil
+		return tls.Certificate{}, err
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		log.Printf("warning: TLS serial generation failed: %v", err)
-		return nil
+		return tls.Certificate{}, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -402,62 +643,198 @@ func serverTLSConfig(cfg serverFileConfig) *tls.Config {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
-		log.Printf("warning: TLS certificate generation failed: %v", err)
-		return nil
+		return tls.Certificate{}, err
 	}
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	if leaf, err := x509.ParseCertificate(der); err == nil {
-		cert.Leaf = leaf
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
-	base.Certificates = []tls.Certificate{cert}
-	log.Printf("upnd TLS enabled with generated self-signed certificate for %s", host)
-	return base
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := writeFileAtomic(keyFile, keyPEM, 0o600); err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := writeFileAtomic(certFile, certPEM, 0o644); err != nil {
+		return tls.Certificate{}, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, nil
 }
 
-// serveTunnelListener accepts connections on a TCP tunnel port. Plain UPN1/UPN2,
-// plain WebSocket (ws://) and TLS WebSocket (wss://) share the same port; the
-// first byte decides which protocol is used.
-func serveTunnelListener(ln net.Listener, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, tlsCfg *tls.Config) {
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".upn-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func writeServerPin(certFile, pin string) error {
+	path := filepath.Join(filepath.Dir(certFile), "server.pin")
+	return writeFileAtomic(path, []byte(pin+"\n"), 0o644)
+}
+
+// serverTLSConfig loads the configured certificate pair or creates one once
+// and persists it, then derives the SPKI pin that clients store as
+// server_pin. Every listener requires TLS, so a failure here disables the
+// listeners instead of falling back to plaintext.
+func serverTLSConfig(cfg serverFileConfig) (*tls.Config, error) {
+	base := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}
+	certFile := strings.TrimSpace(cfg.TLSCertPath)
+	keyFile := strings.TrimSpace(cfg.TLSKeyPath)
+	if certFile == "" {
+		certFile = "/etc/upn/certs/fullchain.pem"
+	}
+	if keyFile == "" {
+		keyFile = "/etc/upn/certs/privkey.pem"
+	}
+	host := certHost(cfg)
+
+	var cert tls.Certificate
+	loaded, err := tls.LoadX509KeyPair(certFile, keyFile)
+	switch {
+	case err == nil:
+		cert = loaded
+	case errors.Is(err, fs.ErrNotExist) && missingFile(certFile) && missingFile(keyFile):
+		cert, err = generateSelfSigned(certFile, keyFile, host)
+		if err != nil {
+			return nil, fmt.Errorf("generate self-signed TLS certificate at %s: %w", certFile, err)
+		}
+		log.Printf("upnd created persistent self-signed TLS certificate for %s at %s", host, certFile)
+	default:
+		return nil, fmt.Errorf("load TLS certificate %s / %s: %w", certFile, keyFile, err)
+	}
+	leaf := cert.Leaf
+	if leaf == nil && len(cert.Certificate) > 0 {
+		leaf, err = x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse TLS certificate %s: %w", certFile, err)
+		}
+	}
+	if leaf == nil {
+		return nil, fmt.Errorf("TLS certificate %s has no leaf certificate", certFile)
+	}
+	pin, err := transport.CertPin(leaf)
+	if err != nil {
+		return nil, fmt.Errorf("compute server key pin: %w", err)
+	}
+	if err := writeServerPin(certFile, pin); err != nil {
+		log.Printf("warning: cannot write server pin file next to %s: %v", certFile, err)
+	} else {
+		log.Printf("upnd server pin written to %s", filepath.Join(filepath.Dir(certFile), "server.pin"))
+	}
+	log.Printf("upnd TLS certificate %s valid until %s; server_pin=%s", certFile, leaf.NotAfter.UTC().Format(time.RFC3339), pin)
+	base.Certificates = []tls.Certificate{cert}
+	return base, nil
+}
+
+func missingFile(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// serveTunnelListener accepts connections on a TLS tunnel port.
+func serveTunnelListener(ln net.Listener, rt *tunnelRuntime, tlsCfg *tls.Config) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			log.Printf("upnd accept error: %v", err)
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
-		go handleAcceptedTunnelConn(conn, expectedPeerID, clientsPath, getRaw, policy, tlsCfg)
+		go rt.handleAccepted(conn, tlsCfg)
 	}
 }
 
-func handleAcceptedTunnelConn(c net.Conn, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, tlsCfg *tls.Config) {
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	br := bufio.NewReader(c)
+// handleAccepted enforces the listener protocol: TLS is mandatory, then the
+// decrypted stream is either a WebSocket upgrade (WSS) or, on listeners that
+// allow it, a raw UPN1/UPN2 stream inside TLS. Plaintext connections are
+// dropped without a response.
+func (rt *tunnelRuntime) handleAccepted(raw net.Conn, tlsCfg *tls.Config) {
+	ip := remoteIP(raw.RemoteAddr())
+	if rt.handshakes != nil {
+		select {
+		case rt.handshakes <- struct{}{}:
+			defer func() { <-rt.handshakes }()
+		case <-time.After(handshakeTimeout):
+			log.Printf("upnd rejecting %s: handshake capacity exhausted", ip)
+			_ = raw.Close()
+			return
+		}
+	}
+	if rt.limiter != nil && !rt.limiter.allow(ip) {
+		log.Printf("upnd rate limited connection from %s", ip)
+		_ = raw.Close()
+		return
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	br := bufio.NewReader(raw)
 	peek, err := br.Peek(4)
 	if err != nil {
-		_ = c.Close()
+		_ = raw.Close()
 		return
 	}
-	_ = c.SetReadDeadline(time.Time{})
-	if peek[0] == 0x16 && tlsCfg != nil {
-		conn := &bufferedConn{Conn: c, r: br}
-		tlsConn := tls.Server(conn, tlsCfg)
-		_ = tlsConn.SetDeadline(time.Now().Add(10 * time.Second))
-		if err := tlsConn.Handshake(); err != nil {
-			log.Printf("upnd TLS handshake failed: %v", err)
-			_ = c.Close()
-			return
-		}
-		_ = tlsConn.SetDeadline(time.Time{})
-		serveWebSocketUpgrade(tlsConn, bufio.NewReader(tlsConn), expectedPeerID, clientsPath, getRaw, policy)
+	if peek[0] != 0x16 {
+		log.Printf("upnd rejected non-TLS connection from %s", ip)
+		_ = raw.Close()
 		return
 	}
-	if string(peek) == "GET " {
-		serveWebSocketUpgrade(c, br, expectedPeerID, clientsPath, getRaw, policy)
+	tlsConn := tls.Server(&bufferedConn{Conn: raw, r: br}, tlsCfg)
+	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+	if err := tlsConn.Handshake(); err != nil {
+		log.Printf("upnd TLS handshake failed from %s: %v", ip, err)
+		_ = raw.Close()
 		return
 	}
-	handleServerTunnelConn(&bufferedConn{Conn: c, r: br}, expectedPeerID, clientsPath, getRaw, policy)
+	_ = tlsConn.SetDeadline(time.Time{})
+	tbr := bufio.NewReader(tlsConn)
+	_ = tlsConn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	peek2, err := tbr.Peek(4)
+	if err != nil {
+		_ = raw.Close()
+		return
+	}
+	_ = tlsConn.SetReadDeadline(time.Time{})
+	if string(peek2) == "GET " {
+		rt.serveWebSocketUpgrade(tlsConn, tbr, ip)
+		return
+	}
+	if !rt.allowRaw {
+		log.Printf("upnd rejected non-WebSocket TLS stream from %s on a WebSocket-only listener", ip)
+		_ = raw.Close()
+		return
+	}
+	rt.handleTunnelConn(&bufferedConn{Conn: tlsConn, r: tbr}, ip)
 }
 
-func serveWebSocketUpgrade(c net.Conn, br *bufio.Reader, expectedPeerID, clientsPath string, getRaw rawTunnelGetter, policy netpolicy.Policy) {
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+func (rt *tunnelRuntime) serveWebSocketUpgrade(c net.Conn, br *bufio.Reader, ip string) {
+	_ = c.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	req, err := http.ReadRequest(br)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil || !websocket.IsWebSocketUpgrade(req) {
@@ -466,11 +843,11 @@ func serveWebSocketUpgrade(c net.Conn, br *bufio.Reader, expectedPeerID, clients
 	}
 	wsc, err := wsconn.Upgrade(c, br, req)
 	if err != nil {
-		log.Printf("upnd websocket upgrade failed: %v", err)
+		log.Printf("upnd websocket upgrade failed from %s: %v", ip, err)
 		_ = c.Close()
 		return
 	}
-	handleServerTunnelConn(wsc, expectedPeerID, clientsPath, getRaw, policy)
+	rt.handleTunnelConn(wsc, ip)
 }
 
 // setupLogging mirrors daemon output to a file on Windows, where upnd runs

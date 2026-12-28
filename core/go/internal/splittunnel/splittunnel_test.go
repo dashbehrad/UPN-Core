@@ -35,3 +35,42 @@ func TestSelectedAppsAndModes(t *testing.T) {
 		t.Fatal("mode normalization failed")
 	}
 }
+
+func TestIranianAppMatchingIsExactOnTokens(t *testing.T) {
+	matches := []string{
+		"Divar.exe", "divar", "ir.divar", "C:\\Users\\me\\AppData\\Local\\Bale\\bale.exe",
+		"blubank.exe", "shad.exe", "com.eitaa.messenger", "com.myirancell.app",
+	}
+	for _, name := range matches {
+		if !IsIranianApp(name) {
+			t.Fatalf("%q should be classified as an Iranian app", name)
+		}
+	}
+	// Substring collisions that used to be misclassified.
+	nonMatches := []string{
+		"shadowsocks.exe", "shadowsocks-windows.exe", "bluetooth.exe", "btstack.exe",
+		"september.exe", "gapminder.exe", "chrome.exe", "code.exe", "notepad.exe", "",
+		"my-bluesky-app.exe",
+	}
+	for _, name := range nonMatches {
+		if IsIranianApp(name) {
+			t.Fatalf("%q must not be classified as an Iranian app", name)
+		}
+	}
+}
+
+func TestAppSelectedUsesBaseNameExactMatch(t *testing.T) {
+	selected := NormalizeSelected([]string{"C:\\Program Files\\Google\\Chrome\\Application\\Chrome.exe", "firefox.exe"})
+	if len(selected) != 2 || selected[0] != "chrome" || selected[1] != "firefox" {
+		t.Fatalf("selected = %v", selected)
+	}
+	if !AppSelected("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", selected) {
+		t.Fatal("full path to selected app must match")
+	}
+	if AppSelected("chromedriver.exe", selected) {
+		t.Fatal("a different executable sharing a prefix must not match")
+	}
+	if AppSelected("notchrome.exe", selected) {
+		t.Fatal("a different executable sharing a suffix must not match")
+	}
+}

@@ -1,91 +1,36 @@
-<p align="center">
-  <img src="assets/upn-logo.png" alt="UPN — Ultimate Private Network" width="150" />
-</p>
+# UPN — Ultimate Private Network
 
-<h1 align="center">UPN — Ultimate Private Network</h1>
+UPN is a private tunnel for connecting your devices to an exit server that you operate. It combines a self-hosted server with Windows, command-line, and Android clients.
 
-<p align="center">
-  <strong>A private, censorship-resistant tunnel with native clients for Windows, Linux and Android,<br/>plus a one-command self-hosted exit server.</strong>
-</p>
+> **Status:** Version 1.0.1 behavior. This README describes the pinned-TLS release, not older 1.0.0 builds.
 
-<p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-0ea5e9?style=for-the-badge" />
-  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-111827?style=for-the-badge" />
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" />
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2021-DEA584?style=for-the-badge&logo=rust&logoColor=white" />
-  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge" />
-</p>
+## What UPN is
 
----
+Run the UPN server on your VPS, enroll clients, and import the issued profile on each device. Tunnel traffic travels through TLS after the client verifies the server's public-key pin. Desktop and CLI clients expose a local SOCKS5/HTTP proxy; Android can route traffic through its VPN service.
 
-## Table of Contents
+UPN is self-hosted software, not a managed VPN service. You provide and administer the server.
 
-| Section | What you will find |
-| --- | --- |
-| [Highlights](#highlights) | What UPN can do |
-| [Download](#download) | Desktop, Android and server artifacts |
-| [Quick Start](#quick-start) | Install the server and connect a client |
-| [Split Tunneling](#split-tunneling) | All apps, selected apps, smart `.ir` bypass |
-| [DPI Evasion](#dpi-evasion) | OOB injection and ClientHello vectors |
-| [Transports](#transports) | TCP, WSS (TLS WebSocket) and fallbacks |
-| [Android App](#-android-app) | Setup, diagnostics and **force uninstall** |
-| [Windows App](#-windows-app) | Install, cleanup and **force uninstall** |
-| [Server](#-server-ubuntu--debian) | Install, update and **force uninstall** |
-| [CLI & TUI](#cli--tui) | Terminal commands |
-| [Troubleshooting](#troubleshooting) | Fixes for common issues |
-| [Building from Source](#building-from-source) | Compile everything yourself |
-| [Architecture](#architecture) | Repository layout |
+## Components
 
----
+- **Go core (`upnd`)** — server listeners, TLS transport, tunnel handling, local client proxy, and IPC.
+- **Rust CLI/TUI (`upn`)** — profile and connection commands, plus server administration and setup wizard.
+- **Windows desktop app** — graphical client; can use the Windows system proxy.
+- **Android app** — `VpnService` tunnel with per-app routing and profile DNS settings.
+- **Linux CLI/core** — CLI/TUI and local proxy only. Linux releases do not include the GUI, and Linux has no TUN mode or system-proxy integration.
 
-## Highlights
+## Security model
 
-<table>
-<tr>
-<td width="50%" valign="top">
+Each server keeps one TLS key pair under `/etc/upn/certs`. It is generated at first start only if absent, and reused across restarts. The server writes a pin to `/etc/upn/certs/server.pin`: base64-encoded SHA-256 of the certificate's DER SubjectPublicKeyInfo (SPKI). Issued profiles include the optional `server_pin` field; for this release, clients require it and fail closed if it is absent or does not match.
 
-### Secure by design
-- **UPN1** relay over **TCP** or **WSS (TLS WebSocket)**
-- **UPN2** raw IPv4 tunnel for Android VPN
-- **DPI evasion** via TCP urgent-byte injection
-- **Authenticated IPC** with 256-bit bearer token
-- **Encrypted profiles** (`upn://v1/`) with Argon2id + XChaCha20-Poly1305
+Both supported transports use TLS. The server rejects plaintext tunnel connections; it does not provide unauthenticated TLS or accept legacy client records without `auth_token_sha256`. The client's bearer auth token is sent only inside the TLS channel, after pin verification. The pin lets the client detect a server presenting a different key; TLS protects the connection against passive observation and in-transit modification when that key matches.
 
-</td>
-<td width="50%" valign="top">
+A pin is not mutual key-based client authentication and does not protect a compromised client or server. There is no client public-key authentication yet; client identity uses a token inside pinned TLS. Forward secrecy depends on the TLS implementation and configuration, not on the pin itself. Pin distribution and rotation require care: the pin arrives with the profile, so obtain the profile through a trusted channel. Old profiles without a pin must be re-issued with `upn server add-client` or the server wizard. See [Security Model](docs/SECURITY_MODEL.md) for details.
 
-### Built for every day
-- **Split tunneling** with 3 modes
-- **Smart bypass** for `.ir` domains, Iranian IPs and apps
-- **System proxy** and **TUN** modes on desktop
-- **Android VPN** with per-app routing
-- **WSS (TLS) default**: works on port 443 when QUIC/UDP is blocked
-- **Diagnostics**: DNS, endpoint, MTU, egress IP
+## Quick start
 
-</td>
-</tr>
-</table>
+### 1. Install and configure the server
 
----
-
-## Download
-
-Latest release: **[github.com/dashbehrad/UPN-Core/releases/latest](https://github.com/dashbehrad/UPN-Core/releases/latest)**
-
-| Platform | Artifact | Notes |
-| --- | --- | --- |
-| Android 8.0+ | [`UPN-Android-v1.0.0.apk`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/UPN-Android-v1.0.0.apk) | System VPN, UPN2 raw IPv4 tunnel |
-| Windows x64 | [`UPN-Setup-x64.exe`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/UPN-Setup-x64.exe) | Desktop GUI + core daemon (`upnd`) |
-| Linux amd64 | [`upn-linux-amd64`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/upn-linux-amd64) · [`upnd-linux-amd64`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/upnd-linux-amd64) | CLI/TUI + core daemon |
-| Linux arm64 | [`upn-linux-arm64`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/upn-linux-arm64) · [`upnd-linux-arm64`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/upnd-linux-arm64) | CLI/TUI + core daemon |
-| Server | [`install.sh`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/install.sh) | Ubuntu / Debian one-click installer |
-| Integrity | [`checksums.txt`](https://github.com/dashbehrad/UPN-Core/releases/latest/download/checksums.txt) | SHA-256 for every asset |
-
----
-
-## Quick Start
-
-### 1. Server (Ubuntu / Debian)
+On a supported Ubuntu/Debian server, download the release installer and checksum manifest, verify the installer, then run the wizard:
 
 ```bash
 curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/install.sh
@@ -94,373 +39,126 @@ sha256sum --ignore-missing -c checksums.txt
 sudo bash install.sh
 ```
 
-> Piped execution (`curl ... | sudo bash`) is refused on purpose.
-> The installer verifies every file against `checksums.txt`, installs `upnd` and the
-> `upn-server.service` systemd unit, then runs the 3-step interactive setup wizard.
+The wizard configures the server, applies firewall rules using the available supported backend (ufw, firewalld, or nftables), creates the TLS key and pin if needed, and prints the server pin. Protect the printed pin and enrollment profile while transferring them to clients.
 
-### 2. Client
+### 2. Enroll a client and import its profile
 
-1. Install the Android APK and/or the Windows installer.
-2. Copy the `upn://v1/...` configuration URI and export password from the server wizard.
-3. Import the profile (Android: **Configurations → Import profile**).
-4. Tap **Connect** and accept the VPN request.
+Use the wizard or run:
 
-> **Important for Android:** the server must run the **latest `upnd`**. The Android VPN uses
-> the UPN2 raw-IPv4 tunnel, which depends on the server's TUN device, IPv4 forwarding and
-> NAT. Update the server with the installer above (or restart `upn-server` after updating).
+```bash
+sudo upn server add-client <name>
+```
 
----
+Transfer the newly issued profile to the intended device using a trusted channel. Import it in the Windows or Android app, or use the CLI profile import command. Do not reuse old 1.0.0 profiles: re-issue them so they carry the server pin and current authentication data.
 
-## Split Tunneling
+## Clients
 
-Available in **Settings → Split Tunneling** on Windows, Linux desktop and Android.
+### Windows desktop
 
-| Mode | Behaviour |
-| --- | --- |
-| **Tunnel all apps** | Everything uses the UPN tunnel (default) |
-| **Tunnel only selected apps** | Only the apps you pick use the tunnel; other apps connect directly. Windows/Linux: comma-separated process names; Android: app picker |
-| **Smart tunneling** | Bypasses `.ir` domains, Iranian IPv4 ranges (1,752 collapsed RIPE NCC prefixes) and known Iranian apps; everything else goes through UPN |
+The Windows installer provides the desktop app, `upn`, and `upnd`. The desktop settings are persisted. Minimize-to-tray and auto-reconnect are supported, and the app can manage the Windows system proxy. The unimplemented kill switch, launch-at-startup, start-minimized, and desktop DNS editing options are not included.
 
-- On Android 13+ smart mode also calls `VpnService.Builder.excludeRoute()` for Iranian IP
-  ranges; on older Android versions known Iranian apps are excluded from the VPN.
-- In **Tunnel only selected apps** mode, Android also offers **Bypass selected apps**
-  (like v2rayNG's per-app bypass): selected apps skip the VPN and every other app is
-  tunneled.
-- Windows/Linux smart mode applies the bypass in the local proxy (per-connection process
-  detection + domain/IP checks).
+### CLI/TUI on Windows and Linux
 
-### Android tunnel settings (v2rayNG-inspired)
+Run `upn` without arguments for the terminal UI, or use commands such as:
 
-Inside the existing **Settings → Tunnel Defaults** card (no UI redesign):
+```bash
+upn status
+upn connect
+upn disconnect
+upn profiles
+upn import <uri-or-file>
+upn diagnose
+```
 
-| Setting | Behaviour |
-| --- | --- |
-| **MTU override** | Optional 1280–1500 MTU for the VPN interface; clamped to the server-provided MTU and applied on next connect |
-| **Bypass LAN** | Default on. Uses v2rayNG's public route list so private/local IPv4 and IPv6 ranges stay on the physical network; IPv6 global unicast still goes through the VPN with fast ICMPv6 fallback |
-| **Bypass selected apps** | Per-app bypass mode from v2rayNG (tunnel everything else) |
-| **Always-on VPN** | Service handles Android always-on restarts (`null` / `VpnService.SERVICE_INTERFACE` intents, `START_STICKY`) and declares `SUPPORTS_ALWAYS_ON` |
-| **Metered** | VPN is marked unmetered and inherits the underlying network's metered state (`setMetered(false)`) |
+On Linux, `upn` and `upnd` provide a local SOCKS5/HTTP proxy bound to `127.0.0.1`; they do **not** configure a system proxy or create a TUN interface. To print proxy environment exports for the current shell, run:
 
----
+```bash
+upn connect --proxy-env
+```
 
-## DPI Evasion
+Linux releases ship the CLI (`upn`) and core (`upnd`), not the GUI.
 
-The desktop core relay and the Android VPN split the first TLS ClientHello at SNI-aware
-boundaries and inject TCP urgent (`MSG_OOB` / `sendUrgentData`) bytes so SNI-based DPI
-loses sync while the server still receives an intact stream (inspired by
-[Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows)).
+### Android
 
-Selectable vectors: `auto`, `off`, `sni-oob`, `sni-tag-oob`, `cipher-oob`, `double-oob`,
-`triple-records`, `fibonacci-records`, `micro-fragments`, `preamble-burst`.
+The Android app connects through pin-verified TLS and protects its tunnel sockets from being routed back into its own VPN. The app itself is not excluded from the VPN. Split-tunnel package selection uses exact package-name matches. After connecting, a self-test reports the observed egress IP when it can verify the data path, or **“handshake OK — data path not verified”** when only the handshake succeeded.
 
----
+Android profile DNS settings are applied through `VpnService`. See the release signing note below before upgrading an APK signed by an earlier random-key build.
 
 ## Transports
 
-| Transport | Wire format | Default | Notes |
-| --- | --- | --- | --- |
-| **WSS** (`wss`) | TLS WebSocket `wss://host:port/upn` | **Yes** | Encrypted outer TLS stream; ideal for networks that block QUIC/UDP or inspect plain WebSocket. Clients try the `:443` endpoint first. |
-| **TCP** (`tcp`) | Raw UPN1/UPN2 over TCP | No | Maximum compatibility fallback. |
+UPN supports two transports, both TLS-only and both requiring the profile's server pin:
 
-- The server sniffs the first byte on every tunnel port (443, 8443, configured ports):
-  TLS handshake → WSS, `GET ` → plain WebSocket, other → plain UPN1/UPN2. All three
-  protocols share the same port.
-- TLS uses `tls_cert_path`/`tls_key_path` when present; otherwise `upnd` generates a
-  self-signed certificate at startup automatically.
-- Legacy `ws` settings are accepted and upgraded to WSS.
+| Transport | Behavior | Typical use |
+| --- | --- | --- |
+| `wss` | WebSocket inside TLS; default and preferred | TLS/WebSocket traffic, commonly on port 443 |
+| `tcp` | UPN1/UPN2 directly inside TLS on the configured `tcp_tls` port | Direct TCP TLS connection |
 
----
+There is no QUIC or UDP transport. The legacy `quic_port` configuration name refers to a **TCP** listener; it does not enable QUIC or UDP. Plaintext tunnel connections are rejected.
 
-## 🤖 Android App
+## Split tunneling
 
-**Package:** `network.upn.android` · **Requires:** Android 8.0+ (API 26+)
+Split tunneling controls which applications use the tunnel where supported by the client. Android matches selected applications by exact package name; it does not use partial-name matching. Android DNS settings in a profile are applied by Android's `VpnService` only. Desktop DNS editing and Linux TUN routing are not supported.
 
-### Install / update
+## Server administration
 
-```bash
-adb install -r UPN-Android-v1.0.0.apk
-```
+The server wizard applies firewall rules through the available ufw, firewalld, or nftables backend and prints the server pin. The tunnel subnet is `10.88.0.0/24` (IPv6: `fd88::/64`). `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened.
 
-Or copy the APK to the device and open it (allow installation from unknown sources).
-
-### Force uninstall (clean removal)
-
-> Use this when an old or broken build is stuck, the VPN keeps showing connected with no
-> traffic, or you want a completely fresh install (this also clears saved profiles and
-> preferences).
-
-**With adb (recommended):**
+Common commands:
 
 ```bash
-# Force uninstall the release and debug builds (removes app data too)
-adb uninstall network.upn.android
-adb uninstall network.upn.android.debug
-
-# If the app was installed for another user profile:
-adb shell pm uninstall --user 0 network.upn.android
-
-# Verify nothing is left
-adb shell pm list packages | grep -i upn
+sudo upn server status
+sudo upn server clients
+sudo upn server add-client <name>
+sudo upn server revoke-client <client_id>
+sudo upn server uninstall
+sudo upn server uninstall --purge
 ```
 
-**Clean reinstall after force uninstall:**
+To rotate a client's credential/profile, enroll a replacement with `add-client`, securely deliver the new profile, confirm it works, then revoke the old client. Server key/pin rotation is different: it changes the server identity clients trust and requires profiles with the new pin to be distributed securely.
+
+`upn server uninstall` removes the service, unit, binaries, sysctl/tmpfiles drop-ins, and UPN firewall rules. Add `--purge` to also remove `/etc/upn` and the `upn` system user. Back up configuration and client records before purging.
+
+## Building from source
+
+Prerequisites include Go 1.23+, stable Rust (edition 2021), and the Android SDK/Gradle toolchain for Android builds.
 
 ```bash
-adb install UPN-Android-v1.0.0.apk
-```
-
-**On the device without a computer:**
-
-1. **Settings → Apps → UPN → Uninstall** (and **Force stop** first if it is running).
-2. Remove the VPN profile if Android asks: **Settings → Network & internet → VPN → UPN → Forget**.
-3. Reinstall the latest APK and import your configuration again.
-
-### Troubleshooting Android
-
-| Symptom | What to do |
-| --- | --- |
-| Connected, notification shows the tunnel, but apps have no internet | Update the **server** first: re-run the installer on the server, then `sudo systemctl restart upn-server`. The Android tunnel needs the latest `upnd` TUN fix. |
-| Still broken after updating | Force uninstall the APK (commands above), reinstall, then capture logs while connecting: `adb logcat -c && adb logcat -s UpnVpnService` |
-| App disconnects with "server is not returning any traffic" | The client sent packets but got no replies for 10 s — almost always an outdated server `upnd` or blocked server ports (TCP `8443`/`443`). |
-| QUIC/UDP is blocked (e.g. Iran) | Use the default **WSS (TLS)** transport. The client prefers `:443` and tries all imported endpoints. Update the server so TLS/WSS is enabled. |
-
-Useful server checks:
-
-```bash
-systemctl status upn-server --no-pager
-journalctl -u upn-server -n 80 --no-pager
-sysctl net.ipv4.ip_forward          # must be 1
-sudo iptables -t nat -S POSTROUTING | grep 10.88
-sudo ip link show upn-srv0
-```
-
----
-
-## 🪟 Windows App
-
-**Installer:** `UPN-Setup-x64.exe` (installs to `C:\Program Files\UPN`, includes `upnd.exe`, `upn.exe`, `wintun.dll`)
-
-### Install / update
-
-Run `UPN-Setup-x64.exe` as administrator. The installer stops any running `upn-desktop.exe`
-and `upnd.exe` before replacing files.
-
-### Force uninstall (clean removal)
-
-Run **Command Prompt as Administrator**:
-
-```cmd
-taskkill /F /IM upn-desktop.exe 2>nul
-taskkill /F /IM upnd.exe 2>nul
-if exist "%ProgramFiles%\UPN\unins000.exe" "%ProgramFiles%\UPN\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-rmdir /S /Q "%ProgramFiles%\UPN" 2>nul
-rmdir /S /Q "%LOCALAPPDATA%\UPN" 2>nul
-reg delete "HKCR\upn" /f 2>nul
-reg delete "HKCR\.upn" /f 2>nul
-reg delete "HKCR\UPNConfigFile" /f 2>nul
-```
-
-Or the same in **PowerShell (Administrator)**:
-
-```powershell
-Get-Process upn-desktop, upnd -ErrorAction SilentlyContinue | Stop-Process -Force
-$unins = "$env:ProgramFiles\UPN\unins000.exe"
-if (Test-Path $unins) { Start-Process $unins -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait }
-Remove-Item "$env:ProgramFiles\UPN", "$env:LOCALAPPDATA\UPN" -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item "HKCR:\upn", "HKCR:\.upn", "HKCR:\UPNConfigFile" -Recurse -Force -ErrorAction SilentlyContinue
-```
-
-**Clean reinstall:** run `UPN-Setup-x64.exe` again and re-import your profile.
-
----
-
-## 🐧 Server (Ubuntu / Debian)
-
-### Install / update
-
-```bash
-curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/install.sh
-curl -fsSLO https://github.com/dashbehrad/UPN-Core/releases/latest/download/checksums.txt
-sha256sum --ignore-missing -c checksums.txt
-sudo bash install.sh
-```
-
-Or from a local clone:
-
-```bash
-sudo bash server/installer/install.sh
-```
-
-### Server administration
-
-| Command | Purpose |
-| --- | --- |
-| `upn server status` | Service, port and tunnel status |
-| `upn server clients` | List enrolled clients |
-| `upn server add-client <name>` | Enroll a new client |
-| `upn server revoke-client <client_id>` | Revoke a client |
-| `upn server uninstall` | Guided uninstall |
-
-### Force uninstall (clean removal)
-
-> This removes **everything**, including `/etc/upn/server.json` and `clients.json`.
-> Back up `/etc/upn` first if you want to keep enrolled clients.
-
-```bash
-# Stop and remove the service + binaries + config
-sudo systemctl disable --now upn-server 2>/dev/null || true
-sudo rm -f  /usr/local/bin/upn /usr/local/bin/upnd
-sudo rm -f  /etc/systemd/system/upn-server.service
-sudo rm -f  /etc/sysctl.d/99-upn-forward.conf
-sudo rm -rf /etc/upn /run/upn
-sudo systemctl daemon-reload
-sudo systemctl reset-failed 2>/dev/null || true
-
-# Clean up tunnel interface and firewall rules created by upnd
-sudo ip link del upn-srv0 2>/dev/null || true
-sudo iptables -t nat -D POSTROUTING -s 10.88.0.0/24 -j MASQUERADE 2>/dev/null || true
-sudo iptables -D FORWARD -s 10.88.0.0/24 -j ACCEPT 2>/dev/null || true
-sudo iptables -D FORWARD -d 10.88.0.0/24 -j ACCEPT 2>/dev/null || true
-```
-
-**Clean reinstall:** run the installer command above again.
-
----
-
-## CLI & TUI
-
-Run `upn` with no arguments for the interactive TUI, or use subcommands:
-
-```bash
-upn status                  # Connection status
-upn connect                 # Connect with the active profile
-upn disconnect              # Disconnect and restore DNS/routes
-upn profiles                # List imported profiles
-upn import <uri-or-file>    # Import a upn://v1/... URI or .upn file
-upn diagnose                # IPC, core, DNS, tunnel and endpoint checks
-upn version                 # App and core versions
-upn gui                     # Launch the graphical interface
-```
-
----
-
-## Troubleshooting
-
-<details>
-<summary><strong>Windows: desktop app cannot reach the core daemon</strong></summary>
-
-The installer runs `upnd.exe` as the interactive user (not elevated) so its IPC named pipe
-is reachable by the desktop app. If you launched `upnd.exe` manually as Administrator,
-close it and start it from **Start → UPN** instead.
-</details>
-
-<details>
-<summary><strong>Android: VPN connected but apps have no internet</strong></summary>
-
-1. Update the **server** to the latest release (`sudo bash install.sh`) and confirm
-   `systemctl status upn-server` is active.
-2. Force uninstall and reinstall the Android APK (see the [Android App](#-android-app) section).
-3. Check `journalctl -u upn-server -n 100 --no-pager` for `raw tunnel client ... connected`.
-4. Capture phone logs: `adb logcat -s UpnVpnService`.
-</details>
-
-<details>
-<summary><strong>Server: Android tunnel connects but no return traffic</strong></summary>
-
-Make sure the server filesystem allows `/dev/net/tun` and capability `CAP_NET_ADMIN`.
-The systemd unit already sets `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE`
-and `ExecStartPre=+` enables IPv4 forwarding. Verify:
-
-```bash
-ls -l /dev/net/tun
-systemctl cat upn-server | grep -E 'AmbientCapabilities|ExecStartPre|ProtectSystem'
-cat /proc/sys/net/ipv4/ip_forward
-```
-</details>
-
-<details>
-<summary><strong>DPI vector selection</strong></summary>
-
-Change the vector in **Settings → DPI Evasion** on desktop/Android and reconnect. Use
-`off` for testing; `auto` is recommended on filtered networks.
-</details>
-
----
-
-## Building from Source
-
-### Prerequisites
-
-| Tool | Version |
-| --- | --- |
-| Go | 1.23+ |
-| Rust | stable (edition 2021) |
-| Android SDK | API 34 (for APK) |
-| Linux server | Ubuntu/Debian, systemd, `/dev/net/tun` |
-
-### Go core daemon
-
-```bash
+# Go core
 cd core/go
 go test ./...
 go build -o ../../bin/upnd ./cmd/upnd
-```
 
-### Rust workspace (desktop + CLI/TUI)
-
-```bash
+# Rust workspace (from repository root)
 cargo build --release
+cargo test --workspace
+
+# Android (from apps/android)
+gradle testDebugUnitTest assembleDebug
 ```
 
-### Android APK
+The Linux distribution provides the CLI and core, not the GUI. Windows desktop functionality is built for Windows; do not infer a Linux GUI or TUN feature from the shared Rust workspace.
 
-```bash
-cd apps/android
-gradle assembleDebug
-gradle assembleRelease   # set UPN_KEYSTORE_PATH, UPN_KEYSTORE_PASSWORD,
-                         # UPN_KEY_ALIAS, UPN_KEY_PASSWORD to sign
-```
+## Testing and CI
 
-The release workflow builds and signs all artifacts automatically on tags.
+On every push and pull request, CI runs Go tests with the race detector, `go vet` and `gofmt` checks; Rust formatting, clippy and tests; Android unit tests and a debug build; and shell checks. These are automated checks, not substitutes for testing on physical Android devices, Windows hosts, and real networks.
 
----
+## Android release signing and upgrade note
 
-## Architecture
+Release APKs are signed using a stable keystore held in GitHub Actions secrets. APKs from earlier releases that used a randomly generated signing key cannot be updated in place with the stable-key APK. **Export your profile, uninstall the earlier app, install the new APK, and import the profile again.**
 
-```text
-UPN-Core/
-├── assets/                  # Logo and shared assets
-├── core/go/                 # Go core daemon (upnd), controller, transport, TUN/DNS, IPC
-├── apps/
-│   ├── shared/              # Shared Rust crate (crypto, IPC client, models, i18n)
-│   ├── desktop/             # Desktop GUI (iced)
-│   ├── terminal/            # CLI & TUI (clap + ratatui) + server wizard
-│   └── android/             # Android VpnService client (Java)
-├── protocol/
-│   ├── configuration/v1.md  # upn://v1/ encrypted URI + canonical JSON spec
-│   └── ipc/v1.md            # Local IPC v1 operations
-├── server/
-│   ├── installer/install.sh # Ubuntu/Debian installer
-│   └── service/             # systemd unit (upn-server.service)
-└── packaging/
-    ├── debian/              # Debian packaging metadata
-    └── windows/             # Inno Setup script (upn.iss)
-```
+## Limitations
 
-**Transports:** TCP (`tcp`) and TLS WebSocket (`wss`, default) are selectable in client
-settings; both share the same authenticated UPN1/UPN2 protocol. The server sniffs
-TLS/WS/plain connections on the configured `quic_port`, `tcp_tls_port` and `ws_port`.
-
----
+- Linux has no TUN mode or system-proxy integration; use the local SOCKS5/HTTP proxy and `upn connect --proxy-env`.
+- There is no QUIC or UDP transport. `quic_port` is a legacy name for a TCP listener.
+- Profile DNS settings are applied on Android only; desktop DNS editing is not available.
+- Client authentication is token-based inside pin-verified TLS. Mutual client key authentication is not implemented.
+- Old profiles without a `server_pin` must be re-issued by the server.
 
 ## Acknowledgements
 
-Thanks to [DrAlanK/Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows)
-for the DPI-evasion research and techniques.
+Thanks to [DrAlanK/Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows) for DPI-evasion research and techniques.
 
-Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for its Android VPN/tunnel
-settings design — Bypass LAN public route list, per-app bypass mode, VPN MTU override,
-`setMetered(false)` and always-on VPN handling were adapted for the UPN Android client.
+Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for Android VPN/tunnel settings design.
 
 ## License
 

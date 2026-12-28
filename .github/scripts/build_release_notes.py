@@ -143,6 +143,8 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
         lines += [
             f'**Android** — install [`{android}`]({release_url}/{android}), then import your `upn://v1/...` profile on the Configurations screen. Requires a server running `upnd` from this release or newer.',
             '',
+            '**Android upgrade note:** APKs from earlier builds signed with random throwaway keys cannot be updated in place; uninstall the old app before installing one of those APKs.',
+            '',
         ]
 
     lines += [

@@ -106,6 +106,9 @@ pub struct CanonicalProfile {
     #[zeroize(skip)]
     pub server_endpoints: Vec<String>,
     #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_pin: String,
+    #[zeroize(skip)]
     pub vpn_addresses: VpnAddresses,
 }
 

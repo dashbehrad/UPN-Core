@@ -46,8 +46,11 @@ func (p *LocalProxy) shouldBypass(ctx context.Context, target string) bool {
 	}
 	app := appFromContext(ctx)
 	if mode == splittunnel.ModeSelected {
+		// Fail closed: when only selected apps should use the tunnel and the
+		// originating app is unknown (or the list is empty), bypass instead of
+		// tunneling traffic the user did not select.
 		if len(selected) == 0 || app == "" {
-			return false
+			return true
 		}
 		return !splittunnel.AppSelected(app, selected)
 	}

@@ -1,6 +1,6 @@
 package network.upn.android;
 
-/** Package names of well-known Iranian apps excluded from the VPN in smart mode. */
+/** Exact package names of well-known Iranian apps excluded from the VPN in smart mode. */
 public final class IranianApps {
     private IranianApps() {
     }

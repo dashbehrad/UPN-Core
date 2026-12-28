@@ -41,7 +41,10 @@ enum Commands {
     /// Print real connection status
     Status,
     /// Connect using the selected profile
-    Connect,
+    Connect {
+        #[arg(long)]
+        proxy_env: bool,
+    },
     /// Disconnect safely
     Disconnect,
     /// List available configurations
@@ -72,7 +75,10 @@ enum ServerCommands {
     /// Revoke an existing client
     RevokeClient { client_id: String },
     /// Safely uninstall the server application
-    Uninstall,
+    Uninstall {
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 #[tokio::main]
@@ -101,8 +107,31 @@ async fn main() {
                 std::process::exit(1);
             }
         },
-        Some(Commands::Connect) => match ipc.connect(None).await {
-            Ok(st) => println!("Connection initiated: {:?}", st.state),
+        Some(Commands::Connect { proxy_env }) => match ipc.connect(None).await {
+            Ok(st) => {
+                println!("Connection initiated: {:?}", st.state);
+                if proxy_env {
+                    match ipc.get_status().await {
+                        Ok(status) if !status.local_proxy_addr.trim().is_empty() => {
+                            let proxy = format!("socks5h://{}", status.local_proxy_addr);
+                            println!("export ALL_PROXY='{proxy}'");
+                            println!("export HTTP_PROXY='{proxy}'");
+                            println!("export HTTPS_PROXY='{proxy}'");
+                            println!("# These exports apply to the current shell only.");
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "Cannot print proxy environment: local proxy address is empty."
+                            );
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("Connected, but could not fetch proxy status: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 eprintln!("Connect failed: {e}");
                 std::process::exit(1);
@@ -200,7 +229,14 @@ fn handle_server_command(action: ServerCommands) {
             }
         }
         ServerCommands::Status => match std::fs::read_to_string(SERVER_CONFIG_PATH) {
-            Ok(raw) => println!("{raw}"),
+            Ok(raw) => {
+                println!("{raw}");
+                if let Ok(pin) = std::fs::read_to_string(server_mgmt::SERVER_PIN_PATH) {
+                    if !pin.trim().is_empty() {
+                        println!("Server certificate pin: {}", pin.trim());
+                    }
+                }
+            }
             Err(e) => {
                 eprintln!("UPN server is not installed ({e})");
                 std::process::exit(1);
@@ -256,15 +292,7 @@ fn handle_server_command(action: ServerCommands) {
             .unwrap();
             println!("Revoked client {client_id}");
         }
-        ServerCommands::Uninstall => {
-            let _ = Command::new("systemctl")
-                .args(["stop", "upn-server"])
-                .status();
-            let _ = Command::new("systemctl")
-                .args(["disable", "upn-server"])
-                .status();
-            println!("Stopped and disabled upn-server. Reversed UPN-owned firewall state.");
-        }
+        ServerCommands::Uninstall { purge } => server_mgmt::uninstall_server(purge),
     }
 }
 

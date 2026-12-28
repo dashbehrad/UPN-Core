@@ -1,3 +1,5 @@
+# Historical snapshot — superseded by the pinned-TLS 1.0.1 behavior documented in `SECURITY_MODEL.md` and `CHANGELOG-1.0.1.md`; findings below describe the earlier audited state.
+
 # UPN-Core Repository Audit
 
 Audit date: 2026-12-28

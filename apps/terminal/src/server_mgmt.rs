@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +19,21 @@ use uuid::Uuid;
 pub const SERVER_CONFIG_PATH: &str = "/etc/upn/server.json";
 pub const CLIENTS_DB_PATH: &str = "/etc/upn/clients.json";
 pub const FIREWALL_LOG_PATH: &str = "/etc/upn/firewall-changes.json";
+pub const SERVER_PIN_PATH: &str = "/etc/upn/certs/server.pin";
+pub const DEFAULT_TUNNEL_SUBNET: &str = "10.88.0.0/24";
+pub const DEFAULT_TUNNEL_IPV6_PREFIX: &str = "fd88::";
+
+/// The wizard runs as root, but upnd reads its config and client database as
+/// the unprivileged `upn` group. Make those files group-readable regardless of
+/// the caller's umask.
+#[cfg(unix)]
+fn restrict_to_root_and_upn_group(path: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn restrict_to_root_and_upn_group(_path: &str, _mode: u32) {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -246,8 +261,8 @@ pub fn run_install_wizard() -> Result<(), String> {
         domain: public_endpoint,
         tls_cert_path: "/etc/upn/certs/fullchain.pem".to_string(),
         tls_key_path: "/etc/upn/certs/privkey.pem".to_string(),
-        ipv4_subnet: "10.88.0.0/24".to_string(),
-        ipv6_subnet: "fd88::/64".to_string(),
+        ipv4_subnet: DEFAULT_TUNNEL_SUBNET.to_string(),
+        ipv6_subnet: format!("{DEFAULT_TUNNEL_IPV6_PREFIX}/64"),
         dns_resolvers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
         mtu: 1380,
         max_peers: 250,
@@ -257,11 +272,34 @@ pub fn run_install_wizard() -> Result<(), String> {
     };
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(SERVER_CONFIG_PATH, json).map_err(|e| e.to_string())?;
-    fs::write(
-        FIREWALL_LOG_PATH,
-        serde_json::to_string(&used_ports).unwrap(),
-    )
-    .map_err(|e| e.to_string())?;
+    restrict_to_root_and_upn_group(SERVER_CONFIG_PATH, 0o640);
+    let backend = detect_firewall_backend();
+    if let Some(backend) = backend {
+        let applied = apply_firewall(&backend, &used_ports);
+        if !applied {
+            println!(
+                "WARNING: Some firewall rules could not be applied. Manually open TCP ports: {:?}",
+                used_ports
+            );
+        }
+        let record =
+            serde_json::json!({"backend": backend, "ports": used_ports, "applied": applied});
+        fs::write(
+            FIREWALL_LOG_PATH,
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        println!(
+            "WARNING: No supported firewall backend found. Manually open TCP ports: {:?}",
+            used_ports
+        );
+        fs::write(
+            FIREWALL_LOG_PATH,
+            serde_json::json!({"backend":"none","ports":used_ports,"applied":false}).to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
     let _ = Command::new("systemctl")
@@ -270,6 +308,13 @@ pub fn run_install_wizard() -> Result<(), String> {
     let _ = Command::new("systemctl")
         .args(["restart", "upn-server"])
         .status();
+
+    let server_pin = obtain_server_pin(&cfg)?;
+    fs::create_dir_all(Path::new(SERVER_PIN_PATH).parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::write(SERVER_PIN_PATH, format!("{server_pin}\n")).map_err(|e| e.to_string())?;
+    restrict_to_root_and_upn_group(SERVER_PIN_PATH, 0o640);
+    println!("Server certificate pin: {server_pin}");
+    println!("Verify this pin matches the one shown on every client device before connecting.");
 
     // Step 3/3: Initial Client Profile
     println!("\nStep 3/3 - Generating initial client configuration...");
@@ -310,7 +355,8 @@ pub fn create_and_register_client(
         Vec::new()
     };
 
-    let idx = (clients.len() + 2) as u8;
+    let idx = allocate_ipv4_host(&clients)?;
+    let server_pin = read_server_pin()?;
     let client_id = Uuid::new_v4().to_string();
     let mut tok_bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut tok_bytes);
@@ -329,8 +375,8 @@ pub fn create_and_register_client(
         name: name.to_string(),
         public_key: format!("pk-{client_id}"),
         auth_token_sha256,
-        ipv4_cidr: format!("10.88.0.{idx}/24"),
-        ipv6_cidr: format!("fd88::{idx}/64"),
+        ipv4_cidr: client_ipv4_cidr(idx),
+        ipv6_cidr: format!("{}{idx}/64", DEFAULT_TUNNEL_IPV6_PREFIX),
         issued_at: now,
         expires_at: 0,
         revoked: false,
@@ -341,6 +387,7 @@ pub fn create_and_register_client(
         serde_json::to_string_pretty(&clients).unwrap(),
     )
     .map_err(|e| e.to_string())?;
+    restrict_to_root_and_upn_group(CLIENTS_DB_PATH, 0o640);
 
     let mut endpoints = Vec::new();
     if let Some(p) = cfg.ws_port {
@@ -391,6 +438,7 @@ pub fn create_and_register_client(
             exclude_cidrs: Vec::new(),
         },
         server_endpoints: endpoints,
+        server_pin,
         vpn_addresses: VpnAddresses {
             ipv4_cidr: rec.ipv4_cidr,
             ipv6_cidr: rec.ipv6_cidr,
@@ -398,6 +446,355 @@ pub fn create_and_register_client(
     };
 
     export_to_uri(&profile, password).map_err(|e| e.to_string())
+}
+
+fn ipv4_subnet_parts() -> Result<(Ipv4Addr, u32), String> {
+    let (network, prefix) = DEFAULT_TUNNEL_SUBNET
+        .split_once('/')
+        .ok_or_else(|| "invalid default tunnel subnet".to_string())?;
+    let network = network.parse::<Ipv4Addr>().map_err(|e| e.to_string())?;
+    let prefix = prefix.parse::<u32>().map_err(|e| e.to_string())?;
+    if !(1..=30).contains(&prefix) {
+        return Err("default tunnel subnet has no usable client addresses".into());
+    }
+    Ok((network, prefix))
+}
+
+fn client_ipv4_cidr(host: u32) -> String {
+    let (network, prefix) = ipv4_subnet_parts().expect("valid built-in tunnel subnet");
+    let host_bits = 32 - prefix;
+    let mask = u32::MAX << host_bits;
+    let address = Ipv4Addr::from((u32::from(network) & mask) | host);
+    format!("{address}/{prefix}")
+}
+
+fn read_server_pin() -> Result<String, String> {
+    let pin = fs::read_to_string(SERVER_PIN_PATH)
+        .map_err(|_| "Server certificate pin is unavailable; check `systemctl status upn-server` and re-run installation.".to_string())?;
+    let pin = pin.trim();
+    if pin.is_empty() {
+        return Err("Server certificate pin is empty; check `systemctl status upn-server` and re-run installation.".into());
+    }
+    Ok(pin.to_string())
+}
+
+pub fn allocate_ipv4_host(clients: &[ClientRecord]) -> Result<u32, String> {
+    let (network, prefix) = ipv4_subnet_parts()?;
+    let host_bits = 32 - prefix;
+    let mask = u32::MAX << host_bits;
+    let network = u32::from(network) & mask;
+    let mut used = std::collections::HashSet::new();
+    for client in clients {
+        if let Some((addr, _)) = client.ipv4_cidr.split_once('/') {
+            if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                let value = u32::from(ip);
+                if value & mask == network {
+                    used.insert(value & !mask);
+                }
+            }
+        }
+    }
+    let last_host = (1u32 << host_bits) - 2;
+    (2..=last_host)
+        .find(|host| !used.contains(host))
+        .ok_or_else(|| {
+            "The 10.88.0.0/24 subnet has no free client host addresses left.".to_string()
+        })
+}
+
+fn executable_exists(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+pub fn firewall_plan(backend: &str, ports: &[u16]) -> Vec<Vec<String>> {
+    match backend {
+        "ufw" => {
+            let mut plan = vec![vec!["ufw".into(), "allow".into(), "OpenSSH".into()]];
+            plan.extend(
+                ports
+                    .iter()
+                    .map(|p| vec!["ufw".into(), "allow".into(), format!("{p}/tcp")]),
+            );
+            plan
+        }
+        "firewalld" => {
+            let mut plan: Vec<_> = ports
+                .iter()
+                .map(|p| {
+                    vec![
+                        "firewall-cmd".into(),
+                        "--permanent".into(),
+                        format!("--add-port={p}/tcp"),
+                    ]
+                })
+                .collect();
+            plan.push(vec!["firewall-cmd".into(), "--reload".into()]);
+            plan
+        }
+        "nft" => {
+            let mut plan = vec![
+                vec![
+                    "nft".into(),
+                    "delete".into(),
+                    "table".into(),
+                    "inet".into(),
+                    "upn".into(),
+                ],
+                vec![
+                    "nft".into(),
+                    "add".into(),
+                    "table".into(),
+                    "inet".into(),
+                    "upn".into(),
+                ],
+                vec![
+                    "nft".into(),
+                    "add".into(),
+                    "chain".into(),
+                    "inet".into(),
+                    "upn".into(),
+                    "input".into(),
+                    "{".into(),
+                    "type".into(),
+                    "filter".into(),
+                    "hook".into(),
+                    "input".into(),
+                    "priority".into(),
+                    "0;".into(),
+                    "policy".into(),
+                    "accept;".into(),
+                    "}".into(),
+                ],
+            ];
+            plan.extend(ports.iter().map(|p| {
+                vec![
+                    "nft".into(),
+                    "add".into(),
+                    "rule".into(),
+                    "inet".into(),
+                    "upn".into(),
+                    "input".into(),
+                    "tcp".into(),
+                    "dport".into(),
+                    p.to_string(),
+                    "accept".into(),
+                ]
+            }));
+            plan
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn detect_firewall_backend() -> Option<String> {
+    if executable_exists("ufw")
+        && Command::new("ufw")
+            .arg("status")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return Some("ufw".into());
+    }
+    if executable_exists("firewall-cmd") {
+        return Some("firewalld".into());
+    }
+    if executable_exists("nft") {
+        return Some("nft".into());
+    }
+    None
+}
+
+fn run_firewall_command(args: &[String]) -> bool {
+    let Some((program, rest)) = args.split_first() else {
+        return false;
+    };
+    Command::new(program)
+        .args(rest)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Applies the firewall plan and reports whether every rule was accepted by the
+/// backend. A `false` result means the operator must open the ports manually.
+fn apply_firewall(backend: &str, ports: &[u16]) -> bool {
+    let plan = firewall_plan(backend, ports);
+    if plan.is_empty() {
+        return false;
+    }
+    let mut applied = true;
+    for (index, args) in plan.iter().enumerate() {
+        // OpenSSH's named profile is optional; always fall back to opening SSH directly.
+        if backend == "ufw" && index == 0 && !run_firewall_command(args) {
+            if !run_firewall_command(&["ufw".into(), "allow".into(), "22/tcp".into()]) {
+                applied = false;
+            }
+        } else if !run_firewall_command(args) {
+            applied = false;
+        }
+    }
+    if backend == "ufw" {
+        if let Ok(status) = Command::new("ufw").arg("status").output() {
+            let inactive = String::from_utf8_lossy(&status.stdout)
+                .to_lowercase()
+                .contains("inactive");
+            if inactive
+                && !Command::new("ufw")
+                    .args(["--force", "enable"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            {
+                applied = false;
+            }
+        }
+    }
+    applied
+}
+
+fn obtain_server_pin(cfg: &ServerConfig) -> Result<String, String> {
+    for _ in 0..40 {
+        if let Ok(pin) = fs::read_to_string(SERVER_PIN_PATH) {
+            let pin = pin.trim().to_string();
+            if !pin.is_empty() {
+                return Ok(pin);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let output = Command::new("sh").args(["-c", &format!("openssl x509 -in '{}' -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64", cfg.tls_cert_path.replace('\'', "'\\''"))]).output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            let pin = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !pin.is_empty() {
+                return Ok(pin);
+            }
+        }
+    }
+    Err("Could not obtain the server certificate pin. Check `systemctl status upn-server` and re-run `upn server install` after the service has generated its certificate.".into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallAction {
+    StopService,
+    DisableService,
+    RemovePath(&'static str),
+    DaemonReload,
+    DeleteNftTable,
+    RemoveUfwPort(u16),
+    RemoveUser,
+    RemoveGroup,
+}
+
+pub fn uninstall_plan(purge: bool, backend: &str, ports: &[u16]) -> Vec<UninstallAction> {
+    let mut actions = vec![
+        UninstallAction::StopService,
+        UninstallAction::DisableService,
+        UninstallAction::RemovePath("/etc/systemd/system/upn-server.service"),
+        UninstallAction::RemovePath("/lib/systemd/system/upn-server.service"),
+        UninstallAction::DaemonReload,
+        UninstallAction::RemovePath("/usr/local/bin/upnd"),
+        UninstallAction::RemovePath("/usr/local/bin/upn"),
+        UninstallAction::RemovePath("/etc/sysctl.d/99-upn-forward.conf"),
+        UninstallAction::RemovePath("/etc/tmpfiles.d/upn.conf"),
+        UninstallAction::DeleteNftTable,
+    ];
+    if backend == "ufw" {
+        actions.extend(ports.iter().copied().map(UninstallAction::RemoveUfwPort));
+    }
+    if purge {
+        actions.push(UninstallAction::RemovePath("/etc/upn"));
+        actions.push(UninstallAction::RemoveUser);
+        actions.push(UninstallAction::RemoveGroup);
+    }
+    actions
+}
+
+pub fn uninstall_server(purge: bool) {
+    let record: serde_json::Value = fs::read_to_string(FIREWALL_LOG_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let backend = record.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+    let ports: Vec<u16> = record
+        .get("ports")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for action in uninstall_plan(purge, backend, &ports) {
+        let (description, result) = match action {
+            UninstallAction::StopService => (
+                "Stop upn-server",
+                Command::new("systemctl")
+                    .args(["stop", "upn-server"])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::DisableService => (
+                "Disable upn-server",
+                Command::new("systemctl")
+                    .args(["disable", "upn-server"])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::RemovePath(path) => (
+                path,
+                if Path::new(path).is_dir() {
+                    fs::remove_dir_all(path).map(|_| true)
+                } else {
+                    fs::remove_file(path).map(|_| true)
+                },
+            ),
+            UninstallAction::DaemonReload => (
+                "systemctl daemon-reload",
+                Command::new("systemctl")
+                    .args(["daemon-reload"])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::DeleteNftTable => (
+                "nft delete table inet upn",
+                Command::new("nft")
+                    .args(["delete", "table", "inet", "upn"])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::RemoveUfwPort(port) => (
+                "ufw delete allow port/tcp",
+                Command::new("ufw")
+                    .args(["--force", "delete", "allow", &format!("{port}/tcp")])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::RemoveUser => (
+                "Remove upn system user",
+                Command::new("userdel")
+                    .args(["-r", "upn"])
+                    .status()
+                    .map(|s| s.success()),
+            ),
+            UninstallAction::RemoveGroup => (
+                "Remove upn group",
+                Command::new("groupdel")
+                    .arg("upn")
+                    .status()
+                    .map(|s| s.success()),
+            ),
+        };
+        let outcome = match result {
+            Ok(true) => "done",
+            Ok(false) => "already absent or command returned non-zero",
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "already absent",
+            Err(e) => {
+                println!("{description}: failed: {e}");
+                continue;
+            }
+        };
+        println!("{description}: {outcome}");
+    }
 }
 
 fn unsafe_euid() -> u32 {
@@ -438,6 +835,7 @@ mod tests {
     }
 
     #[test]
+    // Deserialization remains supported for old files, though the Go server now rejects records without a token hash.
     fn legacy_client_record_without_token_hash_deserializes() {
         let legacy = r#"[{
             "client_id": "c1",
@@ -452,6 +850,61 @@ mod tests {
         let records: Vec<ClientRecord> = serde_json::from_str(legacy).unwrap();
         assert_eq!(records.len(), 1);
         assert!(records[0].auth_token_sha256.is_empty());
+    }
+
+    #[test]
+    fn allocator_uses_first_available_host_and_reuses_gaps() {
+        let mut clients = vec![record("10.88.0.2/24"), record("10.88.0.4/24")];
+        assert_eq!(super::allocate_ipv4_host(&clients).unwrap(), 3);
+        clients.push(record("10.88.0.3/24"));
+        assert_eq!(super::allocate_ipv4_host(&clients).unwrap(), 5);
+    }
+
+    #[test]
+    fn allocator_reports_exhaustion() {
+        let clients = (2..=254)
+            .map(|host| record(&format!("10.88.0.{host}/24")))
+            .collect::<Vec<_>>();
+        assert!(super::allocate_ipv4_host(&clients)
+            .unwrap_err()
+            .contains("no free client host"));
+    }
+
+    fn record(ipv4_cidr: &str) -> ClientRecord {
+        ClientRecord {
+            client_id: String::new(),
+            name: String::new(),
+            public_key: String::new(),
+            auth_token_sha256: String::new(),
+            ipv4_cidr: ipv4_cidr.into(),
+            ipv6_cidr: String::new(),
+            issued_at: 0,
+            expires_at: 0,
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn firewall_plans_are_backend_specific() {
+        let ufw = super::firewall_plan("ufw", &[443, 8443]);
+        assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "443/tcp"]));
+        let nft = super::firewall_plan("nft", &[443]);
+        assert!(nft.iter().any(|cmd| cmd.iter().any(|arg| arg == "delete")));
+        assert_eq!(
+            super::firewall_plan("none", &[443]),
+            Vec::<Vec<String>>::new()
+        );
+    }
+
+    #[test]
+    fn uninstall_plan_is_idempotent_and_purge_is_scoped() {
+        let normal = super::uninstall_plan(false, "ufw", &[443]);
+        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(443)));
+        assert!(!normal.contains(&super::UninstallAction::RemovePath("/etc/upn")));
+        let purge = super::uninstall_plan(true, "nft", &[]);
+        assert!(purge.contains(&super::UninstallAction::RemovePath("/etc/upn")));
+        assert!(purge.contains(&super::UninstallAction::RemoveUser));
     }
 
     #[test]

@@ -398,7 +398,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		}
 	} else {
 		c.proxy.SetTransportMode(preferredTransport)
-		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken)
+		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, p.ServerPin)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
 			c.failConnect(gen, err.Error())
@@ -410,17 +410,21 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 
 		// 3. Authenticate the tunnel session. This is independent from the
 		// endpoint probe: an open port is not an authenticated peer.
-		sessionRTT, verifyErr := transport.VerifySession(ctx, chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken)
+		sessionRTT, verifyErr := transport.VerifySession(ctx, chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, preferredTransport, p.ServerPin)
 		switch {
 		case verifyErr == nil:
 			verified = true
 			rtt = sessionRTT
-		case errors.Is(verifyErr, transport.ErrLegacyServer):
-			log.Printf("upnd client: server %s does not support session verification; continuing with legacy handshake", chosenEndpoint)
 		case ctx.Err() != nil || !c.stillConnecting(gen):
 			return
 		case errors.Is(verifyErr, transport.ErrHandshakeRejected):
 			c.failConnect(gen, "server rejected client credentials")
+			return
+		case errors.Is(verifyErr, transport.ErrServerPinMissing):
+			c.failConnect(gen, "profile has no server key pin; re-import the profile from an updated server")
+			return
+		case errors.Is(verifyErr, transport.ErrServerPinMismatch):
+			c.failConnect(gen, "server key pin mismatch: the server's TLS key does not match the profile")
 			return
 		default:
 			c.failConnect(gen, verifyErr.Error())

@@ -29,6 +29,10 @@ public final class TunnelState {
         public long rttMs = -1;
         public long rxBytes = 0;
         public long txBytes = 0;
+        public long tunPacketsRead = 0;
+        public long socketBytesWritten = 0;
+        public long socketBytesRead = 0;
+        public long tunPacketsWritten = 0;
         public long rxSpeed = 0;
         public long txSpeed = 0;
         public long connectedAt = 0;
@@ -49,6 +53,10 @@ public final class TunnelState {
             s.rttMs = rttMs;
             s.rxBytes = rxBytes;
             s.txBytes = txBytes;
+            s.tunPacketsRead = tunPacketsRead;
+            s.socketBytesWritten = socketBytesWritten;
+            s.socketBytesRead = socketBytesRead;
+            s.tunPacketsWritten = tunPacketsWritten;
             s.rxSpeed = rxSpeed;
             s.txSpeed = txSpeed;
             s.connectedAt = connectedAt;

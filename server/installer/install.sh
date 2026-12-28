@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 REPO_SLUG="${UPN_REPO_SLUG:-dashbehrad/UPN-Core}"
 REPO_URL="${UPN_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
@@ -8,6 +8,7 @@ INSTALL_BIN_DIR="/usr/local/bin"
 SERVICE_PATH="/etc/systemd/system/upn-server.service"
 WORK_DIR=""
 BACKUP_DIR=""
+SOURCE_BUILD_REQUIRED=0
 declare -a INSTALL_TARGETS=()
 
 if [[ -n "${UPN_RELEASE_TAG:-}" ]]; then
@@ -61,6 +62,15 @@ install_file_atomic() {
   mv -f "${tmp}" "${dest}"
   INSTALL_TARGETS+=("${dest}|${backup}")
 }
+
+fail_install() {
+  local line="$1" rc=$?
+  trap - ERR
+  echo "Error: installation failed at line ${line} (exit ${rc})." >&2
+  rollback_install
+  exit "${rc}"
+}
+trap 'fail_install "$LINENO"' ERR
 
 verify_asset() {
   local file="$1" name="$2" manifest="$3"
@@ -196,6 +206,32 @@ install_service_unit() {
   systemctl try-restart upn-server >/dev/null 2>&1 || true
 }
 
+ensure_service_identity_and_paths() {
+  if ! getent group upn >/dev/null 2>&1; then
+    groupadd --system upn
+  fi
+  if ! id -u upn >/dev/null 2>&1; then
+    useradd --system --gid upn --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin upn
+  else
+    usermod --gid upn upn
+  fi
+
+  mkdir -p /etc/upn/certs
+  chown -R root:upn /etc/upn
+  find /etc/upn -type d -exec chmod 0750 {} +
+  find /etc/upn -type f -exec chmod 0640 {} +
+  # upnd runs as the upn user and persists its generated TLS key, certificate
+  # and server pin in /etc/upn/certs, so the group needs write access there.
+  chmod 0770 /etc/upn/certs
+
+  mkdir -p /etc/tmpfiles.d
+  printf '%s\n' 'z /dev/net/tun 0660 root upn -' > "${WORK_DIR}/upn.conf"
+  install_file_atomic "${WORK_DIR}/upn.conf" /etc/tmpfiles.d/upn.conf 0644
+  if ! systemd-tmpfiles --create /etc/tmpfiles.d/upn.conf; then
+    chown root:upn /dev/net/tun && chmod 0660 /dev/net/tun
+  fi
+}
+
 ensure_runtime_tools() {
   # UPN2 raw tunnel mode needs the ip tool and a NAT backend on the server.
   if ! command -v ip >/dev/null 2>&1; then
@@ -218,9 +254,10 @@ install_native_release() {
   echo "Fetching release checksum manifest..."
   if ! curl -fsSL "${RELEASE_ASSET_BASE}/checksums.txt" -o "${manifest}"; then
     echo "No published checksum manifest found; falling back to building from source." >&2
-    return 1
+    SOURCE_BUILD_REQUIRED=1
+    return 0
   fi
-  verify_manifest_signature "${manifest}" || return 1
+  verify_manifest_signature "${manifest}"
 
   local upnd_asset="upnd-linux-${UPN_ARCH}"
   local upn_asset="upn-linux-${UPN_ARCH}"
@@ -228,26 +265,23 @@ install_native_release() {
   echo "Downloading native Linux release binaries (${UPN_ARCH})..."
   curl -fsSL "${RELEASE_ASSET_BASE}/${upnd_asset}" -o "${WORK_DIR}/upnd" || {
     echo "Error: failed to download ${upnd_asset}." >&2
-    exit 1
+    return 1
   }
   curl -fsSL "${RELEASE_ASSET_BASE}/${upn_asset}" -o "${WORK_DIR}/upn" || {
     echo "Error: failed to download ${upn_asset}." >&2
-    exit 1
+    return 1
   }
   curl -fsSL "${RELEASE_ASSET_BASE}/upn-server.service" -o "${WORK_DIR}/upn-server.service" || {
     echo "Error: failed to download upn-server.service." >&2
-    exit 1
+    return 1
   }
 
   # Nothing on the system is modified until every asset has been verified.
-  verify_asset "${WORK_DIR}/upnd" "${upnd_asset}" "${manifest}" || exit 1
-  verify_asset "${WORK_DIR}/upn" "${upn_asset}" "${manifest}" || exit 1
-  verify_asset "${WORK_DIR}/upn-server.service" "upn-server.service" "${manifest}" || exit 1
+  verify_asset "${WORK_DIR}/upnd" "${upnd_asset}" "${manifest}"
+  verify_asset "${WORK_DIR}/upn" "${upn_asset}" "${manifest}"
+  verify_asset "${WORK_DIR}/upn-server.service" "upn-server.service" "${manifest}"
 
-  id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
-  mkdir -p /etc/upn/certs
-  chown -R upn:upn /etc/upn
-  chmod 0750 /etc/upn
+  ensure_service_identity_and_paths
 
   install_file_atomic "${WORK_DIR}/upnd" "${INSTALL_BIN_DIR}/upnd" 0755
   install_file_atomic "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn" 0755
@@ -260,6 +294,9 @@ install_native_release() {
 }
 
 install_from_source() {
+  if [[ -n "${WORK_DIR}" && -d "${WORK_DIR}" ]]; then
+    rm -rf "${WORK_DIR}"
+  fi
   WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
 
   echo "Building native binaries from source via apt..."
@@ -270,10 +307,7 @@ install_from_source() {
   echo "Cloning UPN-Core (${REPO_BRANCH})..."
   git clone --depth=1 --single-branch --branch "${REPO_BRANCH}" "${REPO_URL}" "${WORK_DIR}/src"
 
-  id -u upn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin upn
-  mkdir -p /etc/upn/certs
-  chown -R upn:upn /etc/upn
-  chmod 0750 /etc/upn
+  ensure_service_identity_and_paths
 
   echo "Building upnd (Go Core)..."
   (cd "${WORK_DIR}/src/core/go" && CGO_ENABLED=0 go build -ldflags="-s -w" -o "${WORK_DIR}/upnd" ./cmd/upnd)
@@ -290,16 +324,9 @@ install_from_source() {
   ensure_runtime_tools
 }
 
-on_err() {
-  local rc=$?
-  trap - ERR
-  rollback_install
-  exit "${rc}"
-}
-trap on_err ERR
-
-if ! install_native_release; then
-  install_from_source || fail_install
+install_native_release
+if [[ "${SOURCE_BUILD_REQUIRED}" -eq 1 ]]; then
+  install_from_source
 fi
 
 if [[ -t 0 ]]; then

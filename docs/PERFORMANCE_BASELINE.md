@@ -1,3 +1,5 @@
+# Historical baseline — recorded before the 1.0.1 TLS transport changes; the plaintext-path descriptions and measurements below are not a current transport specification.
+
 # Performance Baseline
 
 Recorded before networking changes on 2026-12-28 (branch `stabilization/audit-fixes`, base commit `982b8eb`).

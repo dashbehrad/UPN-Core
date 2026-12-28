@@ -5,19 +5,72 @@ mod tray;
 mod ui;
 
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, container};
 use iced::{Element, Length, Task, Theme};
 use upn_shared::configuration::import_from_uri;
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
-    ConnectionMode, DnsConfig, DnsState, Language, Localizer, MetricsSnapshot, ProfileSummary,
-    StatusSnapshot, TransportMode,
+    ConnectionMode, Language, Localizer, MetricsSnapshot, ProfileSummary, StatusSnapshot,
+    TransportMode,
 };
 
 use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
+
+fn preferences_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(|base| {
+                std::path::PathBuf::from(base)
+                    .join("UPN")
+                    .join("settings.json")
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+            })
+            .map(|base| base.join("upn").join("settings.json"))
+    }
+}
+
+fn load_preferences() -> AppPreferences {
+    preferences_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_preferences(prefs: &AppPreferences) -> Result<(), String> {
+    let path =
+        preferences_path().ok_or_else(|| "could not determine settings directory".to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "settings path has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let temp = parent.join("settings.json.tmp");
+    let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
+    std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &path).map_err(|e| e.to_string())
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let base_secs = 1u64.checked_shl(attempt.min(6)).unwrap_or(60).min(60);
+    let jitter_limit = (base_secs / 5).max(1);
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64
+        % (jitter_limit + 1);
+    Duration::from_secs((base_secs + jitter).min(60))
+}
 
 fn parse_split_selected(input: &str) -> Vec<String> {
     input
@@ -145,12 +198,6 @@ struct UpnDesktopApp {
     status: StatusSnapshot,
     metrics: MetricsSnapshot,
     profiles: Vec<ProfileSummary>,
-    dns_state: DnsState,
-    dns_mode_custom: bool,
-    dns_pv4: String,
-    dns_sv4: String,
-    dns_pv6: String,
-    dns_sv6: String,
     search_query: String,
     uri_input: String,
     password_input: String,
@@ -161,6 +208,11 @@ struct UpnDesktopApp {
     last_core_launch: Instant,
     split_selected_input: String,
     split_input_touched: bool,
+    retry_requested: bool,
+    retry_pending: bool,
+    retry_attempts: u32,
+    connected_since: Option<Instant>,
+    stable_connected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -189,22 +241,14 @@ enum Message {
     RequestDelete(String),
     ConfirmDelete(String),
     CancelDelete,
-    ToggleDnsCustom(bool),
-    DnsPv4(String),
-    DnsSv4(String),
-    DnsPv6(String),
-    DnsSv6(String),
-    SaveDns,
-    ToggleStartup(bool),
     ToggleTray(bool),
     ToggleReconnect(bool),
-    ToggleStartMin(bool),
-    ToggleKillSwitch(bool),
+    RetryConnect,
+    RetryConnectResult(Result<(), String>),
     Polled(
         Result<StatusSnapshot, String>,
         Result<MetricsSnapshot, String>,
         Result<Vec<ProfileSummary>, String>,
-        Result<DnsState, String>,
     ),
     ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
@@ -224,22 +268,21 @@ impl UpnDesktopApp {
             status: StatusSnapshot::default(),
             metrics: MetricsSnapshot::default(),
             profiles: Vec::new(),
-            dns_state: DnsState::default(),
-            dns_mode_custom: false,
-            dns_pv4: String::new(),
-            dns_sv4: String::new(),
-            dns_pv6: String::new(),
-            dns_sv6: String::new(),
             search_query: String::new(),
             uri_input: initial_uri.unwrap_or_default(),
             password_input: String::new(),
             pending_delete_id: None,
             feedback: None,
-            prefs: AppPreferences::default(),
+            prefs: load_preferences(),
             tray_rx: tray::spawn_tray(),
             last_core_launch: Instant::now(),
             split_selected_input: String::new(),
             split_input_touched: false,
+            retry_requested: false,
+            retry_pending: false,
+            retry_attempts: 0,
+            connected_since: None,
+            stable_connected: false,
         };
         (app, Task::done(Message::Tick))
     }
@@ -293,38 +336,56 @@ impl UpnDesktopApp {
                         let st = ipc.get_status().await.map_err(|e| e.to_string());
                         if let Err(msg) = &st {
                             let msg = msg.clone();
-                            return (
-                                Err(msg.clone()),
-                                Err(msg.clone()),
-                                Err(msg.clone()),
-                                Err(msg),
-                            );
+                            return (Err(msg.clone()), Err(msg.clone()), Err(msg));
                         }
                         let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
-                        let dn = ipc.get_dns().await.map_err(|e| e.to_string());
-                        (st, mt, pr, dn)
+                        (st, mt, pr)
                     },
-                    |(st, mt, pr, dn)| Message::Polled(st, mt, pr, dn),
+                    |(st, mt, pr)| Message::Polled(st, mt, pr),
                 );
             }
-            Message::Polled(st, mt, pr, dn) => {
+            Message::Polled(st, mt, pr) => {
                 let core_ok = st.is_ok();
                 let status_err = st.as_ref().err().cloned();
+                let was_connected = self.status.state == upn_shared::ConnectionState::Connected;
+                let mut next_retry = false;
                 if let Ok(s) = st {
+                    let prior_state = self.status.state;
                     if !self.split_input_touched {
                         self.split_selected_input = s.split_selected.join(", ");
                     }
                     self.status = s;
+                    if self.status.state == upn_shared::ConnectionState::Connected {
+                        if prior_state != upn_shared::ConnectionState::Connected {
+                            self.connected_since = Some(Instant::now());
+                            self.stable_connected = false;
+                        }
+                        if !self.stable_connected
+                            && self
+                                .connected_since
+                                .is_some_and(|since| since.elapsed() >= Duration::from_secs(30))
+                        {
+                            self.retry_attempts = 0;
+                            self.stable_connected = true;
+                        }
+                    } else {
+                        self.connected_since = None;
+                        self.stable_connected = false;
+                    }
+                    let dropped = prior_state == upn_shared::ConnectionState::Connected
+                        && self.status.state != upn_shared::ConnectionState::Connected;
+                    next_retry = self.retry_requested
+                        && self.prefs.auto_reconnect
+                        && (self.status.state == upn_shared::ConnectionState::Error || dropped);
+                } else if was_connected && self.retry_requested && self.prefs.auto_reconnect {
+                    next_retry = true;
                 }
                 if let Ok(m) = mt {
                     self.metrics = m;
                 }
                 if let Ok(p) = pr {
                     self.profiles = p;
-                }
-                if let Ok(d) = dn {
-                    self.dns_state = d;
                 }
                 if core_ok {
                     if self
@@ -358,9 +419,23 @@ impl UpnDesktopApp {
                         });
                     }
                 }
+                if next_retry && !self.retry_pending {
+                    // Exponential backoff with small time-based jitter; successful stable sessions reset it.
+                    let delay = retry_delay(self.retry_attempts);
+                    self.retry_attempts = self.retry_attempts.saturating_add(1);
+                    self.retry_pending = true;
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(delay).await;
+                        },
+                        |_| Message::RetryConnect,
+                    );
+                }
             }
             Message::Navigate(p) => self.page = p,
             Message::Connect => {
+                self.retry_requested = true;
+                self.retry_pending = false;
                 let ipc = self.ipc.clone();
                 return Task::perform(
                     async move {
@@ -373,6 +448,8 @@ impl UpnDesktopApp {
                 );
             }
             Message::Disconnect => {
+                self.retry_requested = false;
+                self.retry_pending = false;
                 let ipc = self.ipc.clone();
                 return Task::perform(
                     async move {
@@ -536,40 +613,46 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
-            Message::ToggleDnsCustom(v) => self.dns_mode_custom = v,
-            Message::DnsPv4(v) => self.dns_pv4 = v,
-            Message::DnsSv4(v) => self.dns_sv4 = v,
-            Message::DnsPv6(v) => self.dns_pv6 = v,
-            Message::DnsSv6(v) => self.dns_sv6 = v,
-            Message::SaveDns => {
-                let cfg = DnsConfig {
-                    mode: if self.dns_mode_custom {
-                        "custom"
-                    } else {
-                        "auto"
-                    }
-                    .into(),
-                    primary_v4: self.dns_pv4.clone(),
-                    secondary_v4: self.dns_sv4.clone(),
-                    primary_v6: self.dns_pv6.clone(),
-                    secondary_v6: self.dns_sv6.clone(),
-                };
-                let ipc = self.ipc.clone();
-                return Task::perform(
-                    async move {
-                        ipc.set_dns(&cfg)
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ActionResult,
-                );
+            Message::ToggleTray(v) => {
+                self.prefs.minimize_to_tray = v;
+                if let Err(err) = save_preferences(&self.prefs) {
+                    self.feedback = Some(format!("Could not save settings: {err}"));
+                }
             }
-            Message::ToggleStartup(v) => self.prefs.launch_at_startup = v,
-            Message::ToggleTray(v) => self.prefs.minimize_to_tray = v,
-            Message::ToggleReconnect(v) => self.prefs.auto_reconnect = v,
-            Message::ToggleStartMin(v) => self.prefs.start_minimized = v,
-            Message::ToggleKillSwitch(v) => self.prefs.kill_switch = v,
+            Message::ToggleReconnect(v) => {
+                self.prefs.auto_reconnect = v;
+                if !v {
+                    self.retry_pending = false;
+                }
+                if let Err(err) = save_preferences(&self.prefs) {
+                    self.feedback = Some(format!("Could not save settings: {err}"));
+                }
+            }
+            Message::RetryConnect => {
+                if self.retry_requested
+                    && self.prefs.auto_reconnect
+                    && self.status.state != upn_shared::ConnectionState::Connected
+                {
+                    let ipc = self.ipc.clone();
+                    return Task::perform(
+                        async move {
+                            ipc.connect(None)
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::RetryConnectResult,
+                    );
+                }
+                self.retry_pending = false;
+            }
+            Message::RetryConnectResult(result) => {
+                self.retry_pending = false;
+                if let Err(err) = result {
+                    self.feedback = Some(err);
+                }
+                return Task::done(Message::Tick);
+            }
             Message::ActionResult(res) => {
                 if let Err(err) = res {
                     self.feedback = Some(err);
@@ -618,37 +701,26 @@ impl UpnDesktopApp {
                 Message::CancelDelete,
             ),
             Page::Settings => ui::settings::view(
-                loc,
-                self.status.mode,
-                self.status.transport,
-                &self.status.dpi_vector,
-                &self.status.split_mode,
-                &self.split_selected_input,
-                &self.dns_state,
-                self.dns_mode_custom,
-                &self.dns_pv4,
-                &self.dns_sv4,
-                &self.dns_pv6,
-                &self.dns_sv6,
-                &self.prefs,
-                self.feedback.as_deref(),
-                Message::SelectMode,
-                Message::SelectTransport,
-                Message::SelectDPIVector,
-                Message::SelectSplitMode,
-                Message::SplitSelectedChanged,
-                Message::SaveSplit,
-                Message::ToggleDnsCustom,
-                Message::DnsPv4,
-                Message::DnsSv4,
-                Message::DnsPv6,
-                Message::DnsSv6,
-                Message::SaveDns,
-                Message::ToggleStartup,
-                Message::ToggleTray,
-                Message::ToggleReconnect,
-                Message::ToggleStartMin,
-                Message::ToggleKillSwitch,
+                ui::settings::SettingsView {
+                    loc,
+                    current_mode: self.status.mode,
+                    transport: self.status.transport,
+                    dpi_vector: &self.status.dpi_vector,
+                    split_mode: &self.status.split_mode,
+                    split_selected_input: &self.split_selected_input,
+                    prefs: &self.prefs,
+                    feedback: self.feedback.as_deref(),
+                },
+                ui::settings::SettingsCallbacks {
+                    on_select_mode: Box::new(Message::SelectMode),
+                    on_select_transport: Box::new(Message::SelectTransport),
+                    on_select_dpi: Box::new(Message::SelectDPIVector),
+                    on_select_split_mode: Box::new(Message::SelectSplitMode),
+                    on_split_input: Box::new(Message::SplitSelectedChanged),
+                    on_save_split: Message::SaveSplit,
+                    on_toggle_tray: Box::new(Message::ToggleTray),
+                    on_toggle_reconnect: Box::new(Message::ToggleReconnect),
+                },
             ),
         };
 

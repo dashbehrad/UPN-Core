@@ -7,91 +7,63 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0.1)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  prepare-release:
-    name: Prepare GitHub release
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-    steps:
-      - name: Ensure the release exists
-        id: meta
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$TAG" || ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
-            echo "Invalid release tag: '$TAG'" >&2
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --target "$GITHUB_SHA" \
-              --title "UPN Core $TAG" \
-              --notes "Release assets for **$TAG** are being built — downloads, checksums and full notes appear here automatically when the build finishes."
-          fi
-
   build-windows-exe:
     name: Build Windows Installer (UPN-Setup-x64.exe)
-    needs: prepare-release
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: "1.23"
           cache-dependency-path: core/go/go.sum
-
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
+        uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
       - name: Prepare Windows dist directory & app icon
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "packaging/windows/dist" | Out-Null
           python -m pip install --quiet pillow
           python -c "from PIL import Image; img = Image.open('assets/upn-logo.png'); sizes = [(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)]; img.save('assets/upn-logo.ico', format='ICO', sizes=sizes); img.save('packaging/windows/dist/upn-logo.ico', format='ICO', sizes=sizes)"
-
       - name: Build Go Core Daemon (upnd.exe)
         working-directory: core/go
         shell: pwsh
-        run: |
-          go build -ldflags="-s -w" -o "../../packaging/windows/dist/upnd.exe" ./cmd/upnd
-
+        run: go build -ldflags="-s -w" -o "../../packaging/windows/dist/upnd.exe" ./cmd/upnd
       - name: Build Rust Desktop & CLI (upn-desktop.exe, upn.exe)
         shell: pwsh
         run: |
           cargo build --release --package upn-desktop --package upn-terminal
           Copy-Item "target/release/upn-desktop.exe" "packaging/windows/dist/upn-desktop.exe" -Force
           Copy-Item "target/release/upn.exe" "packaging/windows/dist/upn.exe" -Force
-
-      - name: Download Wintun driver DLL
+      - name: Download and verify Wintun 0.14.1 DLL
         shell: pwsh
         run: |
-          $wintunZip = "$env:TEMP\wintun.zip"
-          $wintunDir = "$env:TEMP\wintun"
+          $wintunZip = "$env:TEMP\wintun-0.14.1.zip"
+          $wintunDir = "$env:TEMP\wintun-0.14.1"
+          $expectedSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
           Expand-Archive -Path $wintunZip -DestinationPath $wintunDir -Force
-          Copy-Item "$wintunDir\wintun\bin\amd64\wintun.dll" "packaging/windows/dist/wintun.dll" -Force
-
+          $dll = "$wintunDir\wintun\bin\amd64\wintun.dll"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 $dll).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "Wintun 0.14.1 DLL SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          Copy-Item $dll "packaging/windows/dist/wintun.dll" -Force
       - name: Build Windows Installer EXE (Inno Setup)
         shell: pwsh
         run: |
@@ -105,18 +77,15 @@ jobs:
             }
           }
           iscc "packaging/windows/upn.iss"
-
-      - name: Publish Windows Release Asset
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          generate_release_notes: false
-          files: |
-            packaging/windows/Output/UPN-Setup-x64.exe
+          name: release-windows
+          path: packaging/windows/Output/UPN-Setup-x64.exe
+          if-no-files-found: error
 
   build-linux:
     name: Build Native Linux (${{ matrix.arch }})
-    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -126,142 +95,173 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: "1.23"
           cache-dependency-path: core/go/go.sum
-
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
+        uses: Swatinem/rust-cache@bc2d2e71bd35c5549942babaa51a89c586b981d1 # v2.8.1
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libssl-dev
-
+          sudo apt-get install -y -qq pkg-config libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            libwayland-dev libudev-dev
       - name: Build upnd (Go Core)
         working-directory: core/go
-        run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -ldflags="-s -w" -o "../../upnd-linux-${{ matrix.arch }}" ./cmd/upnd
-
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -ldflags="-s -w" -o "../../upnd-linux-${{ matrix.arch }}" ./cmd/upnd
       - name: Build upn (Rust CLI/TUI)
         run: |
           cargo build --release --package upn-terminal
           cp target/release/upn "upn-linux-${{ matrix.arch }}"
-
       - name: Stage service unit and installer for release
         run: |
           cp server/service/upn-server.service upn-server.service
           cp server/installer/install.sh install.sh
-
-      - name: Publish Linux Release Assets
-        uses: softprops/action-gh-release@v2
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          generate_release_notes: false
-          files: |
+          name: release-linux-${{ matrix.arch }}
+          path: |
             upnd-linux-${{ matrix.arch }}
             upn-linux-${{ matrix.arch }}
             upn-server.service
             install.sh
+          if-no-files-found: error
 
   build-android-apk:
-    name: Build Android APK (UPN-Android-v1.0.0.apk)
-    needs: prepare-release
+    name: Build Android APK
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: "17"
-
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+      - name: Install Android 34 platform and build tools
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
       - name: Set up Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@16bf8bc8fe830fa669c3c9f914d3eb147c629707 # v4.0.1
         with:
           gradle-version: "8.7"
-
-      - name: Generate signing keystore
+      - name: Verify signing secret and prepare version
+        id: android-meta
+        env:
+          UPN_KEYSTORE_BASE64: ${{ secrets.UPN_KEYSTORE_BASE64 }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          keytool -genkeypair -v \
-            -keystore "$RUNNER_TEMP/upn-release.jks" \
-            -alias upn \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass upnandroid -keypass upnandroid \
-            -dname "CN=UPN Network, O=UPN, C=US"
-
-      - name: Build release APK
+          set -euo pipefail
+          if [[ -z "$UPN_KEYSTORE_BASE64" ]]; then
+            echo "Error: repository secret UPN_KEYSTORE_BASE64 is required to sign release APKs." >&2
+            exit 1
+          fi
+          VERSION_NAME="${RELEASE_TAG#v}"
+          if [[ -z "$VERSION_NAME" ]]; then
+            echo "Error: release tag must provide an Android version name." >&2
+            exit 1
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$((10000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
+      - name: Decode release signing keystore
+        env:
+          UPN_KEYSTORE_BASE64: ${{ secrets.UPN_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$UPN_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upn.jks"
+          chmod 600 "$RUNNER_TEMP/upn.jks"
+      - name: Build signed release APK
         working-directory: apps/android
         env:
-          UPN_KEYSTORE_PATH: ${{ runner.temp }}/upn-release.jks
-          UPN_KEYSTORE_PASSWORD: upnandroid
-          UPN_KEY_ALIAS: upn
-          UPN_KEY_PASSWORD: upnandroid
+          UPN_KEYSTORE_PATH: ${{ runner.temp }}/upn.jks
+          UPN_KEYSTORE_PASSWORD: ${{ secrets.UPN_KEYSTORE_PASSWORD }}
+          UPN_KEY_ALIAS: ${{ secrets.UPN_KEY_ALIAS }}
+          UPN_KEY_PASSWORD: ${{ secrets.UPN_KEY_PASSWORD }}
+          UPN_VERSION_CODE: ${{ steps.android-meta.outputs.version_code }}
+          UPN_VERSION_NAME: ${{ steps.android-meta.outputs.version_name }}
         run: gradle --no-daemon assembleRelease
-
-      - name: Prepare release asset
+      - name: Verify APK signature and stage release asset
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          VERSION_NAME: ${{ steps.android-meta.outputs.version_name }}
         run: |
-          VERSION=$(sed -n "s/.*versionName '\(.*\)'.*/\1/p" apps/android/app/build.gradle)
-          cp apps/android/app/build/outputs/apk/release/app-release.apk "UPN-Android-v${VERSION}.apk"
-
-      - name: Publish Android Release Asset
-        uses: softprops/action-gh-release@v2
+          set -euo pipefail
+          APK="apps/android/app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK"
+          cp "$APK" "UPN-Android-v${VERSION_NAME}.apk"
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          generate_release_notes: false
-          files: UPN-Android-v*.apk
+          name: release-android
+          path: UPN-Android-v*.apk
+          if-no-files-found: error
 
-  finalize-release:
-    name: Publish checksums & release notes
-    needs: [prepare-release, build-windows-exe, build-linux, build-android-apk]
+  release:
+    name: Publish GitHub release and checksums
+    needs: [build-windows-exe, build-linux, build-android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download release assets & publish checksums
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create release and publish assets
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          gh release download "$TAG" --repo "$REPO" --dir dist --clobber
-          rm -f dist/checksums.txt
-          (cd dist && sha256sum * > checksums.txt && cat checksums.txt)
-          gh release upload "$TAG" dist/checksums.txt --repo "$REPO" --clobber
-
+          if [[ -z "$TAG" || ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --target "$GITHUB_SHA" \
+              --title "UPN Core $TAG" \
+              --notes "Release assets for **$TAG** are being built — downloads, checksums and full notes appear here automatically when the build finishes."
+          fi
+          # checksums.txt provides integrity checks only; it is not cryptographically signed.
+          (cd dist && sha256sum * > checksums.txt)
+          gh release upload "$TAG" dist/* --repo "$REPO" --clobber
       - name: Generate changelog notes
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           if ! gh api "repos/$REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body > generated-notes.md; then
             : > generated-notes.md
           fi
-
       - name: Render and publish release body
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           python3 .github/scripts/build_release_notes.py \
@@ -270,8 +270,4 @@ jobs:
             --dist dist \
             --notes generated-notes.md \
             --out release-notes.md
-          cat release-notes.md
-          gh release edit "$TAG" \
-            --repo "$REPO" \
-            --title "UPN Core $TAG" \
-            --notes-file release-notes.md
+          gh release edit "$TAG" --repo "$REPO" --title "UPN Core $TAG" --notes-file release-notes.md

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -93,7 +94,14 @@ type CanonicalProfile struct {
 	RelayEndpoints    []string          `json:"relay_endpoints"`
 	RoutingPolicy     RoutingPolicy     `json:"routing_policy"`
 	ServerEndpoints   []string          `json:"server_endpoints"`
-	VPNAddresses      VPNAddresses      `json:"vpn_addresses"`
+	// ServerPin is the base64 (standard, padded) SHA-256 digest of the server
+	// certificate's DER SubjectPublicKeyInfo. Clients refuse to talk to a server
+	// whose certificate does not match this pin. It is optional in the schema so
+	// profiles issued before pinning existed still decode, but the transport
+	// fails closed when it is missing. Field order is alphabetical to match the
+	// Rust canonical serializer: server_endpoints < server_pin < vpn_addresses.
+	ServerPin    string       `json:"server_pin,omitempty"`
+	VPNAddresses VPNAddresses `json:"vpn_addresses"`
 }
 
 type Argon2Params struct {
@@ -136,11 +144,23 @@ func ensureNonNilSlices(p *CanonicalProfile) {
 	}
 }
 
+// marshalCanonical encodes JSON without HTML escaping so Go and serde_json
+// produce identical bytes for values containing '<', '>' or '&'.
+func marshalCanonical(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
 // CanonicalBytes produces deterministic compact JSON with metadata.fingerprint_sha256 cleared.
 func CanonicalBytes(p CanonicalProfile) ([]byte, error) {
 	ensureNonNilSlices(&p)
 	p.Metadata.FingerprintSHA256 = ""
-	return json.Marshal(p)
+	return marshalCanonical(p)
 }
 
 // ComputeFingerprint returns the lowercase 64-char SHA-256 hex digest of CanonicalBytes(p).
@@ -174,6 +194,12 @@ func ValidateProfile(p *CanonicalProfile) error {
 	}
 	if p.ExpiresAt > 0 && p.ExpiresAt < time.Now().Unix() {
 		return fmt.Errorf("%w: profile expired", ErrInvalidProfile)
+	}
+	if p.ServerPin != "" {
+		decoded, err := base64.StdEncoding.DecodeString(p.ServerPin)
+		if err != nil || len(decoded) != sha256.Size {
+			return fmt.Errorf("%w: server_pin must be base64 of a 32-byte SHA-256 digest", ErrInvalidProfile)
+		}
 	}
 	return nil
 }
@@ -226,7 +252,7 @@ func EncryptProfileWithParams(
 	ensureNonNilSlices(&p)
 	p.Metadata.FingerprintSHA256 = fp
 
-	plaintext, err := json.Marshal(p)
+	plaintext, err := marshalCanonical(p)
 	if err != nil {
 		return "", err
 	}

@@ -1,3 +1,5 @@
+# Historical plan — superseded by the 1.0.1 implementation; deferred items below describe the state when this plan was written, not current product behavior.
+
 # Prioritized Fix Plan
 
 Order chosen to protect the working connection first, then close high-severity holes, then implement mandatory Android DNS.

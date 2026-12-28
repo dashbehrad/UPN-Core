@@ -28,16 +28,19 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
-import java.net.URLConnection;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -117,6 +120,8 @@ public class UpnVpnService extends VpnService {
     private final Random dnsRandom = new Random();
     private Socket socket;
     private volatile Socket tlsSocket;
+    private volatile HttpURLConnection publicIpConnection;
+    private volatile Thread publicIpThread;
     private ParcelFileDescriptor tunPfd;
 
     private static final class Endpoint {
@@ -193,13 +198,18 @@ public class UpnVpnService extends VpnService {
         }
 
         final String selectedTransport = new TransportPrefs(this).get();
-        // WSS carries an encrypted outer TLS stream, so TCP urgent-byte DPI
-        // splitting is unnecessary and only applies to plain TCP transport.
-        dpiVector = TransportPrefs.WSS.equals(selectedTransport) ? DpiOob.OFF : new DpiPrefs(this).get();
+        // Both transports now use TLS; urgent-byte DPI splitting must not alter TLS record framing.
+        dpiVector = DpiOob.OFF;
         firstTxLogged = false;
         firstRxLogged = false;
         ipv6FastFailLogged = false;
         noTrafficGuardDone = false;
+        rxBytes = 0;
+        txBytes = 0;
+        tunPacketsRead = 0;
+        socketBytesWritten = 0;
+        socketBytesRead = 0;
+        tunPacketsWritten = 0;
         TunnelState.update(s -> {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
@@ -214,6 +224,10 @@ public class UpnVpnService extends VpnService {
             s.rttMs = -1;
             s.rxBytes = 0;
             s.txBytes = 0;
+            s.tunPacketsRead = 0;
+            s.socketBytesWritten = 0;
+            s.socketBytesRead = 0;
+            s.tunPacketsWritten = 0;
             s.rxSpeed = 0;
             s.txSpeed = 0;
             s.connectedAt = 0;
@@ -223,16 +237,48 @@ public class UpnVpnService extends VpnService {
         thread.start();
     }
 
-    private Socket wrapTls(Socket raw, String host, int port) throws IOException {
+    private Socket wrapTls(Socket raw, String host, int port, String pin) throws IOException {
+        if (pin == null || pin.trim().isEmpty()) {
+            throw new IOException("This profile has no server key pin. Re-export the profile from the server with `upn server add-client`.");
+        }
+        final byte[] expectedPin;
+        try {
+            expectedPin = android.util.Base64.decode(pin.trim(), android.util.Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("This profile has an invalid server key pin. Re-export the profile from the server with `upn server add-client`.", e);
+        }
+        if (expectedPin.length != 32) {
+            throw new IOException("This profile has an invalid server key pin. Re-export the profile from the server with `upn server add-client`.");
+        }
         try {
             SSLContext ctx = SSLContext.getInstance("TLS");
             ctx.init(null, new TrustManager[]{new X509TrustManager() {
                 @Override
-                public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    throw new CertificateException("Client authentication is not used by the UPN server.");
                 }
 
                 @Override
-                public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    if (chain == null || chain.length == 0 || chain[0] == null) {
+                        throw new CertificateException("Server presented no certificate.");
+                    }
+                    for (X509Certificate certificate : chain) {
+                        if (certificate == null) {
+                            throw new CertificateException("Server presented an invalid certificate chain.");
+                        }
+                        certificate.checkValidity();
+                    }
+                    X509Certificate leaf = chain[0];
+                    final byte[] actualPin;
+                    try {
+                        actualPin = MessageDigest.getInstance("SHA-256").digest(leaf.getPublicKey().getEncoded());
+                    } catch (GeneralSecurityException e) {
+                        throw new CertificateException("Could not calculate the server key pin.", e);
+                    }
+                    if (!MessageDigest.isEqual(expectedPin, actualPin)) {
+                        throw new CertificateException("Server key pin mismatch — possible man-in-the-middle or the server was reinstalled.");
+                    }
                 }
 
                 @Override
@@ -244,6 +290,7 @@ public class UpnVpnService extends VpnService {
             ssl.setUseClientMode(true);
             try {
                 SSLParameters params = ssl.getSSLParameters();
+                // The server uses a self-signed certificate and may be pinned to an IP; identity comes from the pin, not the hostname.
                 params.setEndpointIdentificationAlgorithm(null);
                 ssl.setSSLParameters(params);
             } catch (Exception ignored) {
@@ -321,7 +368,7 @@ public class UpnVpnService extends VpnService {
                 }
                 boolean useToken = useTokenDefault;
                 reply = null;
-                for (int attempt = 0; attempt < 2; attempt++) {
+                for (int attempt = 0; attempt < 1; attempt++) {
                     sock = new Socket();
                     tlsSock = null;
                     synchronized (lock) {
@@ -350,16 +397,17 @@ public class UpnVpnService extends VpnService {
                             rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
                         }
                         sock.setSoTimeout(10000);
+                        tlsSock = wrapTls(sock, endpoint.host, endpoint.port, profile.serverPin);
+                        tlsSocket = tlsSock;
+                        tlsSock.setSoTimeout(10000);
                         if (wssMode) {
-                            tlsSock = wrapTls(sock, endpoint.host, endpoint.port);
-                            tlsSocket = tlsSock;
-                            tlsSock.setSoTimeout(10000);
                             WebSocketStream ws = WebSocketStream.connect(tlsSock, endpoint.host, endpoint.port, "/upn");
                             netIn = ws.getInputStream();
                             netOut = ws.getOutputStream();
                         } else {
-                            netIn = sock.getInputStream();
-                            netOut = sock.getOutputStream();
+                            // Direct UPN2 transport also runs over the authenticated TLS stream, never plaintext TCP.
+                            netIn = tlsSock.getInputStream();
+                            netOut = tlsSock.getOutputStream();
                         }
 
                         StringBuilder header = new StringBuilder("UPN2 ")
@@ -397,23 +445,6 @@ public class UpnVpnService extends VpnService {
                         netOut = null;
                         reply = null;
                         break;
-                    }
-                    if (reply.startsWith("ERR invalid_header") && useToken) {
-                        // Transitional compatibility with servers predating token binding.
-                        useToken = false;
-                        synchronized (lock) {
-                            if (socket == sock) {
-                                socket = null;
-                            }
-                        }
-                        closeQuietly(tlsSock);
-                        tlsSock = null;
-                        tlsSocket = null;
-                        closeQuietly(sock);
-                        sock = null;
-                        netIn = null;
-                        netOut = null;
-                        continue;
                     }
                     break;
                 }
@@ -517,7 +548,7 @@ public class UpnVpnService extends VpnService {
             final long connectedAt = System.currentTimeMillis();
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.CONNECTED;
-                s.message = "";
+                s.message = "Handshake OK — checking data path…";
                 s.profileName = profile.name;
                 s.vpnIp = vpnIp;
                 s.publicIp = "";
@@ -528,6 +559,10 @@ public class UpnVpnService extends VpnService {
                 s.rttMs = finalRttMs;
                 s.rxBytes = 0;
                 s.txBytes = 0;
+                s.tunPacketsRead = 0;
+                s.socketBytesWritten = 0;
+                s.socketBytesRead = 0;
+                s.tunPacketsWritten = 0;
                 s.rxSpeed = 0;
                 s.txSpeed = 0;
                 s.connectedAt = connectedAt;
@@ -611,9 +646,10 @@ public class UpnVpnService extends VpnService {
         if (SplitPrefs.MODE_SELECTED.equals(mode)) {
             java.util.Set<String> selected = prefs.getSelectedPackages();
             boolean bypassSelected = prefs.isBypassSelected();
-            if (bypassSelected || selected.isEmpty()) {
+            // In selected-only mode include UPN itself so its HTTPS data-path check uses the tunnel.
+            if (!bypassSelected && !selected.isEmpty()) {
                 try {
-                    builder.addDisallowedApplication(selfPkg);
+                    builder.addAllowedApplication(selfPkg);
                 } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
                 }
             }
@@ -634,10 +670,6 @@ public class UpnVpnService extends VpnService {
                 Log.i(TAG, "Split tunneling: selected mode with no installed apps selected; all apps will be tunneled");
             }
             return;
-        }
-        try {
-            builder.addDisallowedApplication(selfPkg);
-        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
         }
         if (SplitPrefs.MODE_SMART.equals(mode)) {
             for (String pkg : IranianApps.PACKAGES) {
@@ -703,11 +735,13 @@ public class UpnVpnService extends VpnService {
                     } catch (EOFException eof) {
                         break;
                     }
+                    socketBytesRead += 2;
                     if (len < 20) {
                         throw new IOException("server sent an invalid packet frame");
                     }
                     byte[] packet = new byte[len];
                     din.readFully(packet);
+                    socketBytesRead += len;
                     if (((packet[0] >> 4) & 0x0f) != 4) {
                         continue;
                     }
@@ -724,6 +758,7 @@ public class UpnVpnService extends VpnService {
                         }
                         throw e;
                     }
+                    tunPacketsWritten++;
                     if (!firstRxLogged) {
                         firstRxLogged = true;
                         Log.i(TAG, "First packet received from server (" + len + " bytes)");
@@ -765,6 +800,10 @@ public class UpnVpnService extends VpnService {
                 }
                 final long rx = rxBytes;
                 final long tx = txBytes;
+                final long packetsRead = tunPacketsRead;
+                final long socketWritten = socketBytesWritten;
+                final long socketRead = socketBytesRead;
+                final long packetsWritten = tunPacketsWritten;
                 final long rxSpeed = Math.max(0, rx - lastRx);
                 final long txSpeed = Math.max(0, tx - lastTx);
                 lastRx = rx;
@@ -788,19 +827,97 @@ public class UpnVpnService extends VpnService {
                     }
                     s.rxBytes = rx;
                     s.txBytes = tx;
+                    s.tunPacketsRead = packetsRead;
+                    s.socketBytesWritten = socketWritten;
+                    s.socketBytesRead = socketRead;
+                    s.tunPacketsWritten = packetsWritten;
                     s.rxSpeed = rxSpeed;
                     s.txSpeed = txSpeed;
                 });
+                if (System.currentTimeMillis() / 1000L % 5L == 0L) {
+                    Log.i("upn-stats", "tun_packets_read=" + packetsRead
+                            + " socket_bytes_written=" + socketWritten
+                            + " socket_bytes_read=" + socketRead
+                            + " tun_packets_written=" + packetsWritten);
+                }
             }
         }, "upn-sampler");
         sampler.start();
     }
 
     private void startPublicIpLookup(final long gen) {
-        // Because the UPN app itself is excluded from the VPN (addDisallowedApplication)
-        // to prevent any routing loop on the tunnel socket, direct HTTP requests
-        // from this process would show the physical IP rather than the exit IP.
-        // Skip the in-app lookup in that case so we never display a misleading IP.
+        Thread worker = new Thread(() -> {
+            HttpURLConnection connection = null;
+            InputStream in = null;
+            try {
+                if (!isTunnelGenerationActive(gen)) {
+                    return;
+                }
+                // App traffic now follows the VPN; only the tunnel transport socket is protected to the underlying network.
+                connection = (HttpURLConnection) new URL("https://api.ipify.org").openConnection(Proxy.NO_PROXY);
+                connection.setConnectTimeout(8000);
+                connection.setReadTimeout(8000);
+                connection.setRequestProperty("User-Agent", "UPN-Android/1.0.1");
+                publicIpConnection = connection;
+                if (!isTunnelGenerationActive(gen)) {
+                    connection.disconnect();
+                    return;
+                }
+                int responseCode = connection.getResponseCode();
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    throw new IOException("HTTP " + responseCode);
+                }
+                in = connection.getInputStream();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[64];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (out.size() + n > 64) {
+                        throw new IOException("IP response was too long");
+                    }
+                    out.write(buf, 0, n);
+                }
+                String ip = new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+                if (ip.isEmpty()) {
+                    throw new IOException("empty IP response");
+                }
+                if (isTunnelGenerationActive(gen)) {
+                    TunnelState.update(s -> {
+                        if (s.status == TunnelState.Status.CONNECTED) {
+                            s.publicIp = ip;
+                            s.message = "Handshake OK — data path verified";
+                        }
+                    });
+                }
+            } catch (Exception e) {
+                if (isTunnelGenerationActive(gen)) {
+                    final String reason = safeMessage(e);
+                    TunnelState.update(s -> {
+                        if (s.status == TunnelState.Status.CONNECTED) {
+                            s.publicIp = "";
+                            s.message = "Handshake OK — data path not verified (" + reason + ")";
+                        }
+                    });
+                }
+            } finally {
+                closeQuietly(in);
+                if (connection != null) {
+                    connection.disconnect();
+                }
+                if (publicIpConnection == connection) {
+                    publicIpConnection = null;
+                }
+                if (publicIpThread == Thread.currentThread()) {
+                    publicIpThread = null;
+                }
+            }
+        }, "upn-public-ip");
+        publicIpThread = worker;
+        worker.start();
+    }
+
+    private boolean isTunnelGenerationActive(long gen) {
+        return active && !stopping && gen == generation;
     }
 
 
@@ -846,6 +963,9 @@ public class UpnVpnService extends VpnService {
                             continue;
                         }
                         throw e;
+                    }
+                    if (n > 0) {
+                        tunPacketsRead++;
                     }
                     int ipVersion = (buf[0] >> 4) & 0x0f;
                     if (ipVersion == 6) {
@@ -901,6 +1021,7 @@ public class UpnVpnService extends VpnService {
                             out.flush();
                         }
                     }
+                    socketBytesWritten += n + 2;
                     if (!firstTxLogged) {
                         firstTxLogged = true;
                         Log.i(TAG, "First IPv4 packet sent through tunnel (" + n + " bytes)");
@@ -1267,6 +1388,10 @@ public class UpnVpnService extends VpnService {
 
     private volatile long rxBytes = 0;
     private volatile long txBytes = 0;
+    private volatile long tunPacketsRead = 0;
+    private volatile long socketBytesWritten = 0;
+    private volatile long socketBytesRead = 0;
+    private volatile long tunPacketsWritten = 0;
 
     private void rxBytesAdd(int n) {
         rxBytes += n;
@@ -1338,6 +1463,7 @@ public class UpnVpnService extends VpnService {
     }
 
     private void closeTunnelResources() {
+        cancelPublicIpLookup();
         ParcelFileDescriptor pfd;
         Socket sock;
         synchronized (lock) {
@@ -1354,6 +1480,19 @@ public class UpnVpnService extends VpnService {
         tlsSocket = null;
         closeQuietly(tls);
         closeQuietly(sock);
+    }
+
+    private void cancelPublicIpLookup() {
+        Thread worker = publicIpThread;
+        publicIpThread = null;
+        if (worker != null) {
+            worker.interrupt();
+        }
+        HttpURLConnection connection = publicIpConnection;
+        publicIpConnection = null;
+        if (connection != null) {
+            connection.disconnect();
+        }
     }
 
     @Override
@@ -1483,7 +1622,7 @@ public class UpnVpnService extends VpnService {
             return "Server has no free VPN addresses right now. Try again later.";
         }
         if ("invalid_header".equals(code)) {
-            return "Server rejected the tunnel request. Update upnd on your server and try again.";
+            return "Server rejected the authenticated tunnel header. Legacy tokenless retry is disabled; update the server and re-export the profile.";
         }
         return "Server rejected the connection: " + code;
     }
@@ -1504,36 +1643,6 @@ public class UpnVpnService extends VpnService {
             return e.getClass().getSimpleName();
         }
         return message;
-    }
-
-    private static String fetchPublicIp() {
-        InputStream in = null;
-        try {
-            URLConnection conn = new URL("https://api.ipify.org").openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            conn.setRequestProperty("User-Agent", "UPN-Android/1.0.0");
-            in = conn.getInputStream();
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[64];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                if (out.size() > 64) {
-                    break;
-                }
-            }
-            String ip = new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
-            if (ip.isEmpty() || ip.length() > 64) {
-                return null;
-            }
-            return ip;
-        } catch (Exception e) {
-            Log.d(TAG, "public IP lookup failed: " + e.getMessage());
-            return null;
-        } finally {
-            closeQuietly(in);
-        }
     }
 
     private PendingIntent configureIntent() {
