@@ -92,6 +92,7 @@ public class UpnVpnService extends VpnService {
     private volatile boolean firstTxLogged = false;
     private volatile boolean firstRxLogged = false;
     private volatile boolean ipv6FastFailLogged = false;
+    private volatile boolean noTrafficGuardDone = false;
     private final Random dnsRandom = new Random();
     private Socket socket;
     private ParcelFileDescriptor tunPfd;
@@ -171,6 +172,7 @@ public class UpnVpnService extends VpnService {
         firstTxLogged = false;
         firstRxLogged = false;
         ipv6FastFailLogged = false;
+        noTrafficGuardDone = false;
         TunnelState.update(s -> {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
@@ -410,6 +412,7 @@ public class UpnVpnService extends VpnService {
             builder.addDnsServer(server);
         }
         applySplitTunnel(builder);
+        builder.setMetered(false);
         builder.setBlocking(false);
         builder.setConfigureIntent(configureIntent());
         return builder.establish();
@@ -561,6 +564,19 @@ public class UpnVpnService extends VpnService {
                 final long txSpeed = Math.max(0, tx - lastTx);
                 lastRx = rx;
                 lastTx = tx;
+                TunnelState.Snapshot snap = TunnelState.get();
+                if (!noTrafficGuardDone
+                        && snap.status == TunnelState.Status.CONNECTED
+                        && snap.connectedAt > 0
+                        && tx > 0
+                        && rx == 0
+                        && System.currentTimeMillis() - snap.connectedAt > 10_000L) {
+                    noTrafficGuardDone = true;
+                    Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; failing tunnel");
+                    failTunnel("Connected, but the server is not returning any traffic. "
+                            + "Update the server daemon (upnd) to the latest release and restart upn-server, then reconnect.");
+                    return;
+                }
                 TunnelState.update(s -> {
                     if (s.status != TunnelState.Status.CONNECTED) {
                         return;
