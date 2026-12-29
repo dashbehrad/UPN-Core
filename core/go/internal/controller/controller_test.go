@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"errors"
 	"math/big"
 	"net"
 	"strings"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/transport"
-	"github.com/upn-network/upn/core/go/tunnel"
 )
 
 const ctrlTestToken = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff"
@@ -329,15 +327,41 @@ func TestDisconnectDuringConnectIsSafe(t *testing.T) {
 	}
 }
 
-func TestTUNModeIsRejectedInsteadOfSimulated(t *testing.T) {
+// TUN mode is implemented for upn://v2 WebRTC profiles only (M4). A legacy
+// UPN1 profile in TUN mode must fail with a clear data-plane error and must
+// never leave an adapter behind; a v2 profile in TUN mode is covered by
+// webrtc_tun_test.go.
+func TestTUNModeWithLegacyProfileFailsClearly(t *testing.T) {
 	srv := startFakeUpn1(t, ctrlTestToken)
 	c := newTestController(t, srv.ln.Addr().String(), ctrlTestToken, srv.pin)
-	err := c.SetMode(ModeTUN)
-	if !errors.Is(err, tunnel.ErrNotImplemented) {
-		t.Fatalf("SetMode(TUN) error = %v, want ErrNotImplemented", err)
+	if err := c.SetMode(ModeTUN); err != nil {
+		t.Fatalf("SetMode(TUN) error = %v, want nil", err)
 	}
-	if c.Mode() != ModeSystemProxy {
-		t.Fatalf("mode changed to %s despite rejection", c.Mode())
+	if c.Mode() != ModeTUN {
+		t.Fatalf("mode = %s, want tun", c.Mode())
+	}
+	if err := c.Connect(""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	st := waitForState(t, c, StateError)
+	if st.Stage != StageDataPlaneFailed {
+		t.Fatalf("stage = %q, want %q", st.Stage, StageDataPlaneFailed)
+	}
+	if !strings.Contains(st.LastError, "upn://v2") {
+		t.Fatalf("last_error = %q, want it to point at upn://v2 profiles", st.LastError)
+	}
+	if c.TUN().Status().Active {
+		t.Fatal("legacy TUN attempt must not activate a TUN adapter")
+	}
+	if st.SessionVerified {
+		t.Fatal("session_verified must be false after a failed TUN attempt")
+	}
+	// Switching back to System Proxy mode works without a restart.
+	if err := c.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if err := c.SetMode(ModeSystemProxy); err != nil {
+		t.Fatalf("SetMode(SystemProxy) error = %v", err)
 	}
 }
 

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,10 +20,22 @@ pub const SERVER_CONFIG_PATH: &str = "/etc/upn/server.json";
 pub const CLIENTS_DB_PATH: &str = "/etc/upn/clients.json";
 pub const FIREWALL_LOG_PATH: &str = "/etc/upn/firewall-changes.json";
 pub const SERVER_PIN_PATH: &str = "/etc/upn/certs/server.pin";
+/// Pinned DTLS certificate fingerprint of the WebRTC listener, written by upnd
+/// next to the DTLS certificate (same value every `upn://v2` profile pins).
+pub const WEBRTC_PIN_PATH: &str = "/etc/upn/certs/webrtc.pin";
+/// Hex Ed25519 public key that signs `upn://v2` profiles (server identity).
+pub const WEBRTC_IDENTITY_PUB_PATH: &str = "/etc/upn/certs/identity_ed25519.pub";
 pub const SERVER_STATE_DIR: &str = "/etc/upn";
 const SERVER_CERTS_SUBDIR: &str = "certs";
 pub const DEFAULT_TUNNEL_SUBNET: &str = "10.88.0.0/24";
 pub const DEFAULT_TUNNEL_IPV6_PREFIX: &str = "fd88::";
+/// Default UDP port of the WebRTC Direct listener (not 443, so it is not
+/// mistaken for HTTPS and does not collide with a web server).
+pub const DEFAULT_WEBRTC_PORT: u16 = 3478;
+/// Default alternate WebRTC UDP port, offered when the main one is blocked.
+pub const DEFAULT_WEBRTC_ALT_PORT: u16 = 3479;
+/// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1150.
+pub const DEFAULT_WEBRTC_MTU: u16 = 1100;
 /// System account that owns the server state and runs the systemd unit
 /// (`User=upn`, `Group=upn`).
 pub const SERVICE_GROUP: &str = "upn";
@@ -167,21 +179,45 @@ pub struct ServerConfig {
     pub public_endpoint: String,
     pub network_interface: String,
     pub role: String,
+    #[serde(default)]
     pub transports: Vec<String>,
+    #[serde(default)]
     pub quic_port: Option<u16>,
+    #[serde(default)]
     pub tcp_tls_port: Option<u16>,
+    #[serde(default)]
     pub ws_port: Option<u16>,
+    #[serde(default)]
     pub relay_port: Option<u16>,
+    /// WebRTC Direct UDP listener. `None` keeps a legacy (v1) server config
+    /// working: the Go daemon only starts the WebRTC listener when set.
+    #[serde(default)]
+    pub webrtc_port: Option<u16>,
+    /// Additional WebRTC UDP ports the listener binds (alternates).
+    #[serde(default)]
+    pub webrtc_alt_ports: Vec<u16>,
+    #[serde(default)]
+    pub webrtc_dtls_cert_path: String,
+    #[serde(default)]
+    pub webrtc_dtls_key_path: String,
+    #[serde(default)]
     pub domain: String,
+    #[serde(default)]
     pub tls_cert_path: String,
+    #[serde(default)]
     pub tls_key_path: String,
     pub ipv4_subnet: String,
+    #[serde(default)]
     pub ipv6_subnet: String,
+    #[serde(default)]
     pub dns_resolvers: Vec<String>,
     pub mtu: u16,
     pub max_peers: u32,
+    #[serde(default)]
     pub exit_node_enabled: bool,
+    #[serde(default)]
     pub admin_identity: String,
+    #[serde(default)]
     pub server_peer_id: String,
 }
 
@@ -194,6 +230,11 @@ pub struct ClientRecord {
     /// requires the client to present the matching token in its tunnel header.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_token_sha256: String,
+    /// Hex of the WebRTC credential key derived from the auth token; the
+    /// WebRTC listener derives the client's ICE ufrags from it. Empty for
+    /// legacy records, which cannot use WebRTC.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential_key: String,
     pub ipv4_cidr: String,
     pub ipv6_cidr: String,
     pub issued_at: i64,
@@ -225,6 +266,26 @@ pub fn validate_ubuntu_or_debian(os_release_content: &str) -> Result<(String, St
 
 pub fn check_port_available(port: u16) -> bool {
     TcpListener::bind(("0.0.0.0", port)).is_ok()
+}
+
+/// UDP bind check for the WebRTC listener ports.
+pub fn check_udp_port_available(port: u16) -> bool {
+    UdpSocket::bind(("0.0.0.0", port)).is_ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProto {
+    Tcp,
+    Udp,
+}
+
+impl PortProto {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            PortProto::Tcp => "tcp",
+            PortProto::Udp => "udp",
+        }
+    }
 }
 
 fn prompt(label: &str, default: Option<&str>) -> io::Result<String> {
@@ -301,7 +362,7 @@ fn detect_public_ip() -> Option<String> {
     None
 }
 
-fn prompt_port(label: &str, default_port: u16, used: &[u16]) -> io::Result<u16> {
+fn prompt_port(label: &str, default_port: u16, used: &[u16], proto: PortProto) -> io::Result<u16> {
     loop {
         let raw = prompt(label, Some(&default_port.to_string()))?;
         let Ok(p) = raw.parse::<u16>() else {
@@ -316,11 +377,50 @@ fn prompt_port(label: &str, default_port: u16, used: &[u16]) -> io::Result<u16> 
             println!("Port {p} is already assigned to another UPN listener.");
             continue;
         }
-        if !check_port_available(p) {
-            println!("Port {p} is already in use on this host.");
+        let free = match proto {
+            PortProto::Tcp => check_port_available(p),
+            PortProto::Udp => check_udp_port_available(p),
+        };
+        if !free {
+            println!(
+                "{} port {p} is already in use on this host.",
+                proto.suffix().to_uppercase()
+            );
             continue;
         }
         return Ok(p);
+    }
+}
+
+/// Prompt for an optional UDP port (the WebRTC alternate port). An empty
+/// answer, `none`, `-` or `0` skips it.
+fn prompt_optional_udp_port(
+    label: &str,
+    default_port: u16,
+    used: &[u16],
+) -> io::Result<Option<u16>> {
+    loop {
+        let raw = prompt(label, Some(&default_port.to_string()))?;
+        let lowered = raw.trim().to_lowercase();
+        if lowered.is_empty() || lowered == "none" || lowered == "-" || lowered == "0" {
+            return Ok(None);
+        }
+        let Ok(p) = raw.parse::<u16>() else {
+            println!("Invalid port number (or 'none' to skip).");
+            continue;
+        };
+        if p == 0 {
+            return Ok(None);
+        }
+        if used.contains(&p) {
+            println!("Port {p} is already assigned to another UPN listener.");
+            continue;
+        }
+        if !check_udp_port_available(p) {
+            println!("UDP port {p} is already in use on this host.");
+            continue;
+        }
+        return Ok(Some(p));
     }
 }
 
@@ -353,18 +453,34 @@ pub fn run_install_wizard() -> Result<(), String> {
         return Err("Public IP or domain is required.".into());
     }
 
+    // The M4 server is WebRTC-only: one UDP listener (plus an optional
+    // alternate UDP port for networks that block the first one). Legacy
+    // WSS/TCP listeners stay available for existing configs but are not
+    // written to new server.json files.
     let mut used_ports = Vec::new();
-    let wss_p =
-        prompt_port("WSS (TLS WebSocket) port", 443, &used_ports).map_err(|e| e.to_string())?;
-    used_ports.push(wss_p);
-    let tcp_p =
-        prompt_port("TCP/TLS fallback port", 8443, &used_ports).map_err(|e| e.to_string())?;
-    used_ports.push(tcp_p);
+    let webrtc_p = prompt_port(
+        "WebRTC UDP port",
+        DEFAULT_WEBRTC_PORT,
+        &used_ports,
+        PortProto::Udp,
+    )
+    .map_err(|e| e.to_string())?;
+    used_ports.push(webrtc_p);
+    let webrtc_alt = prompt_optional_udp_port(
+        "WebRTC alternate UDP port ('none' to skip)",
+        DEFAULT_WEBRTC_ALT_PORT,
+        &used_ports,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(p) = webrtc_alt {
+        used_ports.push(p);
+    }
+    let udp_ports = used_ports.clone();
 
     // Step 2/3: Firewall & Systemd Service
     println!(
-        "\nStep 2/3 - Configuring firewall (ports {:?}) and systemd service...",
-        used_ports
+        "\nStep 2/3 - Configuring firewall (UDP ports {:?}) and systemd service...",
+        udp_ports
     );
     if !prompt("Apply firewall rules and start service? (y/n)", Some("y"))
         .map_err(|e| e.to_string())?
@@ -380,18 +496,22 @@ pub fn run_install_wizard() -> Result<(), String> {
         public_endpoint: public_endpoint.clone(),
         network_interface: detect_default_interface(),
         role: "gateway".to_string(),
-        transports: vec!["wss".into(), "tcp_tls".into()],
+        transports: vec!["webrtc-direct".into()],
         quic_port: None,
-        tcp_tls_port: Some(tcp_p),
-        ws_port: Some(wss_p),
+        tcp_tls_port: None,
+        ws_port: None,
         relay_port: None,
+        webrtc_port: Some(webrtc_p),
+        webrtc_alt_ports: webrtc_alt.into_iter().collect(),
+        webrtc_dtls_cert_path: "/etc/upn/certs/webrtc_dtls_cert.pem".to_string(),
+        webrtc_dtls_key_path: "/etc/upn/certs/webrtc_dtls_key.pem".to_string(),
         domain: public_endpoint,
         tls_cert_path: "/etc/upn/certs/fullchain.pem".to_string(),
         tls_key_path: "/etc/upn/certs/privkey.pem".to_string(),
         ipv4_subnet: DEFAULT_TUNNEL_SUBNET.to_string(),
         ipv6_subnet: format!("{DEFAULT_TUNNEL_IPV6_PREFIX}/64"),
         dns_resolvers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
-        mtu: 1380,
+        mtu: DEFAULT_WEBRTC_MTU,
         max_peers: 250,
         exit_node_enabled: true,
         admin_identity: "admin".to_string(),
@@ -402,15 +522,19 @@ pub fn run_install_wizard() -> Result<(), String> {
     restrict_to_root_and_upn_group(Path::new(SERVER_CONFIG_PATH), 0o640);
     let backend = detect_firewall_backend();
     if let Some(backend) = backend {
-        let applied = apply_firewall(&backend, &used_ports);
+        let applied = apply_firewall(&backend, &[], &udp_ports);
         if !applied {
             println!(
-                "WARNING: Some firewall rules could not be applied. Manually open TCP ports: {:?}",
-                used_ports
+                "WARNING: Some firewall rules could not be applied. Manually open UDP ports: {:?}",
+                udp_ports
             );
         }
-        let record =
-            serde_json::json!({"backend": backend, "ports": used_ports, "applied": applied});
+        let record = serde_json::json!({
+            "backend": backend,
+            "ports": Vec::<u16>::new(),
+            "udp_ports": udp_ports,
+            "applied": applied
+        });
         fs::write(
             FIREWALL_LOG_PATH,
             serde_json::to_vec_pretty(&record).unwrap(),
@@ -418,12 +542,18 @@ pub fn run_install_wizard() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     } else {
         println!(
-            "WARNING: No supported firewall backend found. Manually open TCP ports: {:?}",
-            used_ports
+            "WARNING: No supported firewall backend found. Manually open UDP ports: {:?}",
+            udp_ports
         );
         fs::write(
             FIREWALL_LOG_PATH,
-            serde_json::json!({"backend":"none","ports":used_ports,"applied":false}).to_string(),
+            serde_json::json!({
+                "backend": "none",
+                "ports": Vec::<u16>::new(),
+                "udp_ports": udp_ports,
+                "applied": false
+            })
+            .to_string(),
         )
         .map_err(|e| e.to_string())?;
     }
@@ -445,6 +575,9 @@ pub fn run_install_wizard() -> Result<(), String> {
     restrict_to_root_and_upn_group(Path::new(SERVER_PIN_PATH), 0o640);
     println!("Server certificate pin: {server_pin}");
     println!("Verify this pin matches the one shown on every client device before connecting.");
+    if let Ok(webrtc_pin) = obtain_webrtc_pin() {
+        println!("Server DTLS fingerprint (pinned by upn://v2 profiles): {webrtc_pin}");
+    }
 
     // Step 3/3: Initial Client Profile
     println!("\nStep 3/3 - Generating initial client configuration...");
@@ -485,7 +618,94 @@ pub fn save_clients(clients: &[ClientRecord]) -> Result<(), String> {
     Ok(())
 }
 
+/// Create a client and return the profile URI to hand to the device.
+///
+/// A server config with `webrtc_port` gets a signed `upn://v2` profile from
+/// the Go core (`upnd -server-config ... -add-client <name>`), which owns the
+/// v2 format, the Ed25519 signature, the DTLS fingerprint and the WebRTC
+/// credential key. A legacy config without `webrtc_port` keeps the old
+/// `upn://v1` path so existing servers keep working until the legacy
+/// transports are removed (M8).
 pub fn create_and_register_client(
+    cfg: &ServerConfig,
+    name: &str,
+    password: &str,
+) -> Result<String, String> {
+    if uses_webrtc_enrollment(cfg) {
+        create_webrtc_v2_client(name, password)
+    } else {
+        create_legacy_v1_client(cfg, name, password)
+    }
+}
+
+/// True when this server config has a WebRTC UDP listener, so new clients are
+/// enrolled as signed `upn://v2` profiles by the Go core.
+pub fn uses_webrtc_enrollment(cfg: &ServerConfig) -> bool {
+    cfg.webrtc_port.is_some_and(|p| p > 0)
+}
+
+/// Locate the upnd binary that matches this CLI: a sibling of the running
+/// executable first (tarball layout), then the installed path, then PATH.
+fn find_upnd_binary() -> String {
+    let exe_name = if cfg!(windows) { "upnd.exe" } else { "upnd" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return sibling.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let installed = Path::new("/usr/local/bin").join(exe_name);
+    if installed.is_file() {
+        return installed.to_string_lossy().into_owned();
+    }
+    exe_name.to_string()
+}
+
+/// Enroll one client through the Go core. upnd appends the record (with its
+/// `credential_key`) to clients.json and prints the encrypted `upn://v2` URI
+/// on stdout; diagnostics go to stderr.
+fn create_webrtc_v2_client(name: &str, password: &str) -> Result<String, String> {
+    if password.is_empty() {
+        return Err("a profile password is required to encrypt the upn://v2 profile".into());
+    }
+    let upnd = find_upnd_binary();
+    let output = Command::new(&upnd)
+        .args(["-server-config", SERVER_CONFIG_PATH, "-add-client", name])
+        // The password goes through the environment, not argv, so it is not
+        // visible in the process list.
+        .env("UPN_PROFILE_PASSWORD", password)
+        .output()
+        .map_err(|e| format!("could not run {upnd} -add-client: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(format!(
+            "upnd -add-client failed: {}",
+            if detail.is_empty() {
+                "no error output"
+            } else {
+                detail
+            }
+        ));
+    }
+    // upnd rewrites clients.json atomically with mode 0600 as the calling
+    // user (root in the wizard). Hand it back to root:<upn group> 0640 so the
+    // unprivileged upnd service can read the new client record.
+    restrict_to_root_and_upn_group(Path::new(CLIENTS_DB_PATH), 0o640);
+    let uri = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !uri.starts_with("upn://v2/") {
+        let preview: String = uri.chars().take(32).collect();
+        return Err(format!(
+            "upnd -add-client did not print a upn://v2 profile (got {preview:?})"
+        ));
+    }
+    Ok(uri)
+}
+
+/// Legacy `upn://v1` enrollment for server configs that predate WebRTC.
+fn create_legacy_v1_client(
     cfg: &ServerConfig,
     name: &str,
     password: &str,
@@ -517,6 +737,7 @@ pub fn create_and_register_client(
         name: name.to_string(),
         public_key: format!("pk-{client_id}"),
         auth_token_sha256,
+        credential_key: String::new(),
         ipv4_cidr: client_ipv4_cidr(idx),
         ipv6_cidr: format!("{}{idx}/64", DEFAULT_TUNNEL_IPV6_PREFIX),
         issued_at: now,
@@ -644,19 +865,24 @@ fn executable_exists(name: &str) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
 }
 
-pub fn firewall_plan(backend: &str, ports: &[u16]) -> Vec<Vec<String>> {
+pub fn firewall_plan(backend: &str, tcp_ports: &[u16], udp_ports: &[u16]) -> Vec<Vec<String>> {
     match backend {
         "ufw" => {
             let mut plan = vec![vec!["ufw".into(), "allow".into(), "OpenSSH".into()]];
             plan.extend(
-                ports
+                tcp_ports
                     .iter()
                     .map(|p| vec!["ufw".into(), "allow".into(), format!("{p}/tcp")]),
+            );
+            plan.extend(
+                udp_ports
+                    .iter()
+                    .map(|p| vec!["ufw".into(), "allow".into(), format!("{p}/udp")]),
             );
             plan
         }
         "firewalld" => {
-            let mut plan: Vec<_> = ports
+            let mut plan: Vec<_> = tcp_ports
                 .iter()
                 .map(|p| {
                     vec![
@@ -665,6 +891,13 @@ pub fn firewall_plan(backend: &str, ports: &[u16]) -> Vec<Vec<String>> {
                         format!("--add-port={p}/tcp"),
                     ]
                 })
+                .chain(udp_ports.iter().map(|p| {
+                    vec![
+                        "firewall-cmd".into(),
+                        "--permanent".into(),
+                        format!("--add-port={p}/udp"),
+                    ]
+                }))
                 .collect();
             plan.push(vec!["firewall-cmd".into(), "--reload".into()]);
             plan
@@ -704,20 +937,22 @@ pub fn firewall_plan(backend: &str, ports: &[u16]) -> Vec<Vec<String>> {
                     "}".into(),
                 ],
             ];
-            plan.extend(ports.iter().map(|p| {
+            let rule = |proto: &str, p: &u16| {
                 vec![
-                    "nft".into(),
+                    "nft".to_string(),
                     "add".into(),
                     "rule".into(),
                     "inet".into(),
                     "upn".into(),
                     "input".into(),
-                    "tcp".into(),
+                    proto.to_string(),
                     "dport".into(),
                     p.to_string(),
                     "accept".into(),
                 ]
-            }));
+            };
+            plan.extend(tcp_ports.iter().map(|p| rule("tcp", p)));
+            plan.extend(udp_ports.iter().map(|p| rule("udp", p)));
             plan
         }
         _ => Vec::new(),
@@ -754,8 +989,8 @@ fn run_firewall_command(args: &[String]) -> bool {
 
 /// Applies the firewall plan and reports whether every rule was accepted by the
 /// backend. A `false` result means the operator must open the ports manually.
-fn apply_firewall(backend: &str, ports: &[u16]) -> bool {
-    let plan = firewall_plan(backend, ports);
+fn apply_firewall(backend: &str, tcp_ports: &[u16], udp_ports: &[u16]) -> bool {
+    let plan = firewall_plan(backend, tcp_ports, udp_ports);
     if plan.is_empty() {
         return false;
     }
@@ -810,6 +1045,21 @@ fn obtain_server_pin(cfg: &ServerConfig) -> Result<String, String> {
     Err("Could not obtain the server certificate pin. Check `systemctl status upn-server` and re-run `upn server install` after the service has generated its certificate.".into())
 }
 
+/// Wait for upnd to write the WebRTC DTLS fingerprint next to its certificate
+/// (`/etc/upn/certs/webrtc.pin`). Every `upn://v2` profile pins this value.
+fn obtain_webrtc_pin() -> Result<String, String> {
+    for _ in 0..40 {
+        if let Ok(pin) = fs::read_to_string(WEBRTC_PIN_PATH) {
+            let pin = pin.trim().to_string();
+            if !pin.is_empty() {
+                return Ok(pin);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("WebRTC pin file is unavailable; check `systemctl status upn-server`".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UninstallAction {
     StopService,
@@ -817,12 +1067,17 @@ pub enum UninstallAction {
     RemovePath(&'static str),
     DaemonReload,
     DeleteNftTable,
-    RemoveUfwPort(u16),
+    RemoveUfwPort(u16, PortProto),
     RemoveUser,
     RemoveGroup,
 }
 
-pub fn uninstall_plan(purge: bool, backend: &str, ports: &[u16]) -> Vec<UninstallAction> {
+pub fn uninstall_plan(
+    purge: bool,
+    backend: &str,
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+) -> Vec<UninstallAction> {
     let mut actions = vec![
         UninstallAction::StopService,
         UninstallAction::DisableService,
@@ -837,7 +1092,16 @@ pub fn uninstall_plan(purge: bool, backend: &str, ports: &[u16]) -> Vec<Uninstal
         UninstallAction::DeleteNftTable,
     ];
     if backend == "ufw" {
-        actions.extend(ports.iter().copied().map(UninstallAction::RemoveUfwPort));
+        actions.extend(
+            tcp_ports
+                .iter()
+                .map(|p| UninstallAction::RemoveUfwPort(*p, PortProto::Tcp)),
+        );
+        actions.extend(
+            udp_ports
+                .iter()
+                .map(|p| UninstallAction::RemoveUfwPort(*p, PortProto::Udp)),
+        );
     }
     if purge {
         actions.push(UninstallAction::RemovePath("/etc/upn"));
@@ -853,16 +1117,20 @@ pub fn uninstall_server(purge: bool) {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let backend = record.get("backend").and_then(|v| v.as_str()).unwrap_or("");
-    let ports: Vec<u16> = record
-        .get("ports")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
-                .collect()
-        })
-        .unwrap_or_default();
-    for action in uninstall_plan(purge, backend, &ports) {
+    let read_ports = |key: &str| -> Vec<u16> {
+        record
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let ports = read_ports("ports");
+    let udp_ports = read_ports("udp_ports");
+    for action in uninstall_plan(purge, backend, &ports, &udp_ports) {
         let (description, result) = match action {
             UninstallAction::StopService => (
                 "Stop upn-server",
@@ -900,10 +1168,19 @@ pub fn uninstall_server(purge: bool) {
                     .status()
                     .map(|s| s.success()),
             ),
-            UninstallAction::RemoveUfwPort(port) => (
-                "ufw delete allow port/tcp",
+            UninstallAction::RemoveUfwPort(port, proto) => (
+                if proto == PortProto::Udp {
+                    "ufw delete allow port/udp"
+                } else {
+                    "ufw delete allow port/tcp"
+                },
                 Command::new("ufw")
-                    .args(["--force", "delete", "allow", &format!("{port}/tcp")])
+                    .args([
+                        "--force",
+                        "delete",
+                        "allow",
+                        &format!("{port}/{}", proto.suffix()),
+                    ])
                     .status()
                     .map(|s| s.success()),
             ),
@@ -1014,6 +1291,7 @@ mod tests {
             name: String::new(),
             public_key: String::new(),
             auth_token_sha256: String::new(),
+            credential_key: String::new(),
             ipv4_cidr: ipv4_cidr.into(),
             ipv6_cidr: String::new(),
             issued_at: 0,
@@ -1024,25 +1302,148 @@ mod tests {
 
     #[test]
     fn firewall_plans_are_backend_specific() {
-        let ufw = super::firewall_plan("ufw", &[443, 8443]);
+        let ufw = super::firewall_plan("ufw", &[443, 8443], &[]);
         assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
         assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "443/tcp"]));
-        let nft = super::firewall_plan("nft", &[443]);
+        let nft = super::firewall_plan("nft", &[443], &[]);
         assert!(nft.iter().any(|cmd| cmd.iter().any(|arg| arg == "delete")));
         assert_eq!(
-            super::firewall_plan("none", &[443]),
+            super::firewall_plan("none", &[443], &[]),
             Vec::<Vec<String>>::new()
         );
     }
 
     #[test]
+    fn firewall_plans_open_webrtc_udp_ports() {
+        let ufw = super::firewall_plan("ufw", &[], &[3478, 3479]);
+        assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3478/udp"]));
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3479/udp"]));
+        assert!(!ufw
+            .iter()
+            .any(|cmd| cmd.iter().any(|a| a.ends_with("/tcp") && a != "22/tcp")));
+
+        let fwd = super::firewall_plan("firewalld", &[], &[3478]);
+        assert!(fwd
+            .iter()
+            .any(|cmd| cmd == &["firewall-cmd", "--permanent", "--add-port=3478/udp"]));
+        assert_eq!(fwd.last().unwrap(), &vec!["firewall-cmd", "--reload"]);
+
+        let nft = super::firewall_plan("nft", &[], &[3478, 3479]);
+        for port in ["3478", "3479"] {
+            assert!(nft.iter().any(|cmd| {
+                cmd.windows(4)
+                    .any(|w| w == ["udp", "dport", port, "accept"])
+            }));
+        }
+    }
+
+    #[test]
     fn uninstall_plan_is_idempotent_and_purge_is_scoped() {
-        let normal = super::uninstall_plan(false, "ufw", &[443]);
-        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(443)));
+        let normal = super::uninstall_plan(false, "ufw", &[443], &[3478]);
+        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(
+            443,
+            super::PortProto::Tcp
+        )));
+        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(
+            3478,
+            super::PortProto::Udp
+        )));
         assert!(!normal.contains(&super::UninstallAction::RemovePath("/etc/upn")));
-        let purge = super::uninstall_plan(true, "nft", &[]);
+        let purge = super::uninstall_plan(true, "nft", &[], &[]);
         assert!(purge.contains(&super::UninstallAction::RemovePath("/etc/upn")));
         assert!(purge.contains(&super::UninstallAction::RemoveUser));
+    }
+
+    #[test]
+    fn server_config_m4_fields_round_trip_and_legacy_config_still_loads() {
+        let legacy = r#"{
+            "display_name": "UPN Gateway",
+            "public_endpoint": "203.0.113.5",
+            "network_interface": "eth0",
+            "role": "gateway",
+            "transports": ["wss", "tcp_tls"],
+            "quic_port": null,
+            "tcp_tls_port": 8443,
+            "ws_port": 443,
+            "relay_port": null,
+            "domain": "203.0.113.5",
+            "tls_cert_path": "/etc/upn/certs/fullchain.pem",
+            "tls_key_path": "/etc/upn/certs/privkey.pem",
+            "ipv4_subnet": "10.88.0.0/24",
+            "ipv6_subnet": "fd88::/64",
+            "dns_resolvers": ["1.1.1.1"],
+            "mtu": 1380,
+            "max_peers": 250,
+            "exit_node_enabled": true,
+            "admin_identity": "admin",
+            "server_peer_id": "peer-1"
+        }"#;
+        let cfg: super::ServerConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.webrtc_port.is_none());
+        assert!(cfg.webrtc_alt_ports.is_empty());
+        assert_eq!(cfg.ws_port, Some(443));
+        // Legacy configs keep the v1 enrollment path.
+        assert!(!super::uses_webrtc_enrollment(&cfg));
+
+        let v2 = r#"{
+            "display_name": "UPN Gateway",
+            "public_endpoint": "203.0.113.5",
+            "network_interface": "eth0",
+            "role": "gateway",
+            "transports": ["webrtc-direct"],
+            "quic_port": null,
+            "tcp_tls_port": null,
+            "ws_port": null,
+            "relay_port": null,
+            "webrtc_port": 3478,
+            "webrtc_alt_ports": [3479],
+            "webrtc_dtls_cert_path": "/etc/upn/certs/webrtc_dtls_cert.pem",
+            "webrtc_dtls_key_path": "/etc/upn/certs/webrtc_dtls_key.pem",
+            "domain": "203.0.113.5",
+            "tls_cert_path": "/etc/upn/certs/fullchain.pem",
+            "tls_key_path": "/etc/upn/certs/privkey.pem",
+            "ipv4_subnet": "10.88.0.0/24",
+            "ipv6_subnet": "fd88::/64",
+            "dns_resolvers": ["1.1.1.1", "9.9.9.9"],
+            "mtu": 1100,
+            "max_peers": 250,
+            "exit_node_enabled": true,
+            "admin_identity": "admin",
+            "server_peer_id": "peer-1"
+        }"#;
+        let cfg: super::ServerConfig = serde_json::from_str(v2).unwrap();
+        assert_eq!(cfg.webrtc_port, Some(3478));
+        assert_eq!(cfg.webrtc_alt_ports, vec![3479]);
+        assert_eq!(cfg.mtu, 1100);
+        assert!(cfg.ws_port.is_none() && cfg.tcp_tls_port.is_none());
+        assert!(super::uses_webrtc_enrollment(&cfg));
+        // Round-trip keeps the Go core's field names.
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["webrtc_port"], 3478);
+        assert_eq!(json["webrtc_alt_ports"][0], 3479);
+        assert_eq!(json["mtu"], 1100);
+        assert!(json.get("ws_port").is_some());
+    }
+
+    #[test]
+    fn client_record_with_credential_key_round_trips() {
+        let raw = r#"[{
+            "client_id": "c1",
+            "name": "client-1",
+            "public_key": "pk-c1",
+            "auth_token_sha256": "aa",
+            "credential_key": "bb",
+            "ipv4_cidr": "10.88.0.2/24",
+            "ipv6_cidr": "fd88::2/64",
+            "issued_at": 1,
+            "expires_at": 0,
+            "revoked": false
+        }]"#;
+        let records: Vec<ClientRecord> = serde_json::from_str(raw).unwrap();
+        assert_eq!(records[0].credential_key, "bb");
+        let legacy = serde_json::to_value(&record("10.88.0.3/24")).unwrap();
+        assert!(legacy.get("credential_key").is_none());
     }
 
     #[test]

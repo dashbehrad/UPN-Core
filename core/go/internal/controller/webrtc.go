@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log"
 	"time"
@@ -68,6 +69,36 @@ func (c *Controller) SetWebRTCTransport(t transportiface.Transport) {
 	c.mu.Lock()
 	c.webrtcTransport = t
 	c.mu.Unlock()
+}
+
+// setInitialSlotForTest pins the credential slot a fresh connect starts on.
+// Production picks a random slot per connect (pickInitialSlot).
+func (c *Controller) setInitialSlotForTest(fn func() int) {
+	c.mu.Lock()
+	c.slotPicker = fn
+	c.mu.Unlock()
+}
+
+// pickInitialSlot returns the credential slot a fresh connect starts on. It is
+// random so two client processes that never saw each other's session (a crash
+// followed by a restart) rarely pick the same ufrag inside one credential
+// window; the connect loop then walks the remaining slots.
+func (c *Controller) pickInitialSlot() int {
+	c.mu.RLock()
+	fn := c.slotPicker
+	c.mu.RUnlock()
+	if fn != nil {
+		s := fn()
+		if s < 0 {
+			s = 0
+		}
+		return s % webrtc.CredentialSlots
+	}
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return int(b[0]) % webrtc.CredentialSlots
 }
 
 func (c *Controller) getProbeTimeout() time.Duration {
@@ -166,17 +197,40 @@ func (c *Controller) dialWebRTC(ctx context.Context, gen uint64, p config.Canoni
 
 // performConnectWebRTC runs the upn://v2 connect flow: WebRTC Direct session
 // (EndpointReachable -> SessionEstablishing -> Authenticated), in-tunnel probe,
-// then LocalProxy on s-N streams and DataPlaneOperational.
+// then either LocalProxy on s-N streams (System Proxy mode) or the OS TUN
+// adapter fed by the tun channel (TUN mode), and DataPlaneOperational.
 func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p config.CanonicalProfile, mode ConnectionMode) {
-	if mode == ModeTUN {
-		c.failConnect(gen, StageDataPlaneFailed, "TUN mode is not implemented in this build")
-		return
-	}
-	sess, probe, failStage, err := c.dialWebRTC(ctx, gen, p, "", 0, false)
-	if err != nil {
+	// A fresh connect starts on a random credential slot and walks the other
+	// slots if the server never answers. The server demuxes STUN by ufrag and
+	// keeps a session whose client vanished (crash, killed process, cable
+	// pulled) until ICE declares it failed; a new client within the same
+	// 60 s credential window that reuses that ufrag would talk to the dead
+	// session's ICE/DTLS state and time out. A different slot is a different
+	// ufrag, so the server creates a fresh session right away.
+	startSlot := c.pickInitialSlot()
+	var sess transportiface.Session
+	var probe transportiface.ProbeResult
+	var failStage string
+	var err error
+	usedSlot := startSlot
+	for attempt := 0; attempt < webrtc.CredentialSlots; attempt++ {
+		slot := uint8((startSlot + attempt) % webrtc.CredentialSlots)
+		sess, probe, failStage, err = c.dialWebRTC(ctx, gen, p, "", slot, false)
+		if err == nil {
+			usedSlot = int(slot)
+			break
+		}
 		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
 		}
+		// Only a failure before the session was authenticated can be a slot
+		// collision; a probe failure means the session came up, so retrying
+		// on another slot would just hide the real problem.
+		if failStage != StageSessionFailed && failStage != StageEndpointUnreachable {
+			break
+		}
+	}
+	if err != nil {
 		c.failConnect(gen, failStage, err.Error())
 		return
 	}
@@ -185,32 +239,61 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 		return
 	}
 
-	// The probe answered: the tun data path works end to end. Install the
-	// session as the LocalProxy upstream (s-N streams) and bring up the proxy.
-	c.proxy.SetUpstream("", "", "", "", "")
-	c.proxy.SetSession(sess)
-	proxyAddr, err := c.proxy.Start("127.0.0.1:0")
-	if err != nil {
-		c.failConnect(gen, StageDataPlaneFailed, err.Error())
-		return
+	info := sess.Info()
+	var pump *tunPump
+	activeTransport := transportiface.TransportWebRTC
+	if mode == ModeTUN {
+		// TUN mode: bring up the OS adapter and feed it from the session's
+		// tun channel. No LocalProxy, no system proxy: every IP packet of the
+		// machine goes adapter -> tun channel -> server TUN (and back).
+		activeTransport = transportWebRCTTUN
+		pump, err = c.activateTUN(p, info)
+		if err != nil {
+			_ = sess.Close()
+			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to activate TUN adapter: %v", err))
+			return
+		}
+		if ctx.Err() != nil || !c.stillConnecting(gen) {
+			pump.Close()
+			_ = sess.Close()
+			return
+		}
+		pump.SetSession(sess)
+		pump.Start()
+	} else {
+		// The probe answered: the tun data path works end to end. Install the
+		// session as the LocalProxy upstream (s-N streams) and bring up the
+		// proxy.
+		c.proxy.SetUpstream("", "", "", "", "")
+		c.proxy.SetSession(sess)
+		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
+		if err != nil {
+			_ = sess.Close()
+			c.failConnect(gen, StageDataPlaneFailed, err.Error())
+			return
+		}
+		if ctx.Err() != nil || !c.stillConnecting(gen) {
+			_ = sess.Close()
+			return
+		}
+		if err := sysproxy.Enable(proxyAddr); err != nil {
+			_ = sess.Close()
+			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
+			return
+		}
+		// System Proxy mode resolves through the LocalProxy's DNS path; TUN
+		// mode configures DNS on the TUN adapter itself (tunnel.Config.DNS)
+		// and must not touch the system resolver settings.
+		c.dns.ApplyForSession(dns.Config{
+			Mode:        p.DNSDefaults.Mode,
+			PrimaryV4:   p.DNSDefaults.PrimaryV4,
+			SecondaryV4: p.DNSDefaults.SecondaryV4,
+			PrimaryV6:   p.DNSDefaults.PrimaryV6,
+			SecondaryV6: p.DNSDefaults.SecondaryV6,
+		})
 	}
-	if ctx.Err() != nil || !c.stillConnecting(gen) {
-		return
-	}
-	if err := sysproxy.Enable(proxyAddr); err != nil {
-		c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
-		return
-	}
-	c.dns.ApplyForSession(dns.Config{
-		Mode:        p.DNSDefaults.Mode,
-		PrimaryV4:   p.DNSDefaults.PrimaryV4,
-		SecondaryV4: p.DNSDefaults.SecondaryV4,
-		PrimaryV6:   p.DNSDefaults.PrimaryV6,
-		SecondaryV6: p.DNSDefaults.SecondaryV6,
-	})
 
 	now := time.Now().Unix()
-	info := sess.Info()
 	rttMs := int64(probe.RTTMs + 0.5)
 	probeRTT := probe.RTTMs
 	c.profiles.MarkConnected(p.ProfileID, now)
@@ -219,20 +302,26 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	if c.connectGen != gen || !isConnectingState(c.state) {
 		c.mu.Unlock()
 		_ = sess.Close()
+		if pump != nil {
+			pump.Close()
+			c.tun.Deactivate()
+		}
 		return
 	}
 	c.state = StateDataPlaneOperational
 	c.stage = transportiface.StageDataPlaneOperational
-	c.activeTransport = transportiface.TransportWebRTC
+	c.activeTransport = activeTransport
 	if p.ExitNodeAllowed {
 		c.exitNode = info.Endpoint
 	} else {
 		c.exitNode = ""
 	}
 	c.endpoint = info.Endpoint
+	c.vpnIP = info.VPNIP
 	c.session = sess
+	c.tunPump = pump
 	c.resumeToken = info.ResumeToken
-	c.resumeSlot = 0
+	c.resumeSlot = uint8((usedSlot + 1) % webrtc.CredentialSlots)
 	c.sessionStartedAt = now
 	c.lastRTTMs = &rttMs
 	c.lastProbeRTTMs = &probeRTT
@@ -265,8 +354,14 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 	c.stage = transportiface.StageReconnecting
 	c.sessionVerified = false
 	c.session = nil
+	pump := c.tunPump
 	c.mu.Unlock()
 	c.proxy.SetSession(nil)
+	if pump != nil {
+		// TUN mode: the adapter, its routes and DNS stay up; packets read
+		// from it are dropped until a new session is attached.
+		pump.SetSession(nil)
+	}
 	_ = sess.Close()
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
@@ -303,6 +398,17 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 			continue
 		}
 
+		// TUN mode: a resumed session can come back on a different lease. Move
+		// the adapter address before the new session starts delivering
+		// packets; if that fails, close the session and retry.
+		if pump != nil {
+			if rerr := c.reconfigureTUNLease(pump, p, newSess.Info()); rerr != nil {
+				log.Printf("upn: webrtc reconnect: TUN lease reconfigure failed: %v", rerr)
+				_ = newSess.Close()
+				continue
+			}
+		}
+
 		// The new session passed the in-tunnel probe: swap it in. Connections
 		// already accepted by the LocalProxy keep their old stream; new ones
 		// use the new session.
@@ -316,6 +422,9 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 		}
 		info := newSess.Info()
 		c.session = newSess
+		if info.VPNIP != "" {
+			c.vpnIP = info.VPNIP
+		}
 		if info.ResumeToken != "" {
 			c.resumeToken = info.ResumeToken
 		}
@@ -336,6 +445,9 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 		c.sessionVerified = true
 		c.lastSampleTime = time.Now()
 		c.mu.Unlock()
+		if pump != nil {
+			pump.SetSession(newSess)
+		}
 		c.emit(Event{Type: "state_changed", Payload: c.Status()})
 		go c.watchWebRTCSession(ctx, gen, newSess, p)
 		return
@@ -351,6 +463,7 @@ type StatsSnapshot struct {
 	ActiveTransport  string                `json:"active_transport"`
 	ActiveProfileID  string                `json:"active_profile_id"`
 	Endpoint         string                `json:"endpoint,omitempty"`
+	VPNIP            string                `json:"vpn_ip,omitempty"`
 	Reconnects       uint64                `json:"reconnects"`
 	HasResumeToken   bool                  `json:"has_resume_token"`
 	LastProbeRTTMs   *float64              `json:"last_probe_rtt_ms,omitempty"`
@@ -369,6 +482,7 @@ func (c *Controller) Stats() StatsSnapshot {
 		Transport:        c.transportOrDefault(),
 		ActiveTransport:  c.activeTransport,
 		Endpoint:         c.endpoint,
+		VPNIP:            c.vpnIP,
 		Reconnects:       c.reconnects,
 		HasResumeToken:   c.resumeToken != "",
 		SessionStartedAt: c.sessionStartedAt,

@@ -32,6 +32,9 @@ type Summary struct {
 	LastConnectedAt   int64    `json:"last_connected_at"`
 	Active            bool     `json:"active"`
 	ProfileFormat     uint32   `json:"profile_format,omitempty"`
+	// DTLSFingerprint is the pinned server DTLS certificate fingerprint
+	// ("sha-256:AA:...") of a upn://v2 (WebRTC) profile; empty for v1.
+	DTLSFingerprint string `json:"dtls_fingerprint,omitempty"`
 }
 
 type entry struct {
@@ -247,7 +250,7 @@ func (s *Store) MarkConnected(profileID string, ts int64) {
 }
 
 func (s *Store) toSummary(e *entry) Summary {
-	return Summary{
+	sum := Summary{
 		ProfileID:         e.profile.ProfileID,
 		ProfileName:       e.profile.ProfileName,
 		ServerEndpoints:   e.profile.ServerEndpoints,
@@ -261,4 +264,8 @@ func (s *Store) toSummary(e *entry) Summary {
 		Active:            e.profile.ProfileID == s.activeID,
 		ProfileFormat:     e.profile.ProfileFormat,
 	}
+	if e.profile.WebRTC != nil && len(e.profile.WebRTC.Endpoints) > 0 {
+		sum.DTLSFingerprint = e.profile.WebRTC.Endpoints[0].DTLSFingerprint
+	}
+	return sum
 }

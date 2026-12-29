@@ -169,8 +169,11 @@ pub fn input_style(_theme: &iced::Theme, status: text_input::Status) -> text_inp
 
 pub fn status_color(state: ConnectionState) -> Color {
     match state {
-        ConnectionState::Connected => STATUS_CONNECTED,
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => STATUS_CONNECTED,
         ConnectionState::Connecting
+        | ConnectionState::EndpointReachable
+        | ConnectionState::SessionEstablishing
+        | ConnectionState::Authenticated
         | ConnectionState::Reconnecting
         | ConnectionState::Disconnecting => STATUS_WARNING,
         ConnectionState::Error => STATUS_ERROR,

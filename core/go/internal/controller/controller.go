@@ -55,6 +55,11 @@ const (
 const transportUPN1TCP = "upn1_tcp"
 const transportUPN1WSS = "upn1_wss"
 
+// transportWebRCTTUN is ActiveTransport while TUN mode runs on the WebRTC
+// tun channel (plan §8: System Proxy mode reports "webrtc", TUN mode reports
+// "webrtc_tun").
+const transportWebRCTTUN = "webrtc_tun"
+
 // Transport preferences select whether the local proxy reaches the server
 // over plain TCP (UPN1) or over TLS WebSocket (UPN1 inside a wss:// stream).
 const (
@@ -79,6 +84,9 @@ type StatusSnapshot struct {
 	LocalProxyAddr   string          `json:"local_proxy_addr"`
 	LastError        string          `json:"last_error"`
 	SessionVerified  bool            `json:"session_verified"`
+	// Endpoint is the server endpoint of the active WebRTC session
+	// ("addr:port"), for display in the UI.
+	Endpoint string `json:"endpoint,omitempty"`
 }
 
 type MetricsSnapshot struct {
@@ -130,9 +138,18 @@ type Controller struct {
 	resumeSlot   uint8
 	reconnects   uint64
 	endpoint     string
+	vpnIP        string
 	probeTimeout time.Duration
+	// slotPicker chooses the credential slot of a fresh connect (nil: random
+	// per connect, see pickInitialSlot). Tests pin it to make the slot
+	// deterministic.
+	slotPicker func() int
 
 	webrtcTransport transportiface.Transport
+
+	// tunPump is set while TUN mode is active: it moves packets between the
+	// OS TUN adapter (owned by c.tun) and c.session's tun channel.
+	tunPump *tunPump
 
 	// connectGen invalidates an in-flight connection attempt whenever the
 	// attempt is cancelled or superseded. Every side effect of performConnect
@@ -219,6 +236,7 @@ func (c *Controller) Status() StatusSnapshot {
 		LocalProxyAddr:   c.proxy.Addr(),
 		LastError:        c.lastError,
 		SessionVerified:  c.sessionVerified,
+		Endpoint:         c.endpoint,
 	}
 }
 
@@ -252,16 +270,22 @@ func (c *Controller) Connect(profileID string) error {
 	c.activeTransport = ""
 	c.exitNode = ""
 	c.endpoint = ""
+	c.vpnIP = ""
 	stale := c.session
 	c.session = nil
 	c.resumeToken = ""
 	c.resumeSlot = 0
 	c.reconnects = 0
+	stalePump := c.tunPump
+	c.tunPump = nil
 	mode := c.mode
 	preferredTransport := c.transportOrDefault()
 	preferredVector := c.dpiVectorOrDefault()
 	splitMode, splitSelected := c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
 	c.mu.Unlock()
+	if stalePump != nil {
+		stalePump.Close()
+	}
 	if stale != nil {
 		c.proxy.SetSession(nil)
 		_ = stale.Close()
@@ -449,10 +473,12 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	// 2. Activate the data plane for the chosen mode.
 	verified := false
 	if mode == ModeTUN {
-		if err := c.tun.PrepareAndActivate(p.VPNAddresses.IPv4CIDR, p.VPNAddresses.IPv6CIDR, p.MTU, true); err != nil {
-			c.failConnect(gen, StageDataPlaneFailed, err.Error())
-			return
-		}
+		// TUN mode is implemented only on top of the WebRTC tun channel
+		// (upn://v2 profiles). The legacy UPN1 transports have no packet
+		// channel to feed a TUN adapter, so refuse clearly instead of
+		// reporting a data plane that cannot carry traffic.
+		c.failConnect(gen, StageDataPlaneFailed, "TUN mode requires a upn://v2 WebRTC profile; re-import the profile from an updated server")
+		return
 	} else {
 		c.proxy.SetTransportMode(preferredTransport)
 		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, p.ServerPin)
@@ -563,6 +589,7 @@ func (c *Controller) failConnect(gen uint64, stage, reason string) {
 		log.Printf("sysproxy restore: %v", err)
 	}
 	_ = c.proxy.Stop()
+	c.stopTunPump()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
@@ -579,6 +606,7 @@ func (c *Controller) failConnect(gen uint64, stage, reason string) {
 	c.sessionStartedAt = 0
 	c.sessionVerified = false
 	c.resumeToken = ""
+	c.vpnIP = ""
 	c.connectCancel = nil
 	c.connectDone = nil
 	c.mu.Unlock()
@@ -629,6 +657,7 @@ func (c *Controller) Disconnect() error {
 		log.Printf("sysproxy restore: %v", err)
 	}
 	_ = c.proxy.Stop()
+	c.stopTunPump()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
@@ -638,6 +667,7 @@ func (c *Controller) Disconnect() error {
 	c.activeTransport = ""
 	c.exitNode = ""
 	c.endpoint = ""
+	c.vpnIP = ""
 	c.resumeToken = ""
 	c.resumeSlot = 0
 	c.sessionStartedAt = 0
@@ -667,9 +697,6 @@ func (c *Controller) SetMode(target ConnectionMode) error {
 	if target != ModeSystemProxy && target != ModeTUN {
 		return fmt.Errorf("invalid mode %q", target)
 	}
-	if target == ModeTUN {
-		return tunnel.ErrNotImplemented
-	}
 	c.mu.Lock()
 	if isBusyState(c.state) {
 		c.mu.Unlock()
@@ -688,6 +715,12 @@ func (c *Controller) Metrics() MetricsSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	rx, tx := c.proxy.Stats()
+	if c.tunPump != nil && c.session != nil {
+		// TUN mode: the LocalProxy is not in the path; report the tun
+		// channel counters of the active session instead.
+		st := c.session.Stats()
+		rx, tx = st.TunRxBytes, st.TunTxBytes
+	}
 	now := time.Now()
 	var dlBPS, ulBPS uint64
 	if !c.lastSampleTime.IsZero() {
@@ -744,10 +777,20 @@ func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 		},
 	}
 	tunSt := c.tun.Status()
+	tunDetail := fmt.Sprintf("driver=%v privileged=%v active=%v adapter=%s", tunSt.WintunAvailable, tunSt.IsAdmin, tunSt.Active, tunSt.AdapterName)
+	if tunSt.Active && tunSt.IPv4CIDR != "" {
+		tunDetail = fmt.Sprintf("active on %s (%s, mtu %d)", tunSt.AdapterName, tunSt.IPv4CIDR, tunSt.MTU)
+	} else if tunSt.WintunAvailable && tunSt.IsAdmin {
+		tunDetail += "; ready for TUN mode"
+	} else if !tunSt.WintunAvailable {
+		tunDetail += "; TUN driver missing"
+	} else {
+		tunDetail += "; process is not elevated/root"
+	}
 	checks = append(checks, DiagnosticCheck{
 		Name:   "tun_readiness",
-		Passed: false,
-		Detail: fmt.Sprintf("TUN mode not implemented in this build (driver=%v privileged=%v)", tunSt.WintunAvailable, tunSt.IsAdmin),
+		Passed: tunSt.Active || (tunSt.WintunAvailable && tunSt.IsAdmin),
+		Detail: tunDetail,
 	})
 
 	if p, ok := c.profiles.GetActive(); ok && len(p.ServerEndpoints) > 0 {

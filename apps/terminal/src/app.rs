@@ -1,6 +1,6 @@
 use upn_shared::{
     ConnectionMode, DiagnosticCheck, DnsState, Language, MetricsSnapshot, ProfileSummary,
-    StatusSnapshot,
+    StatsSnapshot, StatusSnapshot,
 };
 
 use crate::server_mgmt::{
@@ -28,6 +28,7 @@ pub struct TuiApp {
     pub lang: Language,
     pub is_server_mode: bool,
     pub status: StatusSnapshot,
+    pub stats: StatsSnapshot,
     pub metrics: MetricsSnapshot,
     pub profiles: Vec<ProfileSummary>,
     pub selected_profile_idx: usize,
@@ -66,6 +67,7 @@ impl TuiApp {
             lang: Language::EnUs,
             is_server_mode: server_mode,
             status: StatusSnapshot::default(),
+            stats: StatsSnapshot::default(),
             metrics: MetricsSnapshot::default(),
             profiles: Vec::new(),
             selected_profile_idx: 0,

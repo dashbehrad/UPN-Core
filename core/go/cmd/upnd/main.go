@@ -933,6 +933,7 @@ func main() {
 	serverConfigPath := flag.String("server-config", "", "Optional path to UPN server.json for server listener mode")
 	importProfile := flag.String("import-profile", "", "Import a upn:// (v1) or upn://v2 profile URI into the profile store and exit")
 	profilePassword := flag.String("profile-password", os.Getenv("UPN_PROFILE_PASSWORD"), "Password for -import-profile (or UPN_PROFILE_PASSWORD)")
+	addClient := flag.String("add-client", "", "Server mode: add a client to clients.json and print its upn://v2 profile URI, then exit (requires -server-config and -profile-password)")
 	flag.Parse()
 
 	setupLogging()
@@ -944,6 +945,17 @@ func main() {
 			log.Fatalf("import profile: %v", err)
 		}
 		log.Printf("imported profile %s (%s) format=%d endpoints=%v", sum.ProfileID, sum.ProfileName, sum.ProfileFormat, sum.ServerEndpoints)
+		return
+	}
+
+	if *addClient != "" {
+		if *serverConfigPath == "" {
+			log.Fatalf("add client: -server-config is required")
+		}
+		// The URI is the only output on stdout: callers capture it verbatim.
+		if err := enrollClient(*serverConfigPath, *addClient, *profilePassword, os.Stdout); err != nil {
+			log.Fatalf("add client: %v", err)
+		}
 		return
 	}
 

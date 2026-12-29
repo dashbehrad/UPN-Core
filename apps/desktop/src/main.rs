@@ -9,11 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, container};
 use iced::{Element, Length, Task, Theme};
-use upn_shared::configuration::import_from_uri;
+use upn_shared::configuration::{import_from_uri, is_v2_uri};
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
-    ConnectionMode, Language, Localizer, MetricsSnapshot, ProfileSummary, StatusSnapshot,
-    TransportMode,
+    ConnectionMode, Language, Localizer, MetricsSnapshot, ProfileSummary, StatsSnapshot,
+    StatusSnapshot,
 };
 
 use crate::ui::settings::AppPreferences;
@@ -197,6 +197,7 @@ struct UpnDesktopApp {
     ipc: IpcClient,
     status: StatusSnapshot,
     metrics: MetricsSnapshot,
+    stats: StatsSnapshot,
     profiles: Vec<ProfileSummary>,
     search_query: String,
     uri_input: String,
@@ -227,8 +228,6 @@ enum Message {
     Disconnect,
     CancelConnect,
     SelectMode(ConnectionMode),
-    SelectTransport(TransportMode),
-    SelectDPIVector(String),
     SelectSplitMode(String),
     SplitSelectedChanged(String),
     SaveSplit,
@@ -249,6 +248,7 @@ enum Message {
         Result<StatusSnapshot, String>,
         Result<MetricsSnapshot, String>,
         Result<Vec<ProfileSummary>, String>,
+        Result<StatsSnapshot, String>,
     ),
     ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
@@ -267,6 +267,7 @@ impl UpnDesktopApp {
             ipc: IpcClient::default_paths(),
             status: StatusSnapshot::default(),
             metrics: MetricsSnapshot::default(),
+            stats: StatsSnapshot::default(),
             profiles: Vec::new(),
             search_query: String::new(),
             uri_input: initial_uri.unwrap_or_default(),
@@ -336,19 +337,25 @@ impl UpnDesktopApp {
                         let st = ipc.get_status().await.map_err(|e| e.to_string());
                         if let Err(msg) = &st {
                             let msg = msg.clone();
-                            return (Err(msg.clone()), Err(msg.clone()), Err(msg));
+                            return (
+                                Err(msg.clone()),
+                                Err(msg.clone()),
+                                Err(msg.clone()),
+                                Err(msg),
+                            );
                         }
                         let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
-                        (st, mt, pr)
+                        let stt = ipc.get_stats().await.map_err(|e| e.to_string());
+                        (st, mt, pr, stt)
                     },
-                    |(st, mt, pr)| Message::Polled(st, mt, pr),
+                    |(st, mt, pr, stt)| Message::Polled(st, mt, pr, stt),
                 );
             }
-            Message::Polled(st, mt, pr) => {
+            Message::Polled(st, mt, pr, stt) => {
                 let core_ok = st.is_ok();
                 let status_err = st.as_ref().err().cloned();
-                let was_connected = self.status.state == upn_shared::ConnectionState::Connected;
+                let was_connected = self.status.state.is_operational();
                 let mut next_retry = false;
                 if let Ok(s) = st {
                     let prior_state = self.status.state;
@@ -356,8 +363,8 @@ impl UpnDesktopApp {
                         self.split_selected_input = s.split_selected.join(", ");
                     }
                     self.status = s;
-                    if self.status.state == upn_shared::ConnectionState::Connected {
-                        if prior_state != upn_shared::ConnectionState::Connected {
+                    if self.status.state.is_operational() {
+                        if !prior_state.is_operational() {
                             self.connected_since = Some(Instant::now());
                             self.stable_connected = false;
                         }
@@ -373,8 +380,8 @@ impl UpnDesktopApp {
                         self.connected_since = None;
                         self.stable_connected = false;
                     }
-                    let dropped = prior_state == upn_shared::ConnectionState::Connected
-                        && self.status.state != upn_shared::ConnectionState::Connected;
+                    let dropped =
+                        prior_state.is_operational() && !self.status.state.is_operational();
                     next_retry = self.retry_requested
                         && self.prefs.auto_reconnect
                         && (self.status.state == upn_shared::ConnectionState::Error || dropped);
@@ -386,6 +393,9 @@ impl UpnDesktopApp {
                 }
                 if let Ok(p) = pr {
                     self.profiles = p;
+                }
+                if let Ok(s) = stt {
+                    self.stats = s;
                 }
                 if core_ok {
                     if self
@@ -509,30 +519,6 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
-            Message::SelectTransport(transport) => {
-                let ipc = self.ipc.clone();
-                return Task::perform(
-                    async move {
-                        ipc.set_transport(transport)
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ActionResult,
-                );
-            }
-            Message::SelectDPIVector(vector) => {
-                let ipc = self.ipc.clone();
-                return Task::perform(
-                    async move {
-                        ipc.set_dpi_vector(&vector)
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ActionResult,
-                );
-            }
             Message::SelectSplitMode(mode) => {
                 let selected = parse_split_selected(&self.split_selected_input);
                 self.split_input_touched = false;
@@ -571,6 +557,25 @@ impl UpnDesktopApp {
             Message::UriChanged(u) => self.uri_input = u,
             Message::PasswordChanged(p) => self.password_input = p,
             Message::ImportProfile => {
+                if is_v2_uri(&self.uri_input) {
+                    // upn://v2 profiles are signed; the Go core verifies the
+                    // Ed25519 signature and decodes the DTLS fingerprint.
+                    let ipc = self.ipc.clone();
+                    let uri = self.uri_input.trim().to_string();
+                    let password = self.password_input.clone();
+                    self.uri_input.clear();
+                    self.password_input.clear();
+                    self.feedback = None;
+                    return Task::perform(
+                        async move {
+                            ipc.import_profile_uri(&uri, &password)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            ipc.list_profiles().await.map_err(|e| e.to_string())
+                        },
+                        Message::ProfilesUpdated,
+                    );
+                }
                 match import_from_uri(&self.uri_input, &self.password_input) {
                     Ok(prof) => {
                         let ipc = self.ipc.clone();
@@ -631,7 +636,7 @@ impl UpnDesktopApp {
             Message::RetryConnect => {
                 if self.retry_requested
                     && self.prefs.auto_reconnect
-                    && self.status.state != upn_shared::ConnectionState::Connected
+                    && !self.status.state.is_operational()
                 {
                     let ipc = self.ipc.clone();
                     return Task::perform(
@@ -704,8 +709,11 @@ impl UpnDesktopApp {
                 ui::settings::SettingsView {
                     loc,
                     current_mode: self.status.mode,
-                    transport: self.status.transport,
-                    dpi_vector: &self.status.dpi_vector,
+                    status: &self.status,
+                    stats: &self.stats,
+                    dtls_fingerprint: active_profile
+                        .map(|p| p.dtls_fingerprint.as_str())
+                        .unwrap_or(""),
                     split_mode: &self.status.split_mode,
                     split_selected_input: &self.split_selected_input,
                     prefs: &self.prefs,
@@ -713,8 +721,6 @@ impl UpnDesktopApp {
                 },
                 ui::settings::SettingsCallbacks {
                     on_select_mode: Box::new(Message::SelectMode),
-                    on_select_transport: Box::new(Message::SelectTransport),
-                    on_select_dpi: Box::new(Message::SelectDPIVector),
                     on_select_split_mode: Box::new(Message::SelectSplitMode),
                     on_split_input: Box::new(Message::SplitSelectedChanged),
                     on_save_split: Message::SaveSplit,

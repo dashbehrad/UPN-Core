@@ -147,10 +147,19 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 		log.Printf("warning: cannot write WebRTC pin file %s: %v", pinPath, err)
 	}
 
-	mtu := int(cfg.MTU)
-	if mtu <= 0 {
-		mtu = 1380
+	// upn://v2 profiles carry the server's Ed25519 signing identity; the key
+	// lives next to the DTLS identity so `upnd -add-client` finds the same one.
+	profileKeyPath := filepath.Join(filepath.Dir(certPath), "identity_ed25519.key")
+	profilePubPath := filepath.Join(filepath.Dir(certPath), "identity_ed25519.pub")
+	if pid, perr := webrtc.LoadOrCreateProfileIdentity(profileKeyPath, profilePubPath); perr != nil {
+		log.Printf("warning: cannot load or create the upn://v2 profile signing identity %s: %v", profileKeyPath, perr)
+	} else {
+		log.Printf("upnd WebRTC: upn://v2 profile signing identity %s (public key file %s)", pid.PublicHex, profilePubPath)
 	}
+
+	// The SCTP MSS clamp below must match the MTU written into upn://v2
+	// profiles, so both use the WebRTC data-plane range (1100-1150).
+	mtu := webrtc.ClampProfileMTU(int(cfg.MTU))
 
 	reg := webrtc.NewRegistry()
 	sync := &webrtcRegistrySync{}

@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use crate::error::{Result, UpnError};
 use crate::models::{
     CanonicalProfile, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
-    MetricsSnapshot, ModeInfo, ProfileSummary, StatusSnapshot, TransportMode,
+    MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot, TransportMode,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -242,6 +242,17 @@ impl IpcClient {
             .await
     }
 
+    /// Import a `upn://` URI (v1 or v2). The Go core decodes v2 URIs and
+    /// verifies their Ed25519 signature, so the Rust side never needs the v2
+    /// signing primitives.
+    pub async fn import_profile_uri(&self, uri: &str, password: &str) -> Result<ProfileSummary> {
+        self.call(
+            "import_profile",
+            json!({ "uri": uri, "password": password }),
+        )
+        .await
+    }
+
     pub async fn remove_profile(&self, profile_id: &str) -> Result<()> {
         let _: Value = self
             .call("remove_profile", json!({ "profile_id": profile_id }))
@@ -276,9 +287,9 @@ impl IpcClient {
             .await
     }
 
-    pub async fn set_dpi_vector(&self, vector: &str) -> Result<StatusSnapshot> {
-        self.call("set_dpi_vector", json!({ "vector": vector }))
-            .await
+    /// Per-hop session counters (`get_stats`), used by the settings/status UI.
+    pub async fn get_stats(&self) -> Result<StatsSnapshot> {
+        self.call("get_stats", json!({})).await
     }
 
     pub async fn set_split(&self, mode: &str, selected: &[String]) -> Result<StatusSnapshot> {

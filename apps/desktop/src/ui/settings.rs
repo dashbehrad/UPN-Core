@@ -1,7 +1,7 @@
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input, Space};
-use iced::{Element, Length};
+use iced::{Alignment, Element, Length};
 use serde::{Deserialize, Serialize};
-use upn_shared::{ConnectionMode, Localizer, TransportMode};
+use upn_shared::{ConnectionMode, Localizer, StatsSnapshot, StatusSnapshot};
 
 use crate::theme::{
     align_for, badge_style, card_style, input_style, primary_button_style, secondary_button_style,
@@ -26,8 +26,10 @@ impl Default for AppPreferences {
 pub struct SettingsView<'a> {
     pub loc: Localizer,
     pub current_mode: ConnectionMode,
-    pub transport: TransportMode,
-    pub dpi_vector: &'a str,
+    pub status: &'a StatusSnapshot,
+    pub stats: &'a StatsSnapshot,
+    /// Pinned DTLS fingerprint of the active `upn://v2` profile (empty for v1).
+    pub dtls_fingerprint: &'a str,
     pub split_mode: &'a str,
     pub split_selected_input: &'a str,
     pub prefs: &'a AppPreferences,
@@ -36,8 +38,6 @@ pub struct SettingsView<'a> {
 
 pub struct SettingsCallbacks<'a, Message> {
     pub on_select_mode: Box<dyn Fn(ConnectionMode) -> Message + 'a>,
-    pub on_select_transport: Box<dyn Fn(TransportMode) -> Message + 'a>,
-    pub on_select_dpi: Box<dyn Fn(String) -> Message + 'a>,
     pub on_select_split_mode: Box<dyn Fn(String) -> Message + 'a>,
     pub on_split_input: Box<dyn Fn(String) -> Message + 'a>,
     pub on_save_split: Message,
@@ -45,33 +45,104 @@ pub struct SettingsCallbacks<'a, Message> {
     pub on_toggle_reconnect: Box<dyn Fn(bool) -> Message + 'a>,
 }
 
-const DPI_VECTORS: [(&str, &str); 10] = [
-    ("auto", "Auto — triple TLS records, OOB byte, paced uplink"),
-    ("off", "Off — no DPI mutation"),
-    ("sni-oob", "SNI split + OOB"),
-    ("sni-tag-oob", "SNI extension tag split + OOB"),
-    ("cipher-oob", "Cipher pivot split + OOB"),
-    ("double-oob", "Double split + dual OOB"),
-    ("triple-records", "Triple TLS records + OOB"),
-    ("fibonacci-records", "Fibonacci record sizes + OOB"),
-    ("micro-fragments", "Micro TCP fragments"),
-    ("preamble-burst", "Empty-record preamble burst + OOB"),
-];
-
-fn dpi_label(name: &str) -> &'static str {
-    DPI_VECTORS
-        .iter()
-        .find(|(id, _)| *id == name)
-        .map(|(_, label)| *label)
-        .unwrap_or(DPI_VECTORS[0].1)
+fn kv_row<'a, Message: 'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    row![
+        text(label).size(13).color(TEXT_MUTED),
+        Space::with_width(Length::Fill),
+        text(value).size(13).color(TEXT_PRIMARY),
+    ]
+    .align_y(Alignment::Center)
+    .into()
 }
 
-fn next_dpi_vector(name: &str) -> &'static str {
-    let idx = DPI_VECTORS
-        .iter()
-        .position(|(id, _)| *id == name)
-        .unwrap_or(0);
-    DPI_VECTORS[(idx + 1) % DPI_VECTORS.len()].0
+fn rtt_str(ms: f64) -> String {
+    if ms <= 0.0 {
+        "—".to_string()
+    } else if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+fn session_rows<'a, Message: 'a>(
+    loc: Localizer,
+    status: &StatusSnapshot,
+    stats: &StatsSnapshot,
+) -> Vec<Element<'a, Message>> {
+    let mut rows: Vec<Element<'a, Message>> = Vec::new();
+    let state = format!("{:?}", status.state);
+    rows.push(kv_row(loc.t("settings.session_state"), state));
+    if !status.stage.is_empty() {
+        rows.push(kv_row(
+            loc.t("settings.session_stage"),
+            status.stage.clone(),
+        ));
+    }
+    let mut transport = status.transport.as_str().to_string();
+    if !status.active_transport.is_empty() {
+        transport = format!("{transport} → {}", status.active_transport);
+    }
+    rows.push(kv_row(loc.t("settings.session_transport"), transport));
+    if !status.endpoint.is_empty() {
+        rows.push(kv_row(
+            loc.t("settings.session_endpoint"),
+            status.endpoint.clone(),
+        ));
+    }
+    let vpn_ip = if !stats.vpn_ip.is_empty() {
+        stats.vpn_ip.clone()
+    } else {
+        "—".to_string()
+    };
+    rows.push(kv_row(loc.t("settings.session_vpn_ip"), vpn_ip));
+    if let Some(s) = stats.session.as_ref() {
+        rows.push(kv_row(
+            loc.t("settings.session_tun"),
+            format!("{} / {}", s.tun_tx_frames, s.tun_rx_frames),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_tun_dropped"),
+            s.tun_tx_dropped.to_string(),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_streams"),
+            format!("{} / {}", s.streams_opened, s.streams_failed),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_stream_bytes"),
+            format!("{} / {}", s.stream_bytes_up, s.stream_bytes_down),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_dns"),
+            format!("{} / {}", s.dns_queries, s.dns_failures),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_probes"),
+            format!("{} / {}", s.probes_ok, s.probes_sent),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_ctrl_rtt"),
+            rtt_str(s.last_ctrl_rtt_ms),
+        ));
+        let probe_rtt = stats.last_probe_rtt_ms.unwrap_or(s.last_probe_rtt_ms);
+        rows.push(kv_row(
+            loc.t("settings.session_probe_rtt"),
+            rtt_str(probe_rtt),
+        ));
+        rows.push(kv_row(
+            loc.t("settings.session_reconnects"),
+            s.reconnects.to_string(),
+        ));
+    } else {
+        rows.push(
+            text(loc.t("settings.session_none"))
+                .size(12)
+                .color(TEXT_MUTED)
+                .into(),
+        );
+    }
+    rows
 }
 
 pub fn view<'a, Message: Clone + 'a>(
@@ -81,43 +152,67 @@ pub fn view<'a, Message: Clone + 'a>(
     let align = align_for(settings.loc.dir());
     let mode_card = container(
         column![
-            text(settings.loc.t("settings.mode")).size(16).color(TEXT_PRIMARY),
+            text(settings.loc.t("settings.mode"))
+                .size(16)
+                .color(TEXT_PRIMARY),
             row![
                 button(text(settings.loc.t("settings.mode_proxy")).size(14))
                     .padding([9, 18])
-                    .style(if settings.current_mode == ConnectionMode::SystemProxy { primary_button_style } else { secondary_button_style })
+                    .style(if settings.current_mode == ConnectionMode::SystemProxy {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
                     .on_press((callbacks.on_select_mode)(ConnectionMode::SystemProxy)),
                 button(text(settings.loc.t("settings.mode_tun")).size(14))
                     .padding([9, 18])
-                    .style(if settings.current_mode == ConnectionMode::Tun { primary_button_style } else { secondary_button_style })
+                    .style(if settings.current_mode == ConnectionMode::Tun {
+                        primary_button_style
+                    } else {
+                        secondary_button_style
+                    })
                     .on_press((callbacks.on_select_mode)(ConnectionMode::Tun)),
-            ].spacing(10),
+            ]
+            .spacing(10),
             if settings.current_mode == ConnectionMode::SystemProxy {
-                text(settings.loc.t("settings.mode_proxy_note")).size(12).color(STATUS_WARNING)
-            } else { text("").size(12) },
-            Space::with_height(8),
-            text("Connection Transport").size(14).color(TEXT_PRIMARY),
-            row![
-                button(text("TCP").size(14)).padding([9, 18])
-                    .style(if settings.transport == TransportMode::Tcp { primary_button_style } else { secondary_button_style })
-                    .on_press((callbacks.on_select_transport)(TransportMode::Tcp)),
-                button(text("WSS (TLS)").size(14)).padding([9, 18])
-                    .style(if settings.transport == TransportMode::Wss { primary_button_style } else { secondary_button_style })
-                    .on_press((callbacks.on_select_transport)(TransportMode::Wss)),
-            ].spacing(10),
-            text(match settings.transport {
-                TransportMode::Tcp => "TCP tunnel (UPN1): maximum compatibility, works through most firewalls and proxies.",
-                TransportMode::Wss => "TLS WebSocket tunnel (wss://): encrypted WebSocket over TLS, ideal for networks that block QUIC or inspect plain WebSocket.",
-            }).size(12).color(TEXT_MUTED),
-            Space::with_height(8),
-            text("DPI Evasion").size(14).color(TEXT_PRIMARY),
-            button(text(format!("DPI vector: {}", dpi_label(settings.dpi_vector))).size(14))
-                .padding([9, 18]).style(secondary_button_style)
-                .on_press((callbacks.on_select_dpi)(next_dpi_vector(settings.dpi_vector).to_string())),
-            text("Splits the first TLS ClientHello and sends a TCP urgent (OOB) byte to bypass SNI-based DPI. Auto also reframes the ClientHello into multiple TLS records and paces early uplink data. Applies to new connections.")
-                .size(12).color(TEXT_MUTED),
-        ].align_x(align).spacing(8),
-    ).padding(16).width(Length::Fill).style(card_style);
+                text(settings.loc.t("settings.mode_proxy_note"))
+                    .size(12)
+                    .color(STATUS_WARNING)
+            } else {
+                text("").size(12)
+            },
+            text(settings.loc.t("settings.mode_transport_note"))
+                .size(12)
+                .color(TEXT_MUTED),
+        ]
+        .align_x(align)
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
+    let mut session_column = column![text(settings.loc.t("settings.session"))
+        .size(16)
+        .color(TEXT_PRIMARY),]
+    .align_x(align)
+    .spacing(8);
+    for row in session_rows(settings.loc, settings.status, settings.stats) {
+        session_column = session_column.push(row);
+    }
+    if !settings.dtls_fingerprint.is_empty() {
+        session_column = session_column
+            .push(
+                text(settings.loc.t("settings.session_dtls"))
+                    .size(13)
+                    .color(TEXT_MUTED),
+            )
+            .push(text(settings.dtls_fingerprint).size(12).color(TEXT_PRIMARY));
+    }
+    let session_card = container(session_column)
+        .padding(16)
+        .width(Length::Fill)
+        .style(card_style);
 
     let split_selected_section: Element<'a, Message> = if settings.split_mode == "selected" {
         column![
@@ -192,6 +287,7 @@ pub fn view<'a, Message: Clone + 'a>(
             .size(22)
             .color(TEXT_PRIMARY),
         mode_card,
+        session_card,
         split_card,
         dns_card,
         preferences,

@@ -39,23 +39,32 @@ pub fn view<'a, Message: Clone + 'a>(
     let state_label = match status.state {
         ConnectionState::Disconnected => loc.t("status.disconnected"),
         ConnectionState::Connecting => loc.t("status.connecting"),
-        ConnectionState::Connected => loc.t("status.connected"),
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => {
+            loc.t("status.connected")
+        }
+        ConnectionState::EndpointReachable => loc.t("status.endpoint_reachable"),
+        ConnectionState::SessionEstablishing => loc.t("status.session_establishing"),
+        ConnectionState::Authenticated => loc.t("status.authenticated"),
         ConnectionState::Reconnecting => loc.t("status.reconnecting"),
         ConnectionState::Disconnecting => loc.t("status.disconnecting"),
         ConnectionState::Error => loc.t("status.error"),
     };
 
     let primary_btn = match status.state {
-        ConnectionState::Connected => button(text(loc.t("action.disconnect")).size(16))
-            .padding([13, 38])
-            .style(danger_button_style)
-            .on_press(on_disconnect),
-        ConnectionState::Connecting | ConnectionState::Reconnecting => {
-            button(text(loc.t("action.cancel")).size(16))
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => {
+            button(text(loc.t("action.disconnect")).size(16))
                 .padding([13, 38])
-                .style(secondary_button_style)
-                .on_press(on_cancel)
+                .style(danger_button_style)
+                .on_press(on_disconnect)
         }
+        ConnectionState::Connecting
+        | ConnectionState::EndpointReachable
+        | ConnectionState::SessionEstablishing
+        | ConnectionState::Authenticated
+        | ConnectionState::Reconnecting => button(text(loc.t("action.cancel")).size(16))
+            .padding([13, 38])
+            .style(secondary_button_style)
+            .on_press(on_cancel),
         ConnectionState::Disconnecting => button(text(loc.t("status.disconnecting")).size(16))
             .padding([13, 38])
             .style(secondary_button_style),
@@ -115,6 +124,14 @@ pub fn view<'a, Message: Clone + 'a>(
                 kv_row(loc.t("home.endpoint"), ep),
                 kv_row(loc.t("home.peer_id"), ltr_isolate(&p.peer_identity)),
                 kv_row(loc.t("home.mode"), mode_label.to_string()),
+                kv_row(
+                    loc.t("home.transport"),
+                    if status.active_transport.is_empty() {
+                        loc.t("home.unavailable").to_string()
+                    } else {
+                        ltr_isolate(&status.active_transport)
+                    },
+                ),
             ]
             .align_x(align)
             .spacing(8),

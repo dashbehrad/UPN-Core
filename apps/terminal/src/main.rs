@@ -14,7 +14,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use upn_shared::configuration::{import_from_file, import_from_uri, is_upn_uri};
+use upn_shared::configuration::{import_from_file, import_from_uri, is_upn_uri, is_v2_uri};
 use upn_shared::ipc::IpcClient;
 
 use crate::app::{InputMode, TuiApp, TuiTab};
@@ -49,7 +49,7 @@ enum Commands {
     Disconnect,
     /// List available configurations
     Profiles,
-    /// Import a UPN configuration (upn://v1/... or .upn file)
+    /// Import a UPN configuration (upn://v1/..., upn://v2/... or .upn file)
     Import { configuration: String },
     /// Run network diagnostics
     Diagnose,
@@ -148,8 +148,9 @@ async fn main() {
             Ok(list) => {
                 for p in list {
                     let mark = if p.active { "*" } else { " " };
+                    let format = if p.is_webrtc() { "v2/webrtc" } else { "v1" };
                     println!(
-                        "[{mark}] {} ({}) — sha256:{}",
+                        "[{mark}] {} ({}) — {format} — sha256:{}",
                         p.profile_name, p.profile_id, p.fingerprint_sha256
                     );
                 }
@@ -167,6 +168,32 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            // A `upn://v2/...` URI (pasted directly or read from a `.upn` file)
+            // is decrypted, signature-checked and stored by the Go core, which
+            // owns the Ed25519 profile verification keys, so it goes through
+            // IPC as-is instead of the local v1 importer.
+            let v2_uri = if is_upn_uri(&configuration) {
+                Some(configuration.clone())
+            } else {
+                std::fs::read_to_string(&configuration)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| is_upn_uri(s))
+            }
+            .filter(|u| is_v2_uri(u));
+            if let Some(uri) = v2_uri {
+                match ipc.import_profile_uri(&uri, &password).await {
+                    Ok(sum) => println!(
+                        "Imported '{}' (WebRTC v2, sha256: {})",
+                        sum.profile_name, sum.fingerprint_sha256
+                    ),
+                    Err(e) => {
+                        eprintln!("Core import failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             let prof_res = if is_upn_uri(&configuration) {
                 import_from_uri(&configuration, &password)
             } else {
@@ -236,6 +263,16 @@ fn handle_server_command(action: ServerCommands) {
                         println!("Server certificate pin: {}", pin.trim());
                     }
                 }
+                if let Ok(pin) = std::fs::read_to_string(server_mgmt::WEBRTC_PIN_PATH) {
+                    if !pin.trim().is_empty() {
+                        println!("WebRTC DTLS fingerprint: {}", pin.trim());
+                    }
+                }
+                if let Ok(pubkey) = std::fs::read_to_string(server_mgmt::WEBRTC_IDENTITY_PUB_PATH) {
+                    if !pubkey.trim().is_empty() {
+                        println!("Profile signing identity (Ed25519): {}", pubkey.trim());
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("UPN server is not installed ({e})");
@@ -249,8 +286,12 @@ fn handle_server_command(action: ServerCommands) {
                 .unwrap_or_default();
             for c in clients {
                 println!(
-                    "{} | {} | {} | revoked={}",
-                    c.client_id, c.name, c.ipv4_cidr, c.revoked
+                    "{} | {} | {} | webrtc={} | revoked={}",
+                    c.client_id,
+                    c.name,
+                    c.ipv4_cidr,
+                    !c.credential_key.is_empty(),
+                    c.revoked
                 );
             }
         }
@@ -324,6 +365,9 @@ async fn tui_loop(
         if let Ok(mt) = ipc.get_metrics().await {
             app.metrics = mt;
         }
+        if let Ok(stats) = ipc.get_stats().await {
+            app.stats = stats;
+        }
         if let Ok(pr) = ipc.list_profiles().await {
             app.profiles = pr;
         }
@@ -351,14 +395,28 @@ async fn tui_loop(
                             app.input_mode = InputMode::Normal;
                         }
                         KeyCode::Enter => {
-                            match import_from_uri(&app.uri_buf, &app.pass_buf) {
-                                Ok(prof) => match ipc.import_profile(&prof).await {
+                            let uri = app.uri_buf.trim().to_string();
+                            if is_v2_uri(&uri) {
+                                match ipc.import_profile_uri(&uri, &app.pass_buf).await {
                                     Ok(sum) => {
-                                        app.message = Some(format!("Imported {}", sum.profile_name))
+                                        app.message = Some(format!(
+                                            "Imported {} (WebRTC v2)",
+                                            sum.profile_name
+                                        ))
                                     }
                                     Err(e) => app.message = Some(e.to_string()),
-                                },
-                                Err(e) => app.message = Some(e.to_string()),
+                                }
+                            } else {
+                                match import_from_uri(&uri, &app.pass_buf) {
+                                    Ok(prof) => match ipc.import_profile(&prof).await {
+                                        Ok(sum) => {
+                                            app.message =
+                                                Some(format!("Imported {}", sum.profile_name))
+                                        }
+                                        Err(e) => app.message = Some(e.to_string()),
+                                    },
+                                    Err(e) => app.message = Some(e.to_string()),
+                                }
                             }
                             app.uri_buf.clear();
                             app.pass_buf.clear();

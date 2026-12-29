@@ -9,6 +9,13 @@ pub fn is_upn_uri(input: &str) -> bool {
     input.trim().starts_with("upn://")
 }
 
+/// True for a WebRTC (`upn://v2/`) profile URI. These carry a signed profile
+/// with the server's DTLS fingerprint and are decoded and verified by the Go
+/// core (`import_profile` with `uri` + `password`), not by this crate.
+pub fn is_v2_uri(input: &str) -> bool {
+    input.trim().starts_with("upn://v2/")
+}
+
 pub fn validate_uri_prefix(input: &str) -> Result<()> {
     let trimmed = input.trim();
     if !trimmed.starts_with("upn://") {
@@ -75,4 +82,20 @@ pub fn import_from_file(path: &Path, password: &str) -> Result<CanonicalProfile>
 
 pub fn export_to_uri(profile: &CanonicalProfile, password: &str) -> Result<String> {
     encrypt_profile(profile, password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_uri_detection() {
+        assert!(is_v2_uri("upn://v2/eyJ2ZXJzaW9uIjoy"));
+        assert!(is_v2_uri("  upn://v2/abc  "));
+        assert!(!is_v2_uri("upn://v1/abc"));
+        assert!(!is_v2_uri("https://example.com"));
+        assert!(is_upn_uri("upn://v2/abc"));
+        // v1-only validation still rejects v2; v2 URIs go to the Go core.
+        assert!(validate_uri_prefix("upn://v2/abc").is_err());
+    }
 }

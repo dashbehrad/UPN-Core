@@ -75,6 +75,13 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
                 Line::from(format!("Server Node: {} ({})", cfg.display_name, cfg.role)),
                 Line::from(format!("Endpoint: {}", cfg.public_endpoint)),
                 Line::from(format!("Transports: {:?}", cfg.transports)),
+                Line::from(match cfg.webrtc_port {
+                    Some(port) if !cfg.webrtc_alt_ports.is_empty() => {
+                        format!("WebRTC UDP: {port} (alt {:?})", cfg.webrtc_alt_ports)
+                    }
+                    Some(port) => format!("WebRTC UDP: {port}"),
+                    None => "WebRTC UDP: not configured (legacy v1 enrollment)".to_string(),
+                }),
                 Line::from(format!("Registered Clients: {}", app.server_clients.len())),
                 Line::from(format!(
                     "VPN Subnet: {} | MTU: {}",
@@ -92,8 +99,12 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     }
 
     let st_color = match app.status.state {
-        ConnectionState::Connected => Color::Green,
-        ConnectionState::Connecting | ConnectionState::Reconnecting => Color::Yellow,
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => Color::Green,
+        ConnectionState::Connecting
+        | ConnectionState::EndpointReachable
+        | ConnectionState::SessionEstablishing
+        | ConnectionState::Authenticated
+        | ConnectionState::Reconnecting => Color::Yellow,
         ConnectionState::Error => Color::Red,
         _ => Color::Gray,
     };
@@ -114,11 +125,28 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         .map(|m| format!("{m} ms"))
         .unwrap_or_else(|| loc.t("home.unavailable").to_string());
 
-    let lines = vec![
+    let state_label = if app.status.stage.is_empty() {
+        format!("{:?}", app.status.state)
+    } else {
+        format!("{:?} ({})", app.status.state, app.status.stage)
+    };
+    let transport_line = match (
+        app.status.transport.as_str(),
+        app.status.active_transport.is_empty(),
+    ) {
+        ("legacy", true) => app.status.active_transport.clone(),
+        ("legacy", false) => format!("legacy / {}", app.status.active_transport),
+        (profile_transport, true) => profile_transport.to_string(),
+        (profile_transport, false) => {
+            format!("{profile_transport} / {}", app.status.active_transport)
+        }
+    };
+
+    let mut lines = vec![
         Line::from(vec![
             Span::raw("Status: "),
             Span::styled(
-                format!("{:?}", app.status.state),
+                state_label,
                 Style::default().fg(st_color).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -128,33 +156,54 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
             active_name
         )),
         Line::from(format!("{}: {}", loc.t("home.mode"), mode_str)),
-        Line::from(format!(
-            "{}: {}",
-            loc.t("home.transport"),
-            app.status.active_transport
-        )),
-        Line::from(format!("{}: {}", loc.t("home.ping"), ping)),
-        Line::from(format!(
-            "{}: {} KB/s",
-            loc.t("home.download"),
-            app.metrics.download_bps / 1024
-        )),
-        Line::from(format!(
-            "{}: {} KB/s",
-            loc.t("home.upload"),
-            app.metrics.upload_bps / 1024
-        )),
-        Line::from(format!(
-            "{}: {} s",
-            loc.t("home.duration"),
-            app.metrics.session_duration_secs
-        )),
-        Line::from(format!(
-            "{}: {}",
-            loc.t("settings.dns_effective"),
-            app.dns.effective.primary_v4
-        )),
+        Line::from(format!("{}: {}", loc.t("home.transport"), transport_line)),
     ];
+    if !app.status.endpoint.is_empty() || !app.stats.vpn_ip.is_empty() {
+        lines.push(Line::from(format!(
+            "Endpoint: {} | VPN IP: {}",
+            app.status.endpoint, app.stats.vpn_ip
+        )));
+    }
+    lines.push(Line::from(format!("{}: {}", loc.t("home.ping"), ping)));
+    lines.push(Line::from(format!(
+        "{}: {} KB/s",
+        loc.t("home.download"),
+        app.metrics.download_bps / 1024
+    )));
+    lines.push(Line::from(format!(
+        "{}: {} KB/s",
+        loc.t("home.upload"),
+        app.metrics.upload_bps / 1024
+    )));
+    lines.push(Line::from(format!(
+        "{}: {} s",
+        loc.t("home.duration"),
+        app.metrics.session_duration_secs
+    )));
+    if let Some(s) = &app.stats.session {
+        lines.push(Line::from(format!(
+            "TUN: tx {} frames / {} B (dropped {}) | rx {} frames / {} B",
+            s.tun_tx_frames, s.tun_tx_bytes, s.tun_tx_dropped, s.tun_rx_frames, s.tun_rx_bytes
+        )));
+        lines.push(Line::from(format!(
+            "Streams: {} opened / {} failed | {} B up / {} B down | DNS {} (fail {})",
+            s.streams_opened,
+            s.streams_failed,
+            s.stream_bytes_up,
+            s.stream_bytes_down,
+            s.dns_queries,
+            s.dns_failures
+        )));
+        lines.push(Line::from(format!(
+            "Probes: {} ok / {} failed | Ctrl RTT: {:.2} ms | Reconnects: {}",
+            s.probes_ok, s.probes_failed, s.last_ctrl_rtt_ms, s.reconnects
+        )));
+    }
+    lines.push(Line::from(format!(
+        "{}: {}",
+        loc.t("settings.dns_effective"),
+        app.dns.effective.primary_v4
+    )));
 
     let p = Paragraph::new(lines).block(
         Block::default()
@@ -166,7 +215,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 
 fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     if app.input_mode == InputMode::ImportUri {
-        let p = Paragraph::new(format!("upn://v1/... > {}", app.uri_buf)).block(
+        let p = Paragraph::new(format!("upn://v1/... or upn://v2/... > {}", app.uri_buf)).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(loc.t("action.import")),
@@ -196,8 +245,9 @@ fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
             } else {
                 " "
             };
+            let format_tag = if p.is_webrtc() { "v2" } else { "v1" };
             ListItem::new(format!(
-                "{cursor} [{marker}] {} | {} | sha256:{}",
+                "{cursor} [{marker}] [{format_tag}] {} | {} | sha256:{}",
                 p.profile_name,
                 p.server_endpoints.first().cloned().unwrap_or_default(),
                 p.fingerprint_sha256.chars().take(12).collect::<String>()
@@ -222,11 +272,23 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         )),
         Line::from(format!("{}: {:?}", loc.t("settings.mode"), app.status.mode)),
         Line::from(format!(
+            "{}: {} (from the active profile)",
+            loc.t("home.transport"),
+            app.status.transport.as_str()
+        )),
+        Line::from(format!(
+            "{}: {:?} / {}",
+            "Split tunnel",
+            app.status.split_mode,
+            app.status.split_selected.join(", ")
+        )),
+        Line::from(format!(
             "{}: {} / {}",
             loc.t("settings.dns_effective"),
             app.dns.effective.primary_v4,
             app.dns.effective.secondary_v4
         )),
+        Line::from(loc.t("settings.mode_transport_note")),
         Line::from("Press M to switch mode (System Proxy / TUN)."),
     ];
     let p = Paragraph::new(lines).block(
@@ -258,7 +320,9 @@ fn draw_diagnostics(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 }
 
 fn draw_about(f: &mut Frame, area: Rect, _app: &TuiApp, loc: Localizer) {
-    let p = Paragraph::new("UPN — Ultimate Private Network\nRust Terminal UI + Go VPN Core\nProtocol v1 (Argon2id + XChaCha20-Poly1305)")
+    let p = Paragraph::new(
+        "UPN — Ultimate Private Network\nRust Terminal UI + Go VPN Core\nLegacy profiles: protocol v1 (Argon2id + XChaCha20-Poly1305)\nWebRTC profiles: upn://v2 (Ed25519-signed, DTLS-bound, tun/dns/ctrl/s-N channels)",
+    )
         .block(Block::default().borders(Borders::ALL).title(loc.t("nav.about")));
     f.render_widget(p, area);
 }
