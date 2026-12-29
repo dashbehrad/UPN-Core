@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -103,6 +104,8 @@ type Listener struct {
 	maxSessionsRejected atomic.Uint64
 	createFailed        atomic.Uint64
 	resumeHits          atomic.Uint64
+	resumeMisses        atomic.Uint64
+	resumeExpired       atomic.Uint64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -200,6 +203,8 @@ func (l *Listener) Counters() ListenerCounters {
 		MaxSessions:     l.maxSessionsRejected.Load(),
 		CreateFailed:    l.createFailed.Load(),
 		ResumeHits:      l.resumeHits.Load(),
+		ResumeMisses:    l.resumeMisses.Load(),
+		ResumeExpired:   l.resumeExpired.Load(),
 	}
 }
 
@@ -306,8 +311,19 @@ func (l *Listener) createSession(e entry) error {
 		echoHash: sha256.New(),
 	}
 	pc.OnDataChannel(s.onDataChannel)
+	// Disconnected counts as dead on the server as well as on the client
+	// (client.go): after the ICE disconnect timeout the session can neither
+	// send nor receive, so closing it at once (a) frees the lease into the
+	// resume grace one failed-timeout earlier and (b) removes the session's
+	// address mapping from the listener mux, so a client that redials from
+	// the same source address (same NAT mapping or a re-used port) reaches
+	// onUnhandledPacket and gets a new session instead of being dispatched to
+	// the dead one. Measured in M6: without this, a redial from the same
+	// address inside the 25-30 s window failed with "ctrl channel did not
+	// open in time".
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) {
-		if state == pion.PeerConnectionStateFailed || state == pion.PeerConnectionStateClosed {
+		switch state {
+		case pion.PeerConnectionStateDisconnected, pion.PeerConnectionStateFailed, pion.PeerConnectionStateClosed:
 			s.Close()
 		}
 	})
@@ -391,6 +407,10 @@ func (l *Listener) claimToken(tok [16]byte, s *ServerSession) ([16]byte, bool) {
 	e, ok := l.tokens[tok]
 	if !ok || e.clientID != s.clientID {
 		l.mu.Unlock()
+		// A token that cannot be honoured is a miss: the caller allocates a
+		// fresh lease instead of taking one over.
+		l.resumeMisses.Add(1)
+		log.Printf("upn webrtc: resume token miss for client %s (unknown, expired or another client's); allocating a new lease", s.clientID)
 		return [16]byte{}, false
 	}
 	// Rotate the token on every claim: the token that travelled on the old
@@ -447,6 +467,8 @@ func (l *Listener) expireToken(tok [16]byte) {
 	delete(l.tokens, tok)
 	lease := e.lease
 	l.mu.Unlock()
+	l.resumeExpired.Add(1)
+	log.Printf("upn webrtc: resume grace expired for client %s lease %s; releasing it", e.clientID, FormatIPv4(lease))
 	l.releaseLease(lease)
 }
 

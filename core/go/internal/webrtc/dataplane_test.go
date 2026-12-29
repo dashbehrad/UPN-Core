@@ -996,8 +996,17 @@ func TestResumeSameLease(t *testing.T) {
 	if res, _, _, _ := dp.counts(); res != 2 {
 		t.Fatalf("reserve calls = %d, want 2", res)
 	}
-	if lc := l.Counters(); lc.ResumeHits != 2 {
+	lc := l.Counters()
+	if lc.ResumeHits != 2 {
 		t.Fatalf("ResumeHits = %d after an expired token, want 2", lc.ResumeHits)
+	}
+	// The expiry released the lease once and the expired token counted as a
+	// miss (the state machine's two terminal counters).
+	if lc.ResumeExpired != 1 {
+		t.Fatalf("ResumeExpired = %d, want 1", lc.ResumeExpired)
+	}
+	if lc.ResumeMisses != 1 {
+		t.Fatalf("ResumeMisses = %d, want 1", lc.ResumeMisses)
 	}
 }
 
@@ -1027,8 +1036,12 @@ func TestResumeTokenNotBoundToClient(t *testing.T) {
 	if sess2.Auth.VPNIP == FormatIPv4(lease) {
 		t.Fatalf("carol resumed alice's lease %s with alice's token", FormatIPv4(lease))
 	}
-	if lc := l.Counters(); lc.ResumeHits != 0 {
+	lc := l.Counters()
+	if lc.ResumeHits != 0 {
 		t.Fatalf("ResumeHits = %d, want 0", lc.ResumeHits)
+	}
+	if lc.ResumeMisses != 1 {
+		t.Fatalf("ResumeMisses = %d, want 1 (another client's token is a miss)", lc.ResumeMisses)
 	}
 }
 

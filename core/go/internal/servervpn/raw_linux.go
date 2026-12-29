@@ -88,6 +88,9 @@ type RawServer struct {
 
 	// stats are the per-hop counters (see raw_stats.go).
 	stats rawStats
+
+	// hardening records what applyHardening applied (see raw_hardening_linux.go).
+	hardening Hardening
 }
 
 type rawClient struct {
@@ -193,8 +196,13 @@ func createTun(name string) (*os.File, error) {
 func runCmd(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	// ProtectSystem=strict leaves /run read-only in the systemd unit; keep the
-	// xtables lock file inside the writable state directory.
-	cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE=/run/upn/xtables.lock")
+	// xtables lock file inside the writable state directory (RuntimeDirectory=upn
+	// creates it). Outside systemd (lab, container) that directory may not
+	// exist, and the xtables tools then fail to create the lock file; fall
+	// back to their default (/run/xtables.lock) in that case.
+	if fi, err := os.Stat("/run/upn"); err == nil && fi.IsDir() {
+		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE=/run/upn/xtables.lock")
+	}
 	out, err := cmd.CombinedOutput()
 	trimmed := strings.TrimSpace(string(out))
 	if err != nil {
@@ -214,6 +222,10 @@ func (s *RawServer) configure(gateway uint32) error {
 	}
 	enableForwarding()
 	s.setupNAT()
+	h := s.applyHardening()
+	s.mu.Lock()
+	s.hardening = h
+	s.mu.Unlock()
 	if s.gatewayDNS != "" {
 		log.Printf("upn: raw tunnel interface %s up (%s, mtu %d, in-tunnel DNS %s -> upstreams %v)", s.cfg.Interface, addr, s.cfg.MTU, s.gatewayDNS, s.dnsUpstreams)
 	} else {
@@ -288,6 +300,13 @@ func (s *RawServer) readLoop() {
 			return
 		}
 		s.stats.tunRead.Add(1)
+		if n > s.cfg.MTU {
+			// The TUN MTU is the tunnel MTU, so the kernel should never hand
+			// up a larger packet; drop it rather than queue something the
+			// client's TUN cannot accept (and would have to fragment).
+			s.stats.txOversize.Add(1)
+			continue
+		}
 		if n < 20 || buf[0]>>4 != 4 {
 			continue
 		}
@@ -471,6 +490,10 @@ func (s *RawServer) handleClientPacket(c *rawClient, assigned [4]byte, pkt []byt
 	s.stats.rxBytes.Add(uint64(len(pkt)))
 	if len(pkt) < 20 || pkt[0]>>4 != 4 {
 		s.stats.rxInvalid.Add(1)
+		return nil
+	}
+	if len(pkt) > s.cfg.MTU {
+		s.stats.rxOversize.Add(1)
 		return nil
 	}
 	var src, dst [4]byte

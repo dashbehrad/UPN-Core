@@ -258,6 +258,16 @@ ensure_runtime_tools() {
   if ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
     (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || true
   fi
+  # WebRTC hardening (M6) installs an IPv6 guard on the tunnel interface
+  # (ip6tables, or nft) and an MSS clamp (iptables TCPMSS, or nft). ip6tables
+  # ships with the iptables package; nft is the fallback on kernels without
+  # the xt_TCPMSS target. A missing tool only skips the rule, not upnd.
+  if ! command -v ip6tables >/dev/null 2>&1; then
+    (apt-get update -qq && apt-get install -y -qq iptables) >/dev/null 2>&1 || true
+  fi
+  if ! command -v nft >/dev/null 2>&1; then
+    (apt-get update -qq && apt-get install -y -qq nftables) >/dev/null 2>&1 || true
+  fi
   # Raw IPv4 tunnels (UPN2 / UPN2U) need IPv4 forwarding on the server.
   if [[ -d /etc/sysctl.d ]]; then
     echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-upn-forward.conf

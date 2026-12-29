@@ -47,7 +47,8 @@ func (*RawServer) AttachClientKeepLease([4]byte, func([]byte)) func() {
 
 func (*RawServer) InjectClientPacket([4]byte, []byte) {}
 
-func (*RawServer) Info() (int, string) { return 0, "" }
+func (*RawServer) Info() (int, string)  { return 0, "" }
+func (*RawServer) Hardening() Hardening { return Hardening{} }
 
 func (*RawServer) Close() error { return nil }
 

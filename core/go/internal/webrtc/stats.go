@@ -96,4 +96,11 @@ type ListenerCounters struct {
 	MaxSessions     uint64            `json:"max_sessions_rejected"`
 	CreateFailed    uint64            `json:"create_failed"`
 	ResumeHits      uint64            `json:"resume_hits"`
+	// ResumeMisses counts resume tokens that were presented in AUTH but could
+	// not be honoured: unknown, expired after the grace, or belonging to
+	// another client. The session gets a fresh lease.
+	ResumeMisses uint64 `json:"resume_misses"`
+	// ResumeExpired counts leases whose resume grace ran out without a claim;
+	// the lease was released and can be allocated again.
+	ResumeExpired uint64 `json:"resume_expired"`
 }

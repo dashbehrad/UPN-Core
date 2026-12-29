@@ -288,8 +288,16 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 			}
 		}
 	})
+	// A stall longer than the ICE disconnected timeout leaves the PeerConnection
+	// in the disconnected state: ICE is no longer exchanging checks, so the
+	// session can neither send nor receive until the network comes back, and
+	// pion would only declare it failed one failed-timeout later. Treat it as
+	// dead right away: Done() fires, the controller closes the session and
+	// redials on fresh sockets with the resume token, so a short network change
+	// costs a reconnect instead of a dead tunnel (see docs §8, M6).
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) {
-		if state == pion.PeerConnectionStateFailed || state == pion.PeerConnectionStateClosed {
+		switch state {
+		case pion.PeerConnectionStateFailed, pion.PeerConnectionStateClosed, pion.PeerConnectionStateDisconnected:
 			s.closeDone()
 			select {
 			case failCh <- fmt.Errorf("webrtc: peer connection %s", state):
