@@ -6,13 +6,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import com.sun.net.httpserver.HttpServer;
-
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class DataPathProbeTest {
@@ -95,18 +100,13 @@ public class DataPathProbeTest {
 
     @Test
     public void lookupFallsBackAcrossEndpointsUntilValidPublicIp() throws Exception {
-        AtomicInteger okHits = new AtomicInteger();
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/blocked", exchange -> respond(exchange, 200, "{\"ip\":\"10.10.34.36\",\"success\":false,\"message\":\"Reserved range\"}"));
-        server.createContext("/hijack", exchange -> respond(exchange, 200, "10.10.34.36\n"));
-        server.createContext("/error", exchange -> respond(exchange, 500, "internal error"));
-        server.createContext("/ok", exchange -> {
-            okHits.incrementAndGet();
-            respond(exchange, 200, "{\"ip\":\"185.19.33.21\",\"success\":true,\"type\":\"IPv4\"}");
-        });
-        server.start();
-        try {
-            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        try (LocalHttpServer server = new LocalHttpServer()) {
+            server.route("/blocked", 200,
+                    "{\"ip\":\"10.10.34.36\",\"success\":false,\"message\":\"Reserved range\"}");
+            server.route("/hijack", 200, "10.10.34.36\n");
+            server.route("/error", 500, "internal error");
+            server.route("/ok", 200, "{\"ip\":\"185.19.33.21\",\"success\":true,\"type\":\"IPv4\"}");
+            String base = "http://127.0.0.1:" + server.port();
             DataPathProbe.Endpoint[] endpoints = new DataPathProbe.Endpoint[]{
                     new DataPathProbe.Endpoint(base + "/blocked", true),
                     new DataPathProbe.Endpoint(base + "/hijack", false),
@@ -117,42 +117,30 @@ public class DataPathProbeTest {
             assertTrue("lookup should succeed through the last endpoint: " + result.error, result.ok());
             assertEquals("185.19.33.21", result.ip);
             assertEquals(4, result.attempts);
-            assertEquals(1, okHits.get());
-        } finally {
-            server.stop(0);
+            assertEquals(1, server.hits("/ok"));
         }
     }
 
     @Test
     public void lookupRejectsHostnameResolvingToPrivateAddress() throws Exception {
-        AtomicInteger hits = new AtomicInteger();
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/should-not-hit", exchange -> {
-            hits.incrementAndGet();
-            respond(exchange, 200, "{\"ip\":\"185.19.33.21\",\"success\":true}");
-        });
-        server.start();
-        try {
-            String url = "http://localhost:" + server.getAddress().getPort() + "/should-not-hit";
+        try (LocalHttpServer server = new LocalHttpServer()) {
+            server.route("/should-not-hit", 200, "{\"ip\":\"185.19.33.21\",\"success\":true}");
+            String url = "http://localhost:" + server.port() + "/should-not-hit";
             DataPathProbe.Result result = DataPathProbe.lookup(
                     new DataPathProbe.Endpoint[]{new DataPathProbe.Endpoint(url, true)}, "UPN-Android/1.0.0");
             assertFalse("a hostname resolving to 127.0.0.1 must be skipped as hijacked", result.ok());
             assertNotNull(result.error);
             assertTrue("error should explain the non-public DNS answer: " + result.error,
                     result.error.contains("not a public address"));
-            assertEquals("no HTTP request should be made to a hijacked hostname", 0, hits.get());
-        } finally {
-            server.stop(0);
+            assertEquals("no HTTP request should be made to a hijacked hostname", 0, server.hits("/should-not-hit"));
         }
     }
 
     @Test
     public void lookupReportsNonPublicAddressWhenEveryEndpointIsHijacked() throws Exception {
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/hijack", exchange -> respond(exchange, 200, "10.10.34.36\n"));
-        server.start();
-        try {
-            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        try (LocalHttpServer server = new LocalHttpServer()) {
+            server.route("/hijack", 200, "10.10.34.36\n");
+            String base = "http://127.0.0.1:" + server.port();
             DataPathProbe.Result result = DataPathProbe.lookup(new DataPathProbe.Endpoint[]{
                     new DataPathProbe.Endpoint(base + "/hijack", false),
                     new DataPathProbe.Endpoint(base + "/hijack", false),
@@ -163,17 +151,99 @@ public class DataPathProbeTest {
             assertTrue("error should mention the hijacked address: " + result.error,
                     result.error.contains("10.10.34.36"));
             assertEquals(2, result.attempts);
-        } finally {
-            server.stop(0);
         }
     }
 
-    private static void respond(com.sun.net.httpserver.HttpExchange exchange, int status, String body) throws java.io.IOException {
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().add("Content-Type", "application/json");
-        exchange.sendResponseHeaders(status, bytes.length);
-        try (OutputStream out = exchange.getResponseBody()) {
-            out.write(bytes);
+    /**
+     * Minimal HTTP/1.1 stub for the JVM tests. The Android unit-test classpath
+     * does not include com.sun.net.httpserver, so the stub is a plain
+     * ServerSocket that answers one request per connection and closes it.
+     */
+    private static final class LocalHttpServer implements AutoCloseable {
+        private final ServerSocket server;
+        private final Thread thread;
+        private final Map<String, String[]> routes = new ConcurrentHashMap<>();
+        private final Map<String, AtomicInteger> hits = new ConcurrentHashMap<>();
+        private volatile boolean running = true;
+
+        LocalHttpServer() throws IOException {
+            server = new ServerSocket();
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            thread = new Thread(this::serve, "test-http");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void route(String path, int status, String body) {
+            routes.put(path, new String[]{String.valueOf(status), body});
+        }
+
+        int port() {
+            return server.getLocalPort();
+        }
+
+        int hits(String path) {
+            AtomicInteger count = hits.get(path);
+            return count == null ? 0 : count.get();
+        }
+
+        private void serve() {
+            while (running) {
+                try (Socket client = server.accept()) {
+                    client.setSoTimeout(5000);
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                    String requestLine = reader.readLine();
+                    if (requestLine == null) {
+                        continue;
+                    }
+                    String line;
+                    while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                        // discard request headers
+                    }
+                    String path = pathOf(requestLine);
+                    hits.computeIfAbsent(path, key -> new AtomicInteger()).incrementAndGet();
+                    String[] route = routes.get(path);
+                    int status = route == null ? 404 : Integer.parseInt(route[0]);
+                    String body = route == null ? "not found" : route[1];
+                    byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                    String head = "HTTP/1.1 " + status + (status == 200 ? " OK" : " Error")
+                            + "\r\nContent-Type: application/json"
+                            + "\r\nContent-Length: " + bytes.length
+                            + "\r\nConnection: close\r\n\r\n";
+                    OutputStream out = client.getOutputStream();
+                    out.write(head.getBytes(StandardCharsets.US_ASCII));
+                    out.write(bytes);
+                    out.flush();
+                } catch (IOException e) {
+                    // A closed server socket ends the loop; per-connection
+                    // failures are ignored so one bad request cannot stop it.
+                }
+            }
+        }
+
+        private static String pathOf(String requestLine) {
+            String[] parts = requestLine.split(" ");
+            String path = parts.length > 1 ? parts[1] : "/";
+            int query = path.indexOf('?');
+            if (query >= 0) {
+                path = path.substring(0, query);
+            }
+            return path;
+        }
+
+        @Override
+        public void close() {
+            running = false;
+            try {
+                server.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                thread.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
