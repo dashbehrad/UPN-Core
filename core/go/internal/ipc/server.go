@@ -234,6 +234,8 @@ func (s *Server) dispatch(req Request) Response {
 	switch req.Operation {
 	case "get_status":
 		return okResp(s.ctrl.Status())
+	case "get_stats":
+		return okResp(s.ctrl.Stats())
 	case "connect":
 		var p struct {
 			ProfileID string `json:"profile_id"`
@@ -257,12 +259,22 @@ func (s *Server) dispatch(req Request) Response {
 		return okResp(s.ctrl.Profiles().List())
 	case "import_profile":
 		var p struct {
-			Profile config.CanonicalProfile `json:"profile"`
+			Profile  config.CanonicalProfile `json:"profile"`
+			URI      string                  `json:"uri"`
+			Password string                  `json:"password"`
 		}
 		if err := json.Unmarshal(req.Payload, &p); err != nil {
 			return errResp("InvalidConfiguration", "error.invalid_configuration", err.Error())
 		}
-		sum, err := s.ctrl.Profiles().Import(p.Profile)
+		prof := p.Profile
+		if p.URI != "" {
+			decoded, err := config.DecryptURI(p.URI, p.Password)
+			if err != nil {
+				return errResp("InvalidConfiguration", "error.invalid_configuration", err.Error())
+			}
+			prof = *decoded
+		}
+		sum, err := s.ctrl.Profiles().Import(prof)
 		if err != nil {
 			return errResp("InvalidConfiguration", "error.invalid_configuration", err.Error())
 		}
@@ -296,7 +308,7 @@ func (s *Server) dispatch(req Request) Response {
 		if err := json.Unmarshal(req.Payload, &cfg); err != nil {
 			return errResp("DNSConfigurationFailed", "error.dns_failed", err.Error())
 		}
-		connected := s.ctrl.Status().State == controller.StateConnected
+		connected := controller.IsOperational(s.ctrl.Status().State)
 		if err := s.ctrl.DNS().Set(cfg, connected); err != nil {
 			return errResp("DNSConfigurationFailed", "error.dns_failed", err.Error())
 		}

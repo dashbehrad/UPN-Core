@@ -415,6 +415,15 @@ func (s *Session) onDNSMessage(m pion.DataChannelMessage) {
 // the dns channel. A non-empty DNSReply.Error is returned as an error along
 // with the reply.
 func (s *Session) Resolve(ctx context.Context, name string, qtype uint16) (DNSReply, error) {
+	s.counters.dnsQueries.Add(1)
+	reply, err := s.resolve(ctx, name, qtype)
+	if err != nil {
+		s.counters.dnsFailures.Add(1)
+	}
+	return reply, err
+}
+
+func (s *Session) resolve(ctx context.Context, name string, qtype uint16) (DNSReply, error) {
 	if s.dns == nil {
 		return DNSReply{}, errors.New("webrtc: dns channel not open")
 	}
@@ -515,6 +524,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 			n := copy(p, st.buf)
 			st.buf = st.buf[n:]
 			st.mu.Unlock()
+			if st.sess != nil {
+				st.sess.counters.streamBytesDown.Add(uint64(n))
+			}
 			return n, nil
 		}
 		if st.remoteErr != nil {
@@ -549,10 +561,16 @@ func (st *Stream) Write(p []byte) (int, error) {
 		frame[0] = frameData
 		copy(frame[1:], p[:n])
 		if err := st.dc.Send(frame); err != nil {
+			if st.sess != nil && written > 0 {
+				st.sess.counters.streamBytesUp.Add(uint64(written))
+			}
 			return written, err
 		}
 		written += n
 		p = p[n:]
+	}
+	if st.sess != nil && written > 0 {
+		st.sess.counters.streamBytesUp.Add(uint64(written))
 	}
 	return written, nil
 }
@@ -597,6 +615,16 @@ func (st *Stream) Close() error {
 // OpenStream opens an s-N data channel and asks the server to dial target
 // ("host:port"). It returns after the server replies open_ok.
 func (s *Session) OpenStream(ctx context.Context, target string) (*Stream, error) {
+	st, err := s.openStream(ctx, target)
+	if err != nil {
+		s.counters.streamsFailed.Add(1)
+		return nil, err
+	}
+	s.counters.streamsOpened.Add(1)
+	return st, nil
+}
+
+func (s *Session) openStream(ctx context.Context, target string) (*Stream, error) {
 	if s.closed.Load() {
 		return nil, errors.New("webrtc: session closed")
 	}

@@ -76,7 +76,14 @@ func (p *LocalProxy) currentDPI() dpi.Vector {
 // copyClientToUpstream relays the local client stream to the tunnel, applying
 // the configured DPI-evasion mutation to the first TLS ClientHello flight and
 // pacing/OOB shielding to the following uplink bytes.
-func (p *LocalProxy) copyClientToUpstream(upstream net.Conn, br *bufio.Reader) {
+func (p *LocalProxy) copyClientToUpstream(upstream net.Conn, br *bufio.Reader) error {
+	// s-N streams are SCTP messages inside DTLS: there is no TCP urgent byte
+	// or TCP segment to shape, and the legacy DPI-evasion vectors are removed
+	// at M8. Relay the bytes untouched.
+	if _, ok := upstream.(*streamConn); ok {
+		_, err := io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
+		return err
+	}
 	vec := p.currentDPI()
 	buf := make([]byte, 32*1024)
 	n := readFirstFlight(br, buf)
@@ -86,15 +93,16 @@ func (p *LocalProxy) copyClientToUpstream(upstream net.Conn, br *bufio.Reader) {
 		p.txBytes.Add(uint64(n))
 		if vec.IsOff() || !dpi.MutateClientHello(em, first, vec) {
 			if _, err := upstream.Write(first); err != nil {
-				return
+				return err
 			}
 		}
 	}
 	if vec.IsOff() || (vec.UplinkPacingBytes <= 0 && !vec.UplinkOOB) {
-		_, _ = io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
-		return
+		_, err := io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
+		return err
 	}
 	p.copyUplinkShield(upstream, br, vec)
+	return nil
 }
 
 // copyUplinkShield fragments and paces the start of the post-ClientHello

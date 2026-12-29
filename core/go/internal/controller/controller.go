@@ -16,6 +16,8 @@ import (
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/splittunnel"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
+	"github.com/upn-network/upn/core/go/internal/transportiface"
+	"github.com/upn-network/upn/core/go/internal/webrtc"
 	"github.com/upn-network/upn/core/go/transport"
 	"github.com/upn-network/upn/core/go/tunnel"
 )
@@ -29,6 +31,16 @@ const (
 	StateReconnecting  ConnectionState = "Reconnecting"
 	StateDisconnecting ConnectionState = "Disconnecting"
 	StateError         ConnectionState = "Error"
+
+	// WebRTC session states (plan §8). They are passed through in order:
+	// EndpointReachable (profile valid, UDP socket bound) ->
+	// SessionEstablishing (STUN/DTLS) -> Authenticated (AUTH_OK) ->
+	// DataPlaneOperational (in-tunnel probe answered). Any failure ends in
+	// Error with Stage naming the failed step.
+	StateEndpointReachable    ConnectionState = "EndpointReachable"
+	StateSessionEstablishing  ConnectionState = "SessionEstablishing"
+	StateAuthenticated        ConnectionState = "Authenticated"
+	StateDataPlaneOperational ConnectionState = "DataPlaneOperational"
 )
 
 type ConnectionMode string
@@ -48,10 +60,13 @@ const transportUPN1WSS = "upn1_wss"
 const (
 	TransportTCP = "tcp"
 	TransportWSS = "wss"
+	// TransportWebRTC selects the upn://v2 WebRTC Direct data plane.
+	TransportWebRTC = "webrtc"
 )
 
 type StatusSnapshot struct {
 	State            ConnectionState `json:"state"`
+	Stage            string          `json:"stage,omitempty"`
 	ActiveProfileID  string          `json:"active_profile_id"`
 	Mode             ConnectionMode  `json:"mode"`
 	Transport        string          `json:"transport"`
@@ -102,10 +117,22 @@ type Controller struct {
 	sessionStartedAt int64
 	lastError        string
 	lastRTTMs        *int64
+	lastProbeRTTMs   *float64
 	sessionVerified  bool
 	lastRxBytes      uint64
 	lastTxBytes      uint64
 	lastSampleTime   time.Time
+
+	// WebRTC session state (plan §8).
+	stage        string
+	session      transportiface.Session
+	resumeToken  string
+	resumeSlot   uint8
+	reconnects   uint64
+	endpoint     string
+	probeTimeout time.Duration
+
+	webrtcTransport transportiface.Transport
 
 	// connectGen invalidates an in-flight connection attempt whenever the
 	// attempt is cancelled or superseded. Every side effect of performConnect
@@ -138,6 +165,9 @@ func NewController() *Controller {
 		proxy:     transport.NewLocalProxy(),
 		tun:       tunnel.NewManager(),
 		subs:      make(map[chan Event]struct{}),
+
+		probeTimeout:    defaultProbeTimeout,
+		webrtcTransport: webrtc.NewTransport(),
 	}
 }
 
@@ -176,6 +206,7 @@ func (c *Controller) Status() StatusSnapshot {
 	}
 	return StatusSnapshot{
 		State:            c.state,
+		Stage:            c.stage,
 		ActiveProfileID:  activeID,
 		Mode:             c.mode,
 		Transport:        c.transportOrDefault(),
@@ -193,7 +224,7 @@ func (c *Controller) Status() StatusSnapshot {
 
 func (c *Controller) Connect(profileID string) error {
 	c.mu.Lock()
-	if c.state == StateConnecting || c.state == StateConnected || c.state == StateDisconnecting {
+	if isBusyState(c.state) {
 		c.mu.Unlock()
 		return fmt.Errorf("cannot connect while state is %s", c.state)
 	}
@@ -215,15 +246,26 @@ func (c *Controller) Connect(profileID string) error {
 	c.connectDone = done
 	c.connectCancel = cancel
 	c.state = StateConnecting
+	c.stage = StageConnecting
 	c.lastError = ""
 	c.sessionVerified = false
 	c.activeTransport = ""
 	c.exitNode = ""
+	c.endpoint = ""
+	stale := c.session
+	c.session = nil
+	c.resumeToken = ""
+	c.resumeSlot = 0
+	c.reconnects = 0
 	mode := c.mode
 	preferredTransport := c.transportOrDefault()
 	preferredVector := c.dpiVectorOrDefault()
 	splitMode, splitSelected := c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
 	c.mu.Unlock()
+	if stale != nil {
+		c.proxy.SetSession(nil)
+		_ = stale.Close()
+	}
 	c.proxy.SetDPIVector(preferredVector)
 	c.proxy.SetSplit(splitMode, splitSelected)
 
@@ -293,10 +335,14 @@ func (c *Controller) transportOrDefault() string {
 	if c.transport == TransportTCP {
 		return TransportTCP
 	}
+	if c.transport == TransportWebRTC {
+		return TransportWebRTC
+	}
 	return TransportWSS
 }
 
-// Transport returns the configured upstream transport ("tcp" or "wss").
+// Transport returns the configured upstream transport ("tcp", "wss" or
+// "webrtc").
 func (c *Controller) Transport() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -310,11 +356,11 @@ func (c *Controller) SetTransport(mode string) error {
 	if mode == "ws" {
 		mode = TransportWSS
 	}
-	if mode != TransportTCP && mode != TransportWSS {
+	if mode != TransportTCP && mode != TransportWSS && mode != TransportWebRTC {
 		return fmt.Errorf("invalid transport %q", mode)
 	}
 	c.mu.Lock()
-	if c.state == StateConnecting || c.state == StateConnected || c.state == StateDisconnecting {
+	if isBusyState(c.state) {
 		c.mu.Unlock()
 		return fmt.Errorf("cannot change transport while %s; disconnect first", c.state)
 	}
@@ -331,7 +377,7 @@ func (c *Controller) SetTransport(mode string) error {
 func (c *Controller) stillConnecting(gen uint64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.connectGen == gen && c.state == StateConnecting
+	return c.connectGen == gen && isConnectingState(c.state)
 }
 
 // orderEndpointsForTransport prefers the HTTPS port (443) for WSS so
@@ -360,6 +406,17 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		return
 	}
 
+	// WebRTC Direct (upn://v2) profiles carry their own endpoints, server
+	// identity and signature: they never use the legacy UPN1 probes.
+	if p.WebRTC != nil {
+		c.performConnectWebRTC(ctx, gen, p, mode)
+		return
+	}
+	if preferredTransport == TransportWebRTC {
+		c.failConnect(gen, StageEndpointUnreachable, "profile is not a upn://v2 WebRTC profile; re-import it from an updated server")
+		return
+	}
+
 	// 1. Endpoint reachability (separate from session authentication).
 	var chosenEndpoint string
 	var rtt time.Duration
@@ -382,7 +439,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		if probeErr != nil {
 			msg = fmt.Sprintf("server unreachable: %v", probeErr)
 		}
-		c.failConnect(gen, msg)
+		c.failConnect(gen, StageEndpointUnreachable, msg)
 		return
 	}
 	if ctx.Err() != nil || !c.stillConnecting(gen) {
@@ -393,7 +450,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	verified := false
 	if mode == ModeTUN {
 		if err := c.tun.PrepareAndActivate(p.VPNAddresses.IPv4CIDR, p.VPNAddresses.IPv6CIDR, p.MTU, true); err != nil {
-			c.failConnect(gen, err.Error())
+			c.failConnect(gen, StageDataPlaneFailed, err.Error())
 			return
 		}
 	} else {
@@ -401,7 +458,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, p.ServerPin)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
-			c.failConnect(gen, err.Error())
+			c.failConnect(gen, StageDataPlaneFailed, err.Error())
 			return
 		}
 		if ctx.Err() != nil || !c.stillConnecting(gen) {
@@ -418,23 +475,23 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		case ctx.Err() != nil || !c.stillConnecting(gen):
 			return
 		case errors.Is(verifyErr, transport.ErrHandshakeRejected):
-			c.failConnect(gen, "server rejected client credentials")
+			c.failConnect(gen, StageAuthFailed, "server rejected client credentials")
 			return
 		case errors.Is(verifyErr, transport.ErrServerPinMissing):
-			c.failConnect(gen, "profile has no server key pin; re-import the profile from an updated server")
+			c.failConnect(gen, StageAuthFailed, "profile has no server key pin; re-import the profile from an updated server")
 			return
 		case errors.Is(verifyErr, transport.ErrServerPinMismatch):
-			c.failConnect(gen, "server key pin mismatch: the server's TLS key does not match the profile")
+			c.failConnect(gen, StageAuthFailed, "server key pin mismatch: the server's TLS key does not match the profile")
 			return
 		default:
-			c.failConnect(gen, verifyErr.Error())
+			c.failConnect(gen, StageSessionFailed, verifyErr.Error())
 			return
 		}
 		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
 		}
 		if err := sysproxy.Enable(proxyAddr); err != nil {
-			c.failConnect(gen, fmt.Sprintf("failed to set system proxy: %v", err))
+			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
 			return
 		}
 	}
@@ -463,6 +520,7 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 		return
 	}
 	c.state = StateConnected
+	c.stage = transportiface.StageDataPlaneOperational
 	if mode == ModeTUN {
 		c.activeTransport = "tun"
 	} else if preferredTransport == TransportWSS || preferredTransport == "ws" {
@@ -486,15 +544,21 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 }
 
-func (c *Controller) failConnect(gen uint64, reason string) {
+func (c *Controller) failConnect(gen uint64, stage, reason string) {
 	c.mu.Lock()
-	if c.connectGen != gen || c.state != StateConnecting {
+	if c.connectGen != gen || !isConnectingState(c.state) {
 		c.mu.Unlock()
 		return
 	}
+	stale := c.session
+	c.session = nil
 	c.mu.Unlock()
 
 	// Tear down any partial activation from this attempt.
+	if stale != nil {
+		c.proxy.SetSession(nil)
+		_ = stale.Close()
+	}
 	if err := sysproxy.Disable(); err != nil {
 		log.Printf("sysproxy restore: %v", err)
 	}
@@ -503,16 +567,18 @@ func (c *Controller) failConnect(gen uint64, reason string) {
 	c.dns.RestoreOnDisconnect()
 
 	c.mu.Lock()
-	if c.connectGen != gen || c.state != StateConnecting {
+	if c.connectGen != gen || !isConnectingState(c.state) {
 		c.mu.Unlock()
 		return
 	}
 	c.state = StateError
+	c.stage = stage
 	c.lastError = reason
 	c.activeTransport = ""
 	c.exitNode = ""
 	c.sessionStartedAt = 0
 	c.sessionVerified = false
+	c.resumeToken = ""
 	c.connectCancel = nil
 	c.connectDone = nil
 	c.mu.Unlock()
@@ -529,16 +595,25 @@ func (c *Controller) Disconnect() error {
 		return nil
 	}
 	wasConnecting := c.state == StateConnecting || c.state == StateReconnecting
+	if isConnectingState(c.state) {
+		wasConnecting = true
+	}
 	c.connectGen++
 	cancel := c.connectCancel
 	c.connectCancel = nil
 	done := c.connectDone
+	stale := c.session
+	c.session = nil
 	c.state = StateDisconnecting
 	c.mu.Unlock()
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
 	if cancel != nil {
 		cancel()
+	}
+	if stale != nil {
+		c.proxy.SetSession(nil)
+		_ = stale.Close()
 	}
 	if wasConnecting && done != nil {
 		select {
@@ -559,8 +634,12 @@ func (c *Controller) Disconnect() error {
 
 	c.mu.Lock()
 	c.state = StateDisconnected
+	c.stage = ""
 	c.activeTransport = ""
 	c.exitNode = ""
+	c.endpoint = ""
+	c.resumeToken = ""
+	c.resumeSlot = 0
 	c.sessionStartedAt = 0
 	c.sessionVerified = false
 	c.lastRTTMs = nil
@@ -592,7 +671,7 @@ func (c *Controller) SetMode(target ConnectionMode) error {
 		return tunnel.ErrNotImplemented
 	}
 	c.mu.Lock()
-	if c.state == StateConnecting || c.state == StateConnected || c.state == StateDisconnecting {
+	if isBusyState(c.state) {
 		c.mu.Unlock()
 		return fmt.Errorf("cannot change connection mode while %s; disconnect first", c.state)
 	}
@@ -627,7 +706,7 @@ func (c *Controller) Metrics() MetricsSnapshot {
 	c.lastSampleTime = now
 
 	var dur int64
-	if c.state == StateConnected && c.sessionStartedAt > 0 {
+	if IsOperational(c.state) && c.sessionStartedAt > 0 {
 		dur = time.Now().Unix() - c.sessionStartedAt
 	}
 	return MetricsSnapshot{
@@ -708,7 +787,7 @@ func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 	}
 
 	status := c.Status()
-	if status.State == StateConnected && status.LocalProxyAddr != "" {
+	if IsOperational(status.State) && status.LocalProxyAddr != "" {
 		egressCtx, egressCancel := context.WithTimeout(context.Background(), 6*time.Second)
 		ip, latency, err := transport.EgressIP(egressCtx, status.LocalProxyAddr)
 		egressCancel()

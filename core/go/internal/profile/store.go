@@ -15,6 +15,7 @@ import (
 var (
 	ErrProfileNotFound = errors.New("profile not found")
 	ErrProfileActive   = errors.New("cannot delete active profile")
+	ErrIdentityChanged = errors.New("profile server identity changed; remove the profile before importing a new identity")
 )
 
 // Summary is a non-secret view of a stored profile safe for IPC & UI display.
@@ -30,6 +31,7 @@ type Summary struct {
 	ExpiresAt         int64    `json:"expires_at"`
 	LastConnectedAt   int64    `json:"last_connected_at"`
 	Active            bool     `json:"active"`
+	ProfileFormat     uint32   `json:"profile_format,omitempty"`
 }
 
 type entry struct {
@@ -159,6 +161,14 @@ func (s *Store) Import(p config.CanonicalProfile) (Summary, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.WebRTC != nil {
+		// The server Ed25519 identity is pinned per profile id: re-importing
+		// the same id with a different key requires removing it first.
+		if prev, ok := s.profiles[p.ProfileID]; ok && prev.profile.WebRTC != nil &&
+			prev.profile.WebRTC.ServerIdentityEd25519 != p.WebRTC.ServerIdentityEd25519 {
+			return Summary{}, ErrIdentityChanged
+		}
+	}
 	s.profiles[p.ProfileID] = &entry{profile: p}
 	if s.activeID == "" {
 		s.activeID = p.ProfileID
@@ -249,5 +259,6 @@ func (s *Store) toSummary(e *entry) Summary {
 		ExpiresAt:         e.profile.ExpiresAt,
 		LastConnectedAt:   e.lastConnectedAt,
 		Active:            e.profile.ProfileID == s.activeID,
+		ProfileFormat:     e.profile.ProfileFormat,
 	}
 }

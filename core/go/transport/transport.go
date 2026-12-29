@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
 type Kind string
@@ -39,9 +41,13 @@ type LocalProxy struct {
 	splitSelected    []string
 	pool             *warmPool
 	poolKey          string
-	rxBytes          atomic.Uint64
-	txBytes          atomic.Uint64
-	cancel           context.CancelFunc
+	// session is the WebRTC (transportiface) session used as the upstream:
+	// when set, dialUpstream opens an s-N stream on it instead of the legacy
+	// UPN1 pool. The legacy path stays until M8.
+	session transportiface.Session
+	rxBytes atomic.Uint64
+	txBytes atomic.Uint64
+	cancel  context.CancelFunc
 }
 
 // SetTransportMode selects the upstream transport: "tcp" or "wss" (TLS
@@ -59,6 +65,15 @@ func (p *LocalProxy) SetTransportMode(mode string) {
 
 func NewLocalProxy() *LocalProxy {
 	return &LocalProxy{}
+}
+
+// SetSession installs the tunnel session that carries new proxied
+// connections. nil clears it (the legacy UPN1 pool is used again when an
+// upstream endpoint is configured).
+func (p *LocalProxy) SetSession(s transportiface.Session) {
+	p.mu.Lock()
+	p.session = s
+	p.mu.Unlock()
 }
 
 func (p *LocalProxy) SetUpstream(endpoint, serverPeerID, clientID, authToken, serverPin string) {
@@ -132,20 +147,49 @@ func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn,
 	authToken := p.authToken
 	serverPin := p.serverPin
 	transportMode := p.transportMode
+	session := p.session
 	p.mu.Unlock()
 
 	if endpoint == "" {
-		dialer := &net.Dialer{Timeout: 8 * time.Second}
-		return dialer.DialContext(ctx, "tcp", target)
+		if session == nil {
+			dialer := &net.Dialer{Timeout: 8 * time.Second}
+			return dialer.DialContext(ctx, "tcp", target)
+		}
 	}
 	if p.shouldBypass(ctx, target) {
 		return p.dialDirect(ctx, target)
+	}
+	if session != nil {
+		st, err := session.OpenStream(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		return &streamConn{Stream: st}, nil
 	}
 	if transportMode == "wss" || transportMode == "ws" {
 		return p.dialWSPooled(ctx, endpoint, peerID, clientID, target, authToken, serverPin)
 	}
 	return p.dialTCPPooled(ctx, endpoint, peerID, clientID, target, authToken, serverPin)
 }
+
+// streamConn adapts a transportiface.Stream (an s-N stream on a WebRTC
+// session) to net.Conn so the relay code is shared with the legacy upstreams.
+// Deadlines are not supported by the stream (the session's own idle timeout
+// bounds it) and are accepted as no-ops.
+type streamConn struct {
+	transportiface.Stream
+}
+
+func (c *streamConn) SetDeadline(time.Time) error      { return nil }
+func (c *streamConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *streamConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *streamConn) LocalAddr() net.Addr              { return streamAddr("stream-local") }
+func (c *streamConn) RemoteAddr() net.Addr             { return streamAddr("stream-remote") }
+
+type streamAddr string
+
+func (a streamAddr) Network() string { return "upn-stream" }
+func (a streamAddr) String() string  { return string(a) }
 
 func (p *LocalProxy) Start(bindAddr string) (string, error) {
 	p.mu.Lock()
@@ -403,14 +447,30 @@ func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		p.copyClientToUpstream(upstream, br)
+		// Client -> upstream. EOF on the client's write side is a half-close:
+		// it becomes CLOSE on the s-N stream (TCP FIN at the target) and the
+		// target's remaining bytes still come back. A write error aborts the
+		// stream with RESET instead.
+		if err := p.copyClientToUpstream(upstream, br); err != nil {
+			if r, ok := upstream.(interface{ Reset() error }); ok {
+				_ = r.Reset()
+				return
+			}
+		}
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
+		// Upstream -> client. When the target closes (EOF, e.g. a response
+		// without Content-Length), half-close the client connection so the
+		// client sees the end of the body instead of waiting for the other
+		// direction to finish first.
 		_, _ = io.Copy(&countingWriter{w: client, counter: &p.rxBytes}, upstream)
+		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
 	}()
 	wg.Wait()
 }

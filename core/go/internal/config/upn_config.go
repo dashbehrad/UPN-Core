@@ -88,12 +88,15 @@ type CanonicalProfile struct {
 	Metadata          ProfileMetadata   `json:"metadata"`
 	MTU               uint16            `json:"mtu"`
 	PeerIdentity      string            `json:"peer_identity"`
-	ProfileID         string            `json:"profile_id"`
-	ProfileName       string            `json:"profile_name"`
-	ProtocolVersion   uint32            `json:"protocol_version"`
-	RelayEndpoints    []string          `json:"relay_endpoints"`
-	RoutingPolicy     RoutingPolicy     `json:"routing_policy"`
-	ServerEndpoints   []string          `json:"server_endpoints"`
+	// ProfileFormat is 2 for profiles decoded from upn://v2; empty/1 is the
+	// legacy v1 format. omitempty keeps the v1 canonical bytes unchanged.
+	ProfileFormat   uint32        `json:"profile_format,omitempty"`
+	ProfileID       string        `json:"profile_id"`
+	ProfileName     string        `json:"profile_name"`
+	ProtocolVersion uint32        `json:"protocol_version"`
+	RelayEndpoints  []string      `json:"relay_endpoints"`
+	RoutingPolicy   RoutingPolicy `json:"routing_policy"`
+	ServerEndpoints []string      `json:"server_endpoints"`
 	// ServerPin is the base64 (standard, padded) SHA-256 digest of the server
 	// certificate's DER SubjectPublicKeyInfo. Clients refuse to talk to a server
 	// whose certificate does not match this pin. It is optional in the schema so
@@ -102,6 +105,9 @@ type CanonicalProfile struct {
 	// Rust canonical serializer: server_endpoints < server_pin < vpn_addresses.
 	ServerPin    string       `json:"server_pin,omitempty"`
 	VPNAddresses VPNAddresses `json:"vpn_addresses"`
+	// WebRTC is present only for upn://v2 profiles (WebRTC Direct endpoints,
+	// server Ed25519 identity and signature). nil for v1 profiles.
+	WebRTC *WebRTCProfile `json:"webrtc,omitempty"`
 }
 
 type Argon2Params struct {
@@ -158,6 +164,14 @@ func marshalCanonical(v any) ([]byte, error) {
 
 // CanonicalBytes produces deterministic compact JSON with metadata.fingerprint_sha256 cleared.
 func CanonicalBytes(p CanonicalProfile) ([]byte, error) {
+	if p.WebRTC != nil {
+		// A v2 profile's identity is the signed payload itself (§3.1).
+		payload, err := V2PayloadFromProfile(p)
+		if err != nil {
+			return nil, err
+		}
+		return V2SigningBytes(payload)
+	}
 	ensureNonNilSlices(&p)
 	p.Metadata.FingerprintSHA256 = ""
 	return marshalCanonical(p)
@@ -200,6 +214,9 @@ func ValidateProfile(p *CanonicalProfile) error {
 		if err != nil || len(decoded) != sha256.Size {
 			return fmt.Errorf("%w: server_pin must be base64 of a 32-byte SHA-256 digest", ErrInvalidProfile)
 		}
+	}
+	if p.WebRTC != nil {
+		return validateWebRTCProfile(p)
 	}
 	return nil
 }
@@ -296,6 +313,9 @@ func DecryptURI(uri string, password string) (*CanonicalProfile, error) {
 	}
 	if !strings.HasPrefix(uri, "upn://") {
 		return nil, fmt.Errorf("%w: missing upn:// prefix", ErrInvalidURI)
+	}
+	if strings.HasPrefix(uri, URIPrefixV2) {
+		return decryptURIV2(uri, password)
 	}
 	if !strings.HasPrefix(uri, URIPrefix) {
 		return nil, fmt.Errorf("%w: expected v1 URI", ErrUnsupportedVersion)

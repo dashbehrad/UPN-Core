@@ -55,6 +55,12 @@ type DialConfig struct {
 	// default 0). A session that resumes must use a different slot from the
 	// session it is taking over from, so its ufrag is new to the listener.
 	Slot int
+	// OnStage, when set, is called as the session progresses with the
+	// transportiface.Stage* values: endpoint_reachable (UDP socket bound and
+	// local description installed), session_establishing (STUN/DTLS in
+	// progress), authenticated (AUTH_OK received), tun_open (tun channel open).
+	// It is called from Dial's goroutine.
+	OnStage func(stage string)
 
 	// authMutate is a test hook that lets a test tamper with the AUTH message
 	// before it is sent (wrong MAC, wrong fingerprint, stale timestamp).
@@ -66,6 +72,7 @@ type DialConfig struct {
 
 // Session is one client-side WebRTC session.
 type Session struct {
+	endpoint Endpoint
 	pc       *pion.PeerConnection
 	ctrl     *pion.DataChannel
 	tun      *pion.DataChannel
@@ -91,14 +98,30 @@ type Session struct {
 
 	streamSeq atomic.Uint32
 
+	// probe and ping state (client-side liveness checks)
+	probeMu sync.Mutex
+	probeCh chan []byte
+	pingMu  sync.Mutex
+	pingCh  chan pingReply
+	pingSeq atomic.Uint32
+
+	counters  clientCounters
+	createdAt time.Time
+
 	closed    atomic.Bool
 	closeOnce sync.Once
+	doneOnce  sync.Once
 	done      chan struct{}
 }
 
 type echoAck struct {
 	total uint64
 	sum   [32]byte
+}
+
+type pingReply struct {
+	seq uint32
+	at  time.Time
 }
 
 // Dial performs the Direct-style session setup: derive the credentials,
@@ -161,13 +184,15 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		_ = mux.Close()
 	}
 	s := &Session{
-		pc:       pc,
-		creds:    creds,
-		identity: ident,
-		mux:      mux,
-		echoWake: make(chan struct{}),
-		dnsWait:  make(map[uint32]chan DNSReply),
-		done:     make(chan struct{}),
+		endpoint:  cfg.Endpoint,
+		pc:        pc,
+		creds:     creds,
+		identity:  ident,
+		mux:       mux,
+		echoWake:  make(chan struct{}),
+		dnsWait:   make(map[uint32]chan DNSReply),
+		done:      make(chan struct{}),
+		createdAt: now,
 	}
 	ordered := true
 	ctrl, err := pc.CreateDataChannel("ctrl", &pion.DataChannelInit{Ordered: &ordered})
@@ -188,6 +213,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		default:
 		}
 	})
+	ctrl.OnClose(func() { s.peerGone("ctrl channel closed") })
 	ctrl.OnMessage(func(m pion.DataChannelMessage) {
 		if !m.IsString {
 			s.onCtrlBinary(m.Data)
@@ -195,6 +221,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		}
 		var head struct {
 			Type string `json:"type"`
+			Seq  uint32 `json:"seq"`
 		}
 		if err := json.Unmarshal(m.Data, &head); err != nil {
 			return
@@ -215,10 +242,22 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 			case authErrCh <- fmt.Errorf("webrtc: auth rejected: %s (%s)", e.Code, e.Message):
 			default:
 			}
+		case "pong":
+			s.counters.ctrlPongs.Add(1)
+			s.pingMu.Lock()
+			ch := s.pingCh
+			s.pingMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- pingReply{seq: head.Seq, at: time.Now()}:
+				default:
+				}
+			}
 		}
 	})
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) {
 		if state == pion.PeerConnectionStateFailed || state == pion.PeerConnectionStateClosed {
+			s.closeDone()
 			select {
 			case failCh <- fmt.Errorf("webrtc: peer connection %s", state):
 			default:
@@ -239,6 +278,13 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if err := pc.SetRemoteDescription(answer); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("webrtc: set remote description: %w", err)
+	}
+	// The UDP socket is bound and the local description is installed: the
+	// endpoint is reachable as far as the client can tell locally, nothing has
+	// been heard from the server yet.
+	if cfg.OnStage != nil {
+		cfg.OnStage("endpoint_reachable")
+		cfg.OnStage("session_establishing")
 	}
 
 	// Wait for ctrl to open, then send AUTH.
@@ -299,6 +345,9 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 			return nil, ctx.Err()
 		}
 	}
+	if cfg.OnStage != nil {
+		cfg.OnStage("authenticated")
+	}
 
 	// AUTH_OK received: open the tun channel in-band with the reliability
 	// parameters the plan requires (unreliable, unordered).
@@ -319,13 +368,9 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		default:
 		}
 	})
+	tun.OnClose(func() { s.peerGone("tun channel closed") })
 	tun.OnMessage(func(m pion.DataChannelMessage) {
-		s.mu.Lock()
-		h := s.onTun
-		s.mu.Unlock()
-		if h != nil {
-			h(m.Data)
-		}
+		s.deliverTun(m.Data)
 	})
 	tunTimer := time.NewTimer(cfg.TunOpenTimeout)
 	defer tunTimer.Stop()
@@ -371,6 +416,9 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	case <-ctx.Done():
 		cleanup()
 		return nil, ctx.Err()
+	}
+	if cfg.OnStage != nil {
+		cfg.OnStage("tun_open")
 	}
 	return s, nil
 }
@@ -420,9 +468,16 @@ func (s *Session) OnTun(f func([]byte)) {
 // above the high-water mark.
 func (s *Session) SendTun(p []byte) error {
 	if s.tun.BufferedAmount() > tunHighWater {
+		s.counters.tunTxDropped.Add(1)
 		return ErrBackpressure
 	}
-	return s.tun.Send(p)
+	if err := s.tun.Send(p); err != nil {
+		s.counters.tunTxDropped.Add(1)
+		return err
+	}
+	s.counters.tunTxFrames.Add(1)
+	s.counters.tunTxBytes.Add(uint64(len(p)))
+	return nil
 }
 
 // SendEcho sends one chunk for the server's byte-counting echo (soak test).
@@ -457,7 +512,7 @@ func (s *Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		close(s.done)
+		s.closeDone()
 		err = s.pc.Close()
 		if s.mux != nil {
 			_ = s.mux.Close()

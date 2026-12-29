@@ -38,6 +38,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
 	"github.com/upn-network/upn/core/go/internal/netpolicy"
+	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
 	"github.com/upn-network/upn/core/go/internal/wsconn"
 	"github.com/upn-network/upn/core/go/transport"
@@ -930,10 +931,21 @@ func main() {
 	socketPath := flag.String("socket", ipc.DefaultSocketPath(), "IPC socket or named pipe path")
 	tokenPath := flag.String("token-file", ipc.DefaultTokenPath(), "IPC authentication token file")
 	serverConfigPath := flag.String("server-config", "", "Optional path to UPN server.json for server listener mode")
+	importProfile := flag.String("import-profile", "", "Import a upn:// (v1) or upn://v2 profile URI into the profile store and exit")
+	profilePassword := flag.String("profile-password", os.Getenv("UPN_PROFILE_PASSWORD"), "Password for -import-profile (or UPN_PROFILE_PASSWORD)")
 	flag.Parse()
 
 	setupLogging()
 	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
+
+	if *importProfile != "" {
+		sum, err := importProfileURI(profile.NewStore(), *importProfile, *profilePassword)
+		if err != nil {
+			log.Fatalf("import profile: %v", err)
+		}
+		log.Printf("imported profile %s (%s) format=%d endpoints=%v", sum.ProfileID, sum.ProfileName, sum.ProfileFormat, sum.ServerEndpoints)
+		return
+	}
 
 	tok, err := ipc.LoadOrCreateToken(*tokenPath)
 	if err != nil {
