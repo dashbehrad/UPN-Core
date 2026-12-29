@@ -28,7 +28,6 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
-import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
@@ -97,6 +96,15 @@ public class UpnVpnService extends VpnService {
     };
     private static final int DNS_PROBE_TIMEOUT_MS = 2500;
     private static final String DNS_PROBE_HOST = "example.com";
+    private static final String USER_AGENT = "UPN-Android/1.0.0";
+    // Data path verification: wait for netd to bind the VPN network to this
+    // UID before the first probe, then retry with backoff. A single filtered
+    // probe domain or a hijacked DNS answer (10.10.34.36) must not leave the
+    // UI stuck on "Handshake only".
+    private static final long DATA_PATH_INITIAL_DELAY_MS = 1200L;
+    private static final long DATA_PATH_RETRY_BASE_MS = 3000L;
+    private static final long DATA_PATH_RETRY_MAX_MS = 15000L;
+    private static final int DATA_PATH_FAST_ATTEMPTS = 3;
 
     private final Object lock = new Object();
     private final Object writeLock = new Object();
@@ -120,7 +128,6 @@ public class UpnVpnService extends VpnService {
     private final Random dnsRandom = new Random();
     private Socket socket;
     private volatile Socket tlsSocket;
-    private volatile HttpURLConnection publicIpConnection;
     private volatile Thread publicIpThread;
     private ParcelFileDescriptor tunPfd;
 
@@ -163,7 +170,15 @@ public class UpnVpnService extends VpnService {
             ).normalized();
             final String scope = intent.getStringExtra(EXTRA_DNS_SCOPE);
             final String profileId = intent.getStringExtra(EXTRA_DNS_PROFILE_ID);
-            Thread worker = new Thread(() -> applyDnsConfig(requested, scope, profileId), "upn-dns-apply");
+            Thread worker = new Thread(() -> {
+                try {
+                    applyDnsConfig(requested, scope, profileId);
+                } catch (Throwable t) {
+                    // An uncaught throwable in a worker thread kills the whole
+                    // process; keep DNS updates contained.
+                    Log.e(TAG, "DNS apply failed", t);
+                }
+            }, "upn-dns-apply");
             worker.start();
             return START_STICKY;
         }
@@ -217,6 +232,7 @@ public class UpnVpnService extends VpnService {
             s.profileName = profile.name;
             s.vpnIp = "";
             s.publicIp = "";
+            s.dataPathState = TunnelState.DATA_PATH_CHECKING;
             s.mtu = 0;
             s.dns = "";
             s.dnsSource = "";
@@ -233,7 +249,19 @@ public class UpnVpnService extends VpnService {
             s.connectedAt = 0;
         });
 
-        Thread thread = new Thread(() -> runConnect(profile), "upn-connect");
+        Thread thread = new Thread(() -> {
+            try {
+                runConnect(profile);
+            } catch (Throwable t) {
+                // Never let an uncaught throwable from the connect worker kill
+                // the process; surface it as a normal tunnel error instead.
+                Log.e(TAG, "connect worker crashed", t);
+                try {
+                    failTunnel("Connection failed: " + t);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "upn-connect");
         thread.start();
     }
 
@@ -548,10 +576,11 @@ public class UpnVpnService extends VpnService {
             final long connectedAt = System.currentTimeMillis();
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.CONNECTED;
-                s.message = "Handshake OK — checking data path…";
+                s.message = "Handshake OK — verifying data path…";
                 s.profileName = profile.name;
                 s.vpnIp = vpnIp;
                 s.publicIp = "";
+                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
                 s.mtu = finalMtu;
                 s.dns = activeDns;
                 s.dnsSource = activeSource;
@@ -569,7 +598,7 @@ public class UpnVpnService extends VpnService {
             });
             updateNotification(profile.name + " • " + vpnIp);
             startIoThreads(netIn, netOut, mtu, gen, myIfaceGen);
-        } catch (Exception e) {
+        } catch (Throwable t) {
             closeQuietly(pfd);
             closeQuietly(tlsSock);
             tlsSocket = null;
@@ -580,7 +609,12 @@ public class UpnVpnService extends VpnService {
             }
             closeQuietly(sock);
             if (!stopping) {
-                failTunnel(friendlyError(e));
+                if (t instanceof Exception) {
+                    failTunnel(friendlyError((Exception) t));
+                } else {
+                    Log.e(TAG, "connect failed with " + t, t);
+                    failTunnel("Connection failed: " + t);
+                }
             }
         }
     }
@@ -787,6 +821,7 @@ public class UpnVpnService extends VpnService {
 
     private void startSampler(final long gen) {
         Thread sampler = new Thread(() -> {
+            try {
             long lastRx = TunnelState.get().rxBytes;
             long lastTx = TunnelState.get().txBytes;
             while (!stopping && gen == generation) {
@@ -841,72 +876,94 @@ public class UpnVpnService extends VpnService {
                             + " tun_packets_written=" + packetsWritten);
                 }
             }
+            } catch (Throwable t) {
+                Log.e(TAG, "sampler crashed", t);
+            }
         }, "upn-sampler");
         sampler.start();
     }
 
+    /**
+     * Verifies the data path after the handshake by asking independent
+     * public-IP services which address they see (ipwho.is, ipv8.net and
+     * plain-text fallbacks). Runs on its own thread; the previous version
+     * probed a single host (api.ipify.org) once with no delay, so a filtered
+     * domain or a carrier-hijacked DNS answer (10.10.34.36) was reported as
+     * "data path not verified" even when the tunnel worked.
+     */
     private void startPublicIpLookup(final long gen) {
         Thread worker = new Thread(() -> {
-            HttpURLConnection connection = null;
-            InputStream in = null;
             try {
-                if (!isTunnelGenerationActive(gen)) {
+                // Let netd bind the freshly established VPN network to this UID
+                // first; DNS queries sent before that leave over the carrier
+                // and can be answered with a hijacked address.
+                if (!sleepWhileActive(gen, DATA_PATH_INITIAL_DELAY_MS)) {
                     return;
                 }
-                // App traffic now follows the VPN; only the tunnel transport socket is protected to the underlying network.
-                connection = (HttpURLConnection) new URL("https://api.ipify.org").openConnection(Proxy.NO_PROXY);
-                connection.setConnectTimeout(8000);
-                connection.setReadTimeout(8000);
-                connection.setRequestProperty("User-Agent", "UPN-Android/1.0.0");
-                publicIpConnection = connection;
-                if (!isTunnelGenerationActive(gen)) {
-                    connection.disconnect();
-                    return;
-                }
-                int responseCode = connection.getResponseCode();
-                if (responseCode != HttpURLConnection.HTTP_OK) {
-                    throw new IOException("HTTP " + responseCode);
-                }
-                in = connection.getInputStream();
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[64];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    if (out.size() + n > 64) {
-                        throw new IOException("IP response was too long");
+                String lastError = "no probe endpoint reachable";
+                int attempt = 0;
+                while (isTunnelGenerationActive(gen)) {
+                    DataPathProbe.Result result = DataPathProbe.lookup(USER_AGENT);
+                    if (result.ok()) {
+                        final String ip = result.ip;
+                        if (isTunnelGenerationActive(gen)) {
+                            TunnelState.update(s -> {
+                                if (s.status == TunnelState.Status.CONNECTED) {
+                                    s.publicIp = ip;
+                                    s.dataPathState = TunnelState.DATA_PATH_VERIFIED;
+                                    s.message = "Handshake OK — data path verified";
+                                }
+                            });
+                        }
+                        return;
                     }
-                    out.write(buf, 0, n);
-                }
-                String ip = new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
-                if (ip.isEmpty()) {
-                    throw new IOException("empty IP response");
-                }
-                if (isTunnelGenerationActive(gen)) {
-                    TunnelState.update(s -> {
-                        if (s.status == TunnelState.Status.CONNECTED) {
-                            s.publicIp = ip;
-                            s.message = "Handshake OK — data path verified";
+                    lastError = result.error == null || result.error.isEmpty() ? "probe failed" : result.error;
+                    // Return traffic proves the tunnel works even when every
+                    // public-IP service is unreachable or filtered.
+                    if (dataPathHasTraffic()) {
+                        if (isTunnelGenerationActive(gen)) {
+                            TunnelState.update(s -> {
+                                if (s.status == TunnelState.Status.CONNECTED) {
+                                    s.dataPathState = TunnelState.DATA_PATH_ACTIVE;
+                                    s.message = "Handshake OK — data path active (traffic flowing)";
+                                }
+                            });
                         }
-                    });
-                }
-            } catch (Exception e) {
-                if (isTunnelGenerationActive(gen)) {
-                    final String reason = safeMessage(e);
-                    TunnelState.update(s -> {
-                        if (s.status == TunnelState.Status.CONNECTED) {
-                            s.publicIp = "";
-                            s.message = "Handshake OK — data path not verified (" + reason + ")";
+                        return;
+                    }
+                    attempt++;
+                    if (attempt <= DATA_PATH_FAST_ATTEMPTS) {
+                        if (attempt == DATA_PATH_FAST_ATTEMPTS) {
+                            final String reason = lastError;
+                            if (isTunnelGenerationActive(gen)) {
+                                TunnelState.update(s -> {
+                                    if (s.status == TunnelState.Status.CONNECTED
+                                            && s.dataPathState == TunnelState.DATA_PATH_CHECKING) {
+                                        s.dataPathState = TunnelState.DATA_PATH_FAILED;
+                                        s.publicIp = "";
+                                        s.message = "Handshake OK — data path not verified (" + reason + ")";
+                                    }
+                                });
+                            }
                         }
-                    });
+                        long delay = Math.min(DATA_PATH_RETRY_MAX_MS, DATA_PATH_RETRY_BASE_MS * attempt);
+                        if (!sleepWhileActive(gen, delay)) {
+                            return;
+                        }
+                    } else {
+                        // Keep retrying quietly in the background: a late probe
+                        // success or return traffic still upgrades the state.
+                        if (!sleepWhileActive(gen, DATA_PATH_RETRY_MAX_MS)) {
+                            return;
+                        }
+                    }
                 }
+            } catch (Throwable t) {
+                // Interrupting the worker during disconnect must never take
+                // the process down (an uncaught throwable in a non-main thread
+                // kills the whole app).
+                Log.w(TAG, "data path probe stopped: " + t);
             } finally {
-                closeQuietly(in);
-                if (connection != null) {
-                    connection.disconnect();
-                }
-                if (publicIpConnection == connection) {
-                    publicIpConnection = null;
-                }
                 if (publicIpThread == Thread.currentThread()) {
                     publicIpThread = null;
                 }
@@ -914,6 +971,29 @@ public class UpnVpnService extends VpnService {
         }, "upn-public-ip");
         publicIpThread = worker;
         worker.start();
+    }
+
+    /** Sleeps in short slices so disconnect stops the probe promptly. */
+    private boolean sleepWhileActive(long gen, long ms) {
+        long deadline = System.currentTimeMillis() + ms;
+        while (isTunnelGenerationActive(gen)) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return true;
+            }
+            try {
+                Thread.sleep(Math.min(remaining, 250L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** True when the tunnel is carrying traffic in both directions. */
+    private boolean dataPathHasTraffic() {
+        return rxBytes > 0 && tunPacketsWritten > 0 && socketBytesRead > 0;
     }
 
     private boolean isTunnelGenerationActive(long gen) {
@@ -928,12 +1008,12 @@ public class UpnVpnService extends VpnService {
             return;
         }
         Thread tunRx = new Thread(() -> {
+            try {
             byte[] buf = new byte[32768];
             byte[] frame = new byte[32768 + 2];
             StructPollfd[] pollFds = new StructPollfd[]{new StructPollfd()};
             pollFds[0].fd = tunFd;
             pollFds[0].events = (short) OsConstants.POLLIN;
-            try {
                 while (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
                     pollFds[0].revents = 0;
                     int ready;
@@ -1409,13 +1489,26 @@ public class UpnVpnService extends VpnService {
             stopping = true;
             generation++;
         }
-        closeTunnelResources();
-        clearActiveDns();
+        // Disconnect runs on the main thread; every teardown step is guarded so
+        // a failure while closing sockets or stopping the data path probe can
+        // never crash the app.
+        try {
+            closeTunnelResources();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to close tunnel resources", t);
+        }
+        try {
+            clearActiveDns();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to clear DNS state", t);
+        }
         if (wasActive) {
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.DISCONNECTED;
                 s.message = reason;
                 s.vpnIp = "";
+                s.publicIp = "";
+                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
                 s.dns = "";
                 s.dnsSource = "";
                 s.dnsError = "";
@@ -1424,8 +1517,12 @@ public class UpnVpnService extends VpnService {
                 s.connectedAt = 0;
             });
         }
-        stopForegroundCompat();
-        stopSelf();
+        try {
+            stopForegroundCompat();
+            stopSelf();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to stop foreground service", t);
+        }
     }
 
     private void failTunnel(String message) {
@@ -1436,12 +1533,22 @@ public class UpnVpnService extends VpnService {
             stopping = true;
             active = false;
         }
-        closeTunnelResources();
-        clearActiveDns();
+        try {
+            closeTunnelResources();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to close tunnel resources after error", t);
+        }
+        try {
+            clearActiveDns();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to clear DNS state after error", t);
+        }
         TunnelState.update(s -> {
             s.status = TunnelState.Status.ERROR;
             s.message = message;
             s.vpnIp = "";
+            s.publicIp = "";
+            s.dataPathState = TunnelState.DATA_PATH_CHECKING;
             s.dns = "";
             s.dnsSource = "";
             s.dnsError = "";
@@ -1449,8 +1556,12 @@ public class UpnVpnService extends VpnService {
             s.txSpeed = 0;
             s.connectedAt = 0;
         });
-        stopForegroundCompat();
-        stopSelf();
+        try {
+            stopForegroundCompat();
+            stopSelf();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to stop foreground service after error", t);
+        }
     }
 
     /** DNS state is per VPN session; nothing remains applied after disconnect. */
@@ -1463,7 +1574,11 @@ public class UpnVpnService extends VpnService {
     }
 
     private void closeTunnelResources() {
-        cancelPublicIpLookup();
+        try {
+            cancelPublicIpLookup();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to cancel data path probe", t);
+        }
         ParcelFileDescriptor pfd;
         Socket sock;
         synchronized (lock) {
@@ -1482,50 +1597,79 @@ public class UpnVpnService extends VpnService {
         closeQuietly(sock);
     }
 
+    /**
+     * Stops the data path probe. Only interrupts the worker thread: the probe
+     * owns its HTTP connections and closes them itself, so nothing calls
+     * HttpURLConnection.disconnect() across threads while the worker may be
+     * blocked in a read (that could throw an unchecked exception from the main
+     * thread during Disconnect and close the app).
+     */
     private void cancelPublicIpLookup() {
         Thread worker = publicIpThread;
         publicIpThread = null;
         if (worker != null) {
-            worker.interrupt();
-        }
-        HttpURLConnection connection = publicIpConnection;
-        publicIpConnection = null;
-        if (connection != null) {
-            connection.disconnect();
+            try {
+                worker.interrupt();
+            } catch (Throwable t) {
+                Log.w(TAG, "failed to interrupt data path probe", t);
+            }
         }
     }
 
     @Override
     public void onRevoke() {
-        stopTunnel("VPN permission was revoked");
-        super.onRevoke();
+        try {
+            stopTunnel("VPN permission was revoked");
+        } catch (Throwable t) {
+            Log.e(TAG, "onRevoke failed", t);
+        }
+        try {
+            super.onRevoke();
+        } catch (Throwable t) {
+            Log.e(TAG, "super.onRevoke failed", t);
+        }
     }
 
     @Override
     public void onDestroy() {
-        synchronized (lock) {
-            stopping = true;
-            active = false;
-            generation++;
+        try {
+            synchronized (lock) {
+                stopping = true;
+                active = false;
+                generation++;
+            }
+            try {
+                closeTunnelResources();
+            } catch (Throwable t) {
+                Log.e(TAG, "failed to close tunnel resources in onDestroy", t);
+            }
+            if (!active) {
+                // The OS tore down the VPN interface (process death or revocation):
+                // no DNS configuration remains active on the device.
+                TunnelState.update(s -> {
+                    if (s.status == TunnelState.Status.CONNECTED) {
+                        s.status = TunnelState.Status.DISCONNECTED;
+                        s.vpnIp = "";
+                        s.publicIp = "";
+                        s.dataPathState = TunnelState.DATA_PATH_CHECKING;
+                        s.dns = "";
+                        s.dnsSource = "";
+                        s.dnsError = "";
+                        s.rxSpeed = 0;
+                        s.txSpeed = 0;
+                        s.connectedAt = 0;
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "onDestroy failed", t);
+        } finally {
+            try {
+                super.onDestroy();
+            } catch (Throwable t) {
+                Log.e(TAG, "super.onDestroy failed", t);
+            }
         }
-        closeTunnelResources();
-        if (!active) {
-            // The OS tore down the VPN interface (process death or revocation):
-            // no DNS configuration remains active on the device.
-            TunnelState.update(s -> {
-                if (s.status == TunnelState.Status.CONNECTED) {
-                    s.status = TunnelState.Status.DISCONNECTED;
-                    s.vpnIp = "";
-                    s.dns = "";
-                    s.dnsSource = "";
-                    s.dnsError = "";
-                    s.rxSpeed = 0;
-                    s.txSpeed = 0;
-                    s.connectedAt = 0;
-                }
-            });
-        }
-        super.onDestroy();
     }
 
     private Endpoint parseEndpoint(String raw) throws IOException {
@@ -1709,7 +1853,7 @@ public class UpnVpnService extends VpnService {
         if (pfd != null) {
             try {
                 pfd.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -1718,7 +1862,7 @@ public class UpnVpnService extends VpnService {
         if (sock != null) {
             try {
                 sock.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -1729,7 +1873,7 @@ public class UpnVpnService extends VpnService {
         if (in != null) {
             try {
                 in.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
         }
     }

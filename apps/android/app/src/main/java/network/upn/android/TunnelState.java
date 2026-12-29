@@ -2,11 +2,14 @@ package network.upn.android;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class TunnelState {
+    private static final String TAG = "TunnelState";
+
     public enum Status {
         DISCONNECTED,
         CONNECTING,
@@ -14,12 +17,22 @@ public final class TunnelState {
         ERROR
     }
 
+    /** The data path check has not finished yet. */
+    public static final int DATA_PATH_CHECKING = 0;
+    /** A public-IP probe confirmed traffic leaves through the tunnel. */
+    public static final int DATA_PATH_VERIFIED = 1;
+    /** Probes were inconclusive but return traffic is flowing through the tunnel. */
+    public static final int DATA_PATH_ACTIVE = 2;
+    /** Every probe failed and no return traffic was seen. */
+    public static final int DATA_PATH_FAILED = 3;
+
     public static final class Snapshot {
         public Status status = Status.DISCONNECTED;
         public String message = "";
         public String profileName = "";
         public String vpnIp = "";
         public String publicIp = "";
+        public int dataPathState = DATA_PATH_CHECKING;
         public int mtu = 0;
         public String dns = "";
         public String dnsSource = "";
@@ -44,6 +57,7 @@ public final class TunnelState {
             s.profileName = profileName;
             s.vpnIp = vpnIp;
             s.publicIp = publicIp;
+            s.dataPathState = dataPathState;
             s.mtu = mtu;
             s.dns = dns;
             s.dnsSource = dnsSource;
@@ -94,14 +108,23 @@ public final class TunnelState {
         }
         MAIN.post(() -> {
             for (Listener listener : LISTENERS) {
-                listener.onTunnelStateChanged(copy);
+                try {
+                    listener.onTunnelStateChanged(copy);
+                } catch (Throwable t) {
+                    // A UI callback must never take the process down with it.
+                    Log.e(TAG, "tunnel state listener failed", t);
+                }
             }
         });
     }
 
     public static void addListener(Listener listener) {
         LISTENERS.add(listener);
-        listener.onTunnelStateChanged(get());
+        try {
+            listener.onTunnelStateChanged(get());
+        } catch (Throwable t) {
+            Log.e(TAG, "tunnel state listener failed on registration", t);
+        }
     }
 
     public static void removeListener(Listener listener) {

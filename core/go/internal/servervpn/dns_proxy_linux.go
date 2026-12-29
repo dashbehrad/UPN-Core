@@ -1,0 +1,581 @@
+//go:build linux
+
+package servervpn
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// In-tunnel DNS proxy.
+//
+// upnd advertises the tunnel gateway address (for example 10.88.0.1) as the
+// DNS server in the UPN2 handshake reply. The Android client installs that
+// address on the VPN interface, so every DNS query the phone makes is sent
+// into the tunnel. RawServer intercepts those queries before the egress policy
+// check and forwards them to the server's own upstream resolvers (UDP first,
+// then TCP for truncated answers, then DNS-over-HTTPS as a last resort).
+//
+// This removes two failure modes that made the client report
+// "Handshake only":
+//   - a carrier that hijacks DNS for the VPN interface or returns a block
+//     address (10.10.34.36) for popular hostnames, and
+//   - relying on kernel NAT forwarding of UDP/53 to whatever resolver the
+//     host happens to use, which breaks when the host is behind a filtered or
+//     non-forwarding network.
+const (
+	dnsDefaultUpstream   = "1.1.1.1"
+	dnsFallbackUpstream  = "9.9.9.9"
+	dnsDefaultTimeout    = 3 * time.Second
+	dnsDefaultDoHTimeout = 4 * time.Second
+	dnsMaxInflight       = 64
+	// dnsMaxReplyBytes keeps a UDP reply inside the smallest MTU the server
+	// advertises (1380 - 20 IPv4 - 8 UDP = 1352; stay below that).
+	dnsMaxReplyBytes = 1232
+)
+
+// defaultDoHEndpoints are tried in order when every plain resolver fails.
+var defaultDoHEndpoints = []string{
+	"https://cloudflare-dns.com/dns-query",
+	"https://dns.google/dns-query",
+}
+
+func (s *RawServer) dnsUpstreamTimeout() time.Duration {
+	if s.dnsTimeout > 0 {
+		return s.dnsTimeout
+	}
+	return dnsDefaultTimeout
+}
+
+func (s *RawServer) dohClientTimeout() time.Duration {
+	if s.dohTimeout > 0 {
+		return s.dohTimeout
+	}
+	return dnsDefaultDoHTimeout
+}
+
+func (s *RawServer) dohURLs() []string {
+	if len(s.dohEndpoints) > 0 {
+		return s.dohEndpoints
+	}
+	return defaultDoHEndpoints
+}
+
+// normalizeDNSUpstreams filters the configured resolvers down to usable
+// addresses, appends the legacy single DNS value when it is usable and falls
+// back to public resolvers when nothing usable is configured. Entries may be
+// "ip" or "ip:port" (the latter is used by tests and local resolvers).
+func normalizeDNSUpstreams(list []string, legacy string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(list)+2)
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, r := range list {
+		s := strings.TrimSpace(r)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			if !usablePublicResolverIP(ip) {
+				log.Printf("upn: ignoring unusable DNS upstream %q for the in-tunnel DNS proxy", r)
+				continue
+			}
+			add(ip.String())
+			continue
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+			add(s)
+		}
+	}
+	if ip := net.ParseIP(strings.TrimSpace(legacy)); ip != nil && usablePublicResolverIP(ip) {
+		add(ip.String())
+	}
+	if len(out) == 0 {
+		add(dnsDefaultUpstream)
+		add(dnsFallbackUpstream)
+	}
+	return out
+}
+
+func usablePublicResolverIP(ip net.IP) bool {
+	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast())
+}
+
+// dnsUpstreamAddr turns "1.1.1.1" into "1.1.1.1:53" and keeps "ip:port" as is.
+func dnsUpstreamAddr(upstream string) string {
+	if _, _, err := net.SplitHostPort(upstream); err == nil {
+		return upstream
+	}
+	return net.JoinHostPort(upstream, "53")
+}
+
+// tryHandleDNSQuery answers a DNS query addressed to the tunnel gateway
+// locally. It returns true when the packet was consumed (answered or dropped)
+// and must not be forwarded to the TUN device.
+func (s *RawServer) tryHandleDNSQuery(c *rawClient, assigned [4]byte, pkt []byte, dst [4]byte) bool {
+	if s.gatewayDNS == "" || dst != s.gateway || c == nil {
+		return false
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return false
+	}
+	switch pkt[9] {
+	case 17: // UDP
+	case 6: // TCP DNS to the gateway is not proxied; drop it so it never leaks to the host
+		if len(pkt) >= ihl+4 && binary.BigEndian.Uint16(pkt[ihl+2:ihl+4]) == 53 {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+	srcPort := binary.BigEndian.Uint16(pkt[ihl : ihl+2])
+	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+	if dstPort != 53 {
+		return false
+	}
+	udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6]))
+	if udpLen < 8 || ihl+udpLen > len(pkt) {
+		return true
+	}
+	query := make([]byte, udpLen-8)
+	copy(query, pkt[ihl+8:ihl+udpLen])
+	if !validDNSQuery(query) {
+		return true
+	}
+
+	// The tunnel only carries IPv4, so answer AAAA queries with an empty
+	// NOERROR/NODATA reply instead of handing the client IPv6 addresses it
+	// cannot reach (the client routes IPv6 into a sink).
+	if qtype, ok := dnsQueryType(query); ok && qtype == 28 {
+		if resp := buildDNSNoData(query); resp != nil {
+			select {
+			case c.send <- buildUDPIPv4Packet(s.gateway, assigned, 53, srcPort, resp):
+			default:
+			}
+		}
+		return true
+	}
+
+	if s.dnsSem == nil {
+		log.Printf("upn: dns proxy not initialised, dropping query from %s", FormatIPv4(assigned))
+		return true
+	}
+	select {
+	case s.dnsSem <- struct{}{}:
+	default:
+		log.Printf("upn: dns proxy busy, dropping query from %s", FormatIPv4(assigned))
+		return true
+	}
+	go func() {
+		defer func() { <-s.dnsSem }()
+		reply, err := s.exchangeDNS(query)
+		if err != nil {
+			log.Printf("upn: dns proxy upstream failure for %s: %v", FormatIPv4(assigned), err)
+			return
+		}
+		reply = limitDNSReply(query, reply)
+		resp := buildUDPIPv4Packet(s.gateway, assigned, 53, srcPort, reply)
+		select {
+		case c.send <- resp:
+		default:
+		}
+	}()
+	return true
+}
+
+// exchangeDNS forwards query to the configured upstreams. Each upstream is
+// tried over UDP; truncated answers and UDP failures fall back to TCP on the
+// same upstream; if every upstream fails, DNS-over-HTTPS is tried last.
+func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
+	upstreams := s.dnsUpstreams
+	if len(upstreams) == 0 {
+		upstreams = []string{dnsDefaultUpstream}
+	}
+	timeout := s.dnsUpstreamTimeout()
+	var lastErr error
+	for _, up := range upstreams {
+		reply, err := exchangeUDP(up, query, timeout)
+		if err == nil && len(reply) > 0 {
+			if !dnsTruncated(reply) {
+				return reply, nil
+			}
+			if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 {
+				return tcpReply, nil
+			}
+			return reply, nil
+		}
+		if err == nil {
+			err = errors.New("empty reply")
+		}
+		lastErr = fmt.Errorf("%s: %w", up, err)
+		if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 {
+			return tcpReply, nil
+		}
+	}
+	if reply, err := s.exchangeDoH(query); err == nil && len(reply) > 0 {
+		return reply, nil
+	} else if err != nil {
+		if lastErr != nil {
+			lastErr = fmt.Errorf("doh: %w (last upstream: %v)", err, lastErr)
+		} else {
+			lastErr = fmt.Errorf("doh: %w", err)
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no DNS upstream configured")
+	}
+	return nil, lastErr
+}
+
+func exchangeUDP(upstream string, query []byte, timeout time.Duration) ([]byte, error) {
+	conn, err := net.DialTimeout("udp", dnsUpstreamAddr(upstream), timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 65535)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	reply := make([]byte, n)
+	copy(reply, buf[:n])
+	if !dnsReplyMatches(query, reply) {
+		return nil, errors.New("mismatched DNS reply")
+	}
+	return reply, nil
+}
+
+func exchangeTCP(upstream string, query []byte, timeout time.Duration) ([]byte, error) {
+	conn, err := net.DialTimeout("tcp", dnsUpstreamAddr(upstream), timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	frame := make([]byte, 2+len(query))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(query)))
+	copy(frame[2:], query)
+	if _, err := conn.Write(frame); err != nil {
+		return nil, err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n < 12 {
+		return nil, errors.New("short DNS reply")
+	}
+	reply := make([]byte, n)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return nil, err
+	}
+	if !dnsReplyMatches(query, reply) {
+		return nil, errors.New("mismatched DNS reply")
+	}
+	return reply, nil
+}
+
+func (s *RawServer) exchangeDoH(query []byte) ([]byte, error) {
+	client := s.dohClient
+	if client == nil {
+		client = &http.Client{Timeout: s.dohClientTimeout()}
+	}
+	var lastErr error
+	for _, ep := range s.dohURLs() {
+		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(query))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/dns-message")
+		req.Header.Set("Accept", "application/dns-message")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 65535))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("%s: status %d", ep, resp.StatusCode)
+			continue
+		}
+		if !dnsReplyMatches(query, body) {
+			lastErr = fmt.Errorf("%s: mismatched DNS reply", ep)
+			continue
+		}
+		return body, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no DoH endpoint configured")
+	}
+	return nil, lastErr
+}
+
+// validDNSQuery reports whether q looks like a standard DNS query.
+func validDNSQuery(q []byte) bool {
+	if len(q) < 12 || len(q) > 4096 {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(q[2:4])
+	if flags&0x8000 != 0 { // QR: must be a query
+		return false
+	}
+	if (flags>>11)&0x0f != 0 { // opcode: only standard queries
+		return false
+	}
+	if binary.BigEndian.Uint16(q[4:6]) == 0 { // QDCOUNT
+		return false
+	}
+	return true
+}
+
+func dnsReplyMatches(query, reply []byte) bool {
+	if len(reply) < 12 || len(query) < 12 {
+		return false
+	}
+	if reply[0] != query[0] || reply[1] != query[1] {
+		return false
+	}
+	return reply[2]&0x80 != 0
+}
+
+func dnsTruncated(reply []byte) bool {
+	return len(reply) >= 12 && reply[2]&0x02 != 0
+}
+
+// skipDNSName returns the offset just past a DNS name starting at off.
+func skipDNSName(msg []byte, off int) (int, bool) {
+	for {
+		if off >= len(msg) {
+			return 0, false
+		}
+		l := int(msg[off])
+		if l == 0 {
+			return off + 1, true
+		}
+		if l&0xc0 == 0xc0 {
+			if off+2 > len(msg) {
+				return 0, false
+			}
+			return off + 2, true
+		}
+		if l&0xc0 != 0 {
+			return 0, false
+		}
+		off += 1 + l
+		if off > len(msg) {
+			return 0, false
+		}
+	}
+}
+
+// dnsQuestion returns the offset just past the first question and its type.
+func dnsQuestion(q []byte) (end int, qtype uint16, ok bool) {
+	if len(q) < 12 {
+		return 0, 0, false
+	}
+	if binary.BigEndian.Uint16(q[4:6]) != 1 {
+		return 0, 0, false
+	}
+	off, ok := skipDNSName(q, 12)
+	if !ok || off+4 > len(q) {
+		return 0, 0, false
+	}
+	return off + 4, binary.BigEndian.Uint16(q[off : off+2]), true
+}
+
+func dnsQueryType(q []byte) (uint16, bool) {
+	_, qtype, ok := dnsQuestion(q)
+	return qtype, ok
+}
+
+// buildDNSNoData returns a NOERROR/NODATA reply echoing the question.
+func buildDNSNoData(query []byte) []byte {
+	end, _, ok := dnsQuestion(query)
+	if !ok {
+		return nil
+	}
+	resp := make([]byte, end)
+	copy(resp, query[:end])
+	resp[2] = 0x81 // QR=1, RD=1
+	resp[3] = 0x80 // RA=1, RCODE=NOERROR
+	binary.BigEndian.PutUint16(resp[4:6], 1)
+	binary.BigEndian.PutUint16(resp[6:8], 0)
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+	return resp
+}
+
+// buildDNSTruncated returns a TC=1 reply carrying only the question so the
+// client retries over TCP instead of receiving a half-cut record.
+func buildDNSTruncated(query []byte) []byte {
+	end, _, ok := dnsQuestion(query)
+	if !ok {
+		resp := make([]byte, 12)
+		copy(resp, query[:12])
+		resp[2] |= 0x82
+		return resp
+	}
+	resp := make([]byte, end)
+	copy(resp, query[:end])
+	resp[2] = 0x83 // QR=1, TC=1, RD=1
+	resp[3] = 0x80 // RA=1
+	binary.BigEndian.PutUint16(resp[4:6], 1)
+	binary.BigEndian.PutUint16(resp[6:8], 0)
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+	return resp
+}
+
+// limitDNSReply trims replies that would not fit a single UDP datagram on the
+// tunnel. Normal A/AAAA/HTTPS answers are far smaller than this limit.
+func limitDNSReply(query, reply []byte) []byte {
+	max := 512
+	if sz := clientEDNSUDPSize(query); sz > max {
+		max = sz
+	}
+	if max > dnsMaxReplyBytes {
+		max = dnsMaxReplyBytes
+	}
+	if len(reply) <= max {
+		return reply
+	}
+	return buildDNSTruncated(query)
+}
+
+// clientEDNSUDPSize returns the UDP payload size advertised by the client's
+// EDNS0 OPT record, or 0 when the query has none.
+func clientEDNSUDPSize(query []byte) int {
+	if len(query) < 12 {
+		return 0
+	}
+	qd := int(binary.BigEndian.Uint16(query[4:6]))
+	an := int(binary.BigEndian.Uint16(query[6:8]))
+	ns := int(binary.BigEndian.Uint16(query[8:10]))
+	ar := int(binary.BigEndian.Uint16(query[10:12]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		var ok bool
+		off, ok = skipDNSName(query, off)
+		if !ok || off+4 > len(query) {
+			return 0
+		}
+		off += 4
+	}
+	for i := 0; i < an+ns; i++ {
+		var ok bool
+		off, ok = skipDNSName(query, off)
+		if !ok || off+10 > len(query) {
+			return 0
+		}
+		rdlen := int(binary.BigEndian.Uint16(query[off+8 : off+10]))
+		off += 10 + rdlen
+		if off > len(query) {
+			return 0
+		}
+	}
+	for i := 0; i < ar; i++ {
+		var ok bool
+		off, ok = skipDNSName(query, off)
+		if !ok || off+10 > len(query) {
+			return 0
+		}
+		rtype := binary.BigEndian.Uint16(query[off : off+2])
+		class := binary.BigEndian.Uint16(query[off+2 : off+4])
+		rdlen := int(binary.BigEndian.Uint16(query[off+8 : off+10]))
+		off += 10 + rdlen
+		if off > len(query) {
+			return 0
+		}
+		if rtype == 41 {
+			return int(class)
+		}
+	}
+	return 0
+}
+
+// buildUDPIPv4Packet wraps payload in an IPv4/UDP packet from src:srcPort to
+// dst:dstPort with valid IPv4 header and UDP checksums.
+func buildUDPIPv4Packet(src, dst [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	total := 20 + 8 + len(payload)
+	pkt := make([]byte, total)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(total))
+	binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
+	pkt[8] = 64
+	pkt[9] = 17
+	copy(pkt[12:16], src[:])
+	copy(pkt[16:20], dst[:])
+	binary.BigEndian.PutUint16(pkt[10:12], ipv4HeaderChecksum(pkt[:20]))
+	udp := pkt[20:]
+	binary.BigEndian.PutUint16(udp[0:2], srcPort)
+	binary.BigEndian.PutUint16(udp[2:4], dstPort)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(payload)))
+	copy(udp[8:], payload)
+	binary.BigEndian.PutUint16(udp[6:8], udpChecksum(src, dst, udp))
+	return pkt
+}
+
+func ipv4HeaderChecksum(hdr []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(hdr); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(hdr[i : i+2]))
+	}
+	if len(hdr)%2 == 1 {
+		sum += uint32(hdr[len(hdr)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+func udpChecksum(src, dst [4]byte, udp []byte) uint16 {
+	var sum uint32
+	sum += uint32(binary.BigEndian.Uint16(src[0:2])) + uint32(binary.BigEndian.Uint16(src[2:4]))
+	sum += uint32(binary.BigEndian.Uint16(dst[0:2])) + uint32(binary.BigEndian.Uint16(dst[2:4]))
+	sum += uint32(17)
+	sum += uint32(len(udp))
+	for i := 0; i+1 < len(udp); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(udp[i : i+2]))
+	}
+	if len(udp)%2 == 1 {
+		sum += uint32(udp[len(udp)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	csum := ^uint16(sum)
+	if csum == 0 {
+		return 0xffff
+	}
+	return csum
+}

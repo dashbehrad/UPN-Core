@@ -43,6 +43,10 @@ Android verifies the pin from the imported profile on every connection and fails
 
 The unit allows the TUN device by path and major:minor (`DeviceAllow=/dev/net/tun rw` and `DeviceAllow=/dev/char/10:200 rw`) and loads the `tun` module through `modprobe@tun.service`. Device group names (`DeviceAllow=char-...`) are resolved against `/proc/devices`, which does not list misc devices such as tun, so such an entry is dropped and the open fails with EPERM.
 
+## In-tunnel DNS
+
+`upnd` answers DNS inside the tunnel itself. The handshake reply advertises the tunnel gateway address (`10.88.0.1`, the first address of the tunnel subnet) as the DNS server instead of an external resolver, so the client sends its queries through the encrypted tunnel rather than relying on carrier or local DNS, which can be filtered or hijacked. The daemon validates that each packet is a DNS query to the gateway from the client's assigned address, answers IPv6 (`AAAA`) queries with an empty `NOERROR` response because the tunnel is IPv4-only, and forwards the rest to the public upstream resolvers configured on the server (`dns_resolvers` in `/etc/upn/server.json`; `1.1.1.1` and `9.9.9.9` are appended when fewer than two usable resolvers are configured). Each upstream is tried over UDP, then TCP if the answer is truncated or UDP fails, and finally over DNS-over-HTTPS (Cloudflare and Google) when the server's own resolver is unreachable. Replies are capped at the client's EDNS buffer size (at most 1232 bytes) and truncated answers are returned with the TC bit set. DNS interception applies only to UDP port 53 addressed to the gateway address; TCP port 53 to the gateway is dropped so it cannot leak to the host. Every other packet, including traffic to private, loopback or link-local destinations, is still subject to the egress policy and is dropped.
+
 ## Operational requirements
 
 - Restrict access to `/etc/upn/certs`, client records, and profile exports.

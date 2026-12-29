@@ -11,11 +11,13 @@ import (
 )
 
 type Config struct {
-	Interface string
-	Subnet    string
-	MTU       int
-	DNS       string
-	Policy    netpolicy.Policy
+	Interface         string
+	Subnet            string
+	MTU               int
+	DNS               string
+	DNSUpstreams      []string
+	DisableDNSService bool
+	Policy            netpolicy.Policy
 }
 
 // RawServer is only implemented on Linux servers.

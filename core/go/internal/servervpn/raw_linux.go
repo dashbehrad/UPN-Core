@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/upn-network/upn/core/go/internal/netpolicy"
@@ -36,7 +38,16 @@ type Config struct {
 	Interface string
 	Subnet    string
 	MTU       int
-	DNS       string
+	// DNS is the legacy single resolver value; it is only used as an upstream
+	// for the in-tunnel DNS proxy (and as the advertised DNS when the proxy is
+	// disabled).
+	DNS string
+	// DNSUpstreams lists the resolvers the in-tunnel DNS proxy forwards to, in
+	// order. The tunnel gateway address is what clients are told to use.
+	DNSUpstreams []string
+	// DisableDNSService turns off the in-tunnel DNS proxy and advertises DNS
+	// instead of the gateway address.
+	DisableDNSService bool
 	// Policy limits which destinations client packets may reach. The zero
 	// value permits public internet destinations only.
 	Policy netpolicy.Policy
@@ -51,16 +62,25 @@ type tunDevice interface {
 // RawServer owns a shared L3 TUN device that NATs client IP packets to the
 // internet. Each connected client is identified by its assigned IPv4 address.
 type RawServer struct {
-	cfg      Config
-	policy   netpolicy.Policy
-	tun      tunDevice
-	tunMu    sync.Mutex
-	dead     atomic.Bool
-	gateway  [4]byte
-	prefix   int
-	poolFrom uint32
-	poolSize uint32
-	nextIP   uint32
+	cfg     Config
+	policy  netpolicy.Policy
+	tun     tunDevice
+	tunMu   sync.Mutex
+	dead    atomic.Bool
+	gateway [4]byte
+	// gatewayDNS is the gateway address rendered as text; it is advertised to
+	// clients as their DNS server and answered by the in-tunnel DNS proxy.
+	gatewayDNS   string
+	dnsUpstreams []string
+	dnsSem       chan struct{}
+	dnsTimeout   time.Duration
+	dohTimeout   time.Duration
+	dohEndpoints []string
+	dohClient    *http.Client
+	prefix       int
+	poolFrom     uint32
+	poolSize     uint32
+	nextIP       uint32
 
 	mu       sync.Mutex
 	clients  map[[4]byte]*rawClient
@@ -83,6 +103,7 @@ func New(cfg Config) (*RawServer, error) {
 	if cfg.DNS == "" {
 		cfg.DNS = "1.1.1.1"
 	}
+	cfg.DNSUpstreams = normalizeDNSUpstreams(cfg.DNSUpstreams, cfg.DNS)
 	if cfg.Subnet == "" {
 		cfg.Subnet = DefaultTunnelSubnet
 	}
@@ -114,17 +135,24 @@ func New(cfg Config) (*RawServer, error) {
 		return nil, err
 	}
 	s := &RawServer{
-		cfg:      cfg,
-		policy:   cfg.Policy,
-		tun:      tun,
-		prefix:   ones,
-		poolFrom: poolFrom,
-		poolSize: poolLast - poolFrom + 1,
-		nextIP:   poolFrom,
-		clients:  make(map[[4]byte]*rawClient),
-		reserved: make(map[[4]byte]bool),
+		cfg:        cfg,
+		policy:     cfg.Policy,
+		tun:        tun,
+		prefix:     ones,
+		poolFrom:   poolFrom,
+		poolSize:   poolLast - poolFrom + 1,
+		nextIP:     poolFrom,
+		clients:    make(map[[4]byte]*rawClient),
+		reserved:   make(map[[4]byte]bool),
+		dnsSem:     make(chan struct{}, dnsMaxInflight),
+		dnsTimeout: dnsDefaultTimeout,
+		dohTimeout: dnsDefaultDoHTimeout,
+		dohClient:  &http.Client{Timeout: dnsDefaultDoHTimeout},
 	}
 	binary.BigEndian.PutUint32(s.gateway[:], gateway)
+	if !cfg.DisableDNSService {
+		s.gatewayDNS = FormatIPv4(s.gateway)
+	}
 
 	if err := s.configure(gateway); err != nil {
 		_ = tun.Close()
@@ -183,7 +211,11 @@ func (s *RawServer) configure(gateway uint32) error {
 	}
 	enableForwarding()
 	s.setupNAT()
-	log.Printf("upn: raw tunnel interface %s up (%s, mtu %d, dns %s)", s.cfg.Interface, addr, s.cfg.MTU, s.cfg.DNS)
+	if s.gatewayDNS != "" {
+		log.Printf("upn: raw tunnel interface %s up (%s, mtu %d, in-tunnel DNS %s -> upstreams %v)", s.cfg.Interface, addr, s.cfg.MTU, s.gatewayDNS, s.dnsUpstreams)
+	} else {
+		log.Printf("upn: raw tunnel interface %s up (%s, mtu %d, dns %s)", s.cfg.Interface, addr, s.cfg.MTU, s.cfg.DNS)
+	}
 	return nil
 }
 
@@ -351,13 +383,7 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 		if _, err := io.ReadFull(br, pkt); err != nil {
 			return
 		}
-		if !s.acceptsClientPacket(pkt, ip) {
-			continue
-		}
-		s.tunMu.Lock()
-		_, err := s.tun.Write(pkt)
-		s.tunMu.Unlock()
-		if err != nil {
+		if err := s.handleClientPacket(c, ip, pkt); err != nil {
 			return
 		}
 	}
@@ -402,12 +428,39 @@ func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
 // InjectClientPacket validates and writes an IPv4 packet received from the
 // client that owns ip onto the shared TUN device.
 func (s *RawServer) InjectClientPacket(ip [4]byte, pkt []byte) {
-	if !s.acceptsClientPacket(pkt, ip) {
+	s.mu.Lock()
+	c := s.clients[ip]
+	s.mu.Unlock()
+	if c == nil {
 		return
 	}
+	_ = s.handleClientPacket(c, ip, pkt)
+}
+
+// handleClientPacket validates a packet received from the client that owns
+// assigned. DNS queries addressed to the tunnel gateway are answered by the
+// in-tunnel DNS proxy; every other packet must pass the source-address check
+// and the egress policy before it is written to the shared TUN device.
+func (s *RawServer) handleClientPacket(c *rawClient, assigned [4]byte, pkt []byte) error {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return nil
+	}
+	var src, dst [4]byte
+	copy(src[:], pkt[12:16])
+	copy(dst[:], pkt[16:20])
+	if src != assigned {
+		return nil
+	}
+	if s.tryHandleDNSQuery(c, assigned, pkt, dst) {
+		return nil
+	}
+	if !s.acceptsClientPacket(pkt, assigned) {
+		return nil
+	}
 	s.tunMu.Lock()
-	_, _ = s.tun.Write(pkt)
+	_, err := s.tun.Write(pkt)
 	s.tunMu.Unlock()
+	return err
 }
 
 // acceptsClientPacket enforces source-address validation (a client may only
@@ -427,6 +480,9 @@ func (s *RawServer) acceptsClientPacket(pkt []byte, assigned [4]byte) bool {
 }
 
 func (s *RawServer) Info() (int, string) {
+	if s.gatewayDNS != "" {
+		return s.cfg.MTU, s.gatewayDNS
+	}
 	return s.cfg.MTU, s.cfg.DNS
 }
 

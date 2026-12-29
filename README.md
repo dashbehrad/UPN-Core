@@ -80,9 +80,9 @@ Linux releases ship the CLI (`upn`) and core (`upnd`), not the GUI.
 
 ### Android
 
-The Android app connects through pin-verified TLS and protects its tunnel sockets from being routed back into its own VPN. The app itself is not excluded from the VPN. Split-tunnel package selection uses exact package-name matches. After connecting, a self-test reports the observed egress IP when it can verify the data path, or **“handshake OK — data path not verified”** when only the handshake succeeded.
+The Android app connects through pin-verified TLS and protects its tunnel sockets from being routed back into its own VPN. The app itself is not excluded from the VPN. Split-tunnel package selection uses exact package-name matches. After connecting, a self-test asks several independent HTTPS services for the observed egress IP (`ipwho.is`, `api.ipify.org`, `ipv4.api.ipv8.net/get-ip`, `ifconfig.me/ip`, `ipv4.icanhazip.com`, `checkip.amazonaws.com`), discards answers that are not public addresses (such as a carrier-hijacked DNS answer), retries with backoff, and reports the verified IP, or **“handshake only — data path not verified”** when no probe succeeded and no return traffic was seen.
 
-Android profile DNS settings are applied through `VpnService`. See the release signing note below before upgrading an APK signed by an earlier random-key build.
+Android profile DNS settings are applied through `VpnService`. The server's handshake advertises the tunnel gateway (`10.88.0.1`) as the DNS server and `upnd` answers DNS inside the tunnel, so name resolution does not depend on the carrier's resolver. See the release signing note below before upgrading an APK signed by an earlier random-key build.
 
 ## Transports
 
@@ -101,7 +101,7 @@ Split tunneling controls which applications use the tunnel where supported by th
 
 ## Server administration
 
-The server wizard applies firewall rules through the available ufw, firewalld, or nftables backend and prints the server pin. The tunnel subnet is `10.88.0.0/24` (IPv6: `fd88::/64`). `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened. `/etc/upn` and the files the wizard writes belong to `root:upn` (`0750` directories, `0640` files, `0770` for `/etc/upn/certs`) so the unprivileged `upn` service account can read its config and write its TLS material.
+The server wizard applies firewall rules through the available ufw, firewalld, or nftables backend and prints the server pin. The tunnel subnet is `10.88.0.0/24` (IPv6: `fd88::/64`). `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened. `/etc/upn` and the files the wizard writes belong to `root:upn` (`0750` directories, `0640` files, `0770` for `/etc/upn/certs`) so the unprivileged `upn` service account can read its config and write its TLS material. `upnd` also answers DNS inside the tunnel on the tunnel gateway address (`10.88.0.1`), forwarding queries to the public resolvers in `dns_resolvers` (with `1.1.1.1` and `9.9.9.9` as fallbacks and DNS-over-HTTPS as a last resort), so clients do not depend on their carrier's DNS.
 
 Common commands:
 

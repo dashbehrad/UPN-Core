@@ -485,6 +485,39 @@ func serverDNSResolver(resolvers []string) string {
 	return "1.1.1.1"
 }
 
+// usableDNSResolvers returns every usable public resolver in configured order.
+// These are the upstreams of the in-tunnel DNS proxy that upnd runs on the
+// tunnel gateway address. When fewer than two are configured, public fallbacks
+// (1.1.1.1, 9.9.9.9) are appended so one dead resolver cannot break DNS for
+// every client.
+func usableDNSResolvers(resolvers []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(resolvers)+2)
+	for _, r := range resolvers {
+		valid, ok := publicDNSResolver(r)
+		if !ok {
+			if strings.TrimSpace(r) != "" {
+				log.Printf("warning: ignoring unusable DNS resolver %q for the in-tunnel DNS proxy", r)
+			}
+			continue
+		}
+		if !seen[valid] {
+			seen[valid] = true
+			out = append(out, valid)
+		}
+	}
+	for _, fallback := range []string{"1.1.1.1", "9.9.9.9"} {
+		if len(out) >= 2 {
+			break
+		}
+		if !seen[fallback] {
+			seen[fallback] = true
+			out = append(out, fallback)
+		}
+	}
+	return out
+}
+
 func startServerListeners(cfgPath string) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -516,13 +549,16 @@ func startServerListeners(cfgPath string) {
 	if subnet == "" {
 		subnet = servervpn.DefaultTunnelSubnet
 	}
+	upstreams := usableDNSResolvers(cfg.DNSResolvers)
 	vpnCfg := servervpn.Config{
-		Interface: "upn-srv0",
-		Subnet:    subnet,
-		MTU:       int(cfg.MTU),
-		Policy:    policy,
-		DNS:       serverDNSResolver(cfg.DNSResolvers),
+		Interface:    "upn-srv0",
+		Subnet:       subnet,
+		MTU:          int(cfg.MTU),
+		Policy:       policy,
+		DNS:          serverDNSResolver(cfg.DNSResolvers),
+		DNSUpstreams: upstreams,
 	}
+	log.Printf("upn: in-tunnel DNS proxy will answer on the tunnel gateway address; upstream resolvers: %v", upstreams)
 	var rawMu sync.Mutex
 	var rawSrv *servervpn.RawServer
 	getRaw := func() (*servervpn.RawServer, error) {

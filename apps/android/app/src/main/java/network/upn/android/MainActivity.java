@@ -421,11 +421,18 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
         int stateColor;
         String label;
+        boolean dataPathFailed = snapshot.status == TunnelState.Status.CONNECTED
+                && (snapshot.dataPathState == TunnelState.DATA_PATH_FAILED
+                || snapshot.message.startsWith("Handshake OK — data path not verified"));
         switch (snapshot.status) {
             case CONNECTED:
-                if (snapshot.message.startsWith("Handshake OK — data path not verified")) {
+                if (dataPathFailed) {
                     label = "Handshake only";
                     stateColor = color(R.color.status_warning);
+                } else if (snapshot.dataPathState == TunnelState.DATA_PATH_VERIFIED
+                        || snapshot.dataPathState == TunnelState.DATA_PATH_ACTIVE) {
+                    label = "Connected";
+                    stateColor = color(R.color.status_success);
                 } else if (snapshot.publicIp == null || snapshot.publicIp.isEmpty()) {
                     label = "Verifying…";
                     stateColor = color(R.color.status_warning);
@@ -479,9 +486,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             refreshHome();
         }
 
-        if ((snapshot.status == TunnelState.Status.ERROR
-                || (snapshot.status == TunnelState.Status.CONNECTED
-                && snapshot.message.startsWith("Handshake OK — data path not verified")))
+        if ((snapshot.status == TunnelState.Status.ERROR || dataPathFailed)
                 && !snapshot.message.isEmpty()) {
             errorBanner.setText(snapshot.message);
             errorBanner.setVisibility(View.VISIBLE);

@@ -376,6 +376,26 @@ func TestPublicDNSResolverRejectsUnsafeAddresses(t *testing.T) {
 	}
 }
 
+func TestUsableDNSResolversForInTunnelProxy(t *testing.T) {
+	// Empty or unusable configuration falls back to two public resolvers so a
+	// single dead upstream cannot break DNS for every client.
+	if got := usableDNSResolvers(nil); len(got) != 2 || got[0] != "1.1.1.1" || got[1] != "9.9.9.9" {
+		t.Fatalf("default upstreams = %v, want [1.1.1.1 9.9.9.9]", got)
+	}
+	if got := usableDNSResolvers([]string{"127.0.0.1", "10.0.0.1"}); len(got) != 2 || got[0] != "1.1.1.1" || got[1] != "9.9.9.9" {
+		t.Fatalf("unusable upstreams = %v, want public fallbacks", got)
+	}
+	// A single configured resolver keeps its priority and gets one fallback.
+	if got := usableDNSResolvers([]string{"8.8.8.8"}); len(got) != 2 || got[0] != "8.8.8.8" || got[1] != "1.1.1.1" {
+		t.Fatalf("single upstream = %v, want [8.8.8.8 1.1.1.1]", got)
+	}
+	// Duplicates and unusable entries are dropped; order is preserved.
+	got := usableDNSResolvers([]string{"9.9.9.9", "127.0.0.1", "9.9.9.9", "8.8.4.4"})
+	if len(got) != 2 || got[0] != "9.9.9.9" || got[1] != "8.8.4.4" {
+		t.Fatalf("configured upstreams = %v, want [9.9.9.9 8.8.4.4]", got)
+	}
+}
+
 func TestServerTLSConfigPersistsCertificateAndPin(t *testing.T) {
 	dir := t.TempDir()
 	cfg := serverFileConfig{
