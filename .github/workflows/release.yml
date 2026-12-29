@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0"
 
 permissions:
   contents: read
@@ -215,7 +215,11 @@ jobs:
         run: |
           set -euo pipefail
           APK="apps/android/app/build/outputs/apk/release/app-release.apk"
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$APK" | tee apksigner-report.txt
+          # Every release APK must verify with v1 (JAR), v2 and v3 signatures.
+          grep -q "Verified using v1 scheme (JAR signing): true" apksigner-report.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner-report.txt
+          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" apksigner-report.txt
           cp "$APK" "UPN-Android-v${VERSION_NAME}.apk"
       - name: Upload Android release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

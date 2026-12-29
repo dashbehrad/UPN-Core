@@ -16,7 +16,7 @@ func TestIPCAuthAndOperations(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "upn.sock")
 	ctrl := controller.NewController()
-	srv := NewServer(ctrl, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "1.0.0-test")
+	srv := NewServer(ctrl, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "1.0-test")
 
 	go func() {
 		_ = srv.ListenAndServeUnix(sock)

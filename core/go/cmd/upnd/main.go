@@ -43,7 +43,7 @@ import (
 	"github.com/upn-network/upn/core/go/transport"
 )
 
-const CoreVersion = "1.0.0"
+const CoreVersion = "1.0"
 
 const (
 	defaultMaxPeers         = 250

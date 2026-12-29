@@ -7,6 +7,13 @@ import argparse
 import hashlib
 from pathlib import Path
 
+# SHA-256 fingerprint of the stable release signing certificate (CN=UPN).
+# Keep in sync with README.md if the release keystore is ever rotated.
+ANDROID_CERT_SHA256 = (
+    "8D:01:E4:2A:ED:04:78:A2:20:B6:00:29:BF:02:08:1B:"
+    "C9:4E:8B:EB:57:CF:DB:38:A8:78:F5:17:AD:23:A4:07"
+)
+
 ASSET_DESCRIPTIONS = {
     "UPN-Setup-x64.exe": "Installer — desktop GUI, CLI/TUI, `upnd` core daemon and Wintun driver",
     "upn-linux-amd64": "CLI / TUI client (`x86_64`)",
@@ -24,6 +31,13 @@ GROUP_ORDER = [
     "Android",
     "Other",
 ]
+
+GROUP_BLURBS = {
+    "Windows (x64)": "Desktop app, `upn` CLI/TUI and `upnd` for Windows 10/11 x64.",
+    "Linux client": "CLI/TUI plus core daemon, local SOCKS5/HTTP proxy on `127.0.0.1`.",
+    "Ubuntu / Debian server": "Installs `upnd`, the `upn` admin CLI, the systemd unit and firewall rules.",
+    "Android": "VPN client for Android 8.0+ (API 26+).",
+}
 
 
 def group_for(name: str) -> str:
@@ -62,7 +76,19 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def render(repo: str, tag: str, dist: Path, notes: str) -> str:
+def load_highlights(path: Path | None) -> str:
+    if path is None or not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
+
+
+def render(
+    repo: str,
+    tag: str,
+    dist: Path,
+    notes: str,
+    highlights: str = "",
+) -> str:
     release_url = f"https://github.com/{repo}/releases/download/{tag}"
     logo_url = f"https://raw.githubusercontent.com/{repo}/{tag}/assets/upn-logo.png"
 
@@ -80,24 +106,30 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
     )
 
     lines: list[str] = [
-        f'<p align="center">',
+        '<p align="center">',
         f'  <img src="{logo_url}" alt="UPN" width="128">',
-        f'</p>',
-        f'',
+        '</p>',
+        '',
         f'<h1 align="center">UPN Core {tag}</h1>',
-        f'',
-        f'<p align="center">',
+        '',
+        '<p align="center">',
         f'  <img alt="release" src="https://img.shields.io/badge/release-{tag}-2f4858?style=for-the-badge">',
-        f'  <img alt="platforms" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20Android-0f766e?style=for-the-badge">',
-        f'  <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-2f4858?style=for-the-badge">',
-        f'</p>',
-        f'',
-        f'<p align="center"><sub>Encrypted private networking — Go core daemon · Rust desktop &amp; terminal · Android client</sub></p>',
-        f'',
-        f'---',
-        f'',
-        f'## Download',
-        f'',
+        '  <img alt="platforms" src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20Android-0f766e?style=for-the-badge">',
+        '  <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-2f4858?style=for-the-badge">',
+        '</p>',
+        '',
+        '<p align="center"><sub>Encrypted private networking — Go core daemon · Rust desktop &amp; terminal · Android client</sub></p>',
+        '',
+        '---',
+        '',
+    ]
+
+    if highlights:
+        lines += ['## Highlights in this build', '', highlights, '']
+
+    lines += [
+        '## Download',
+        '',
     ]
 
     for group in GROUP_ORDER:
@@ -106,6 +138,9 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
             continue
         lines.append(f'### {group}')
         lines.append('')
+        if group in GROUP_BLURBS:
+            lines.append(GROUP_BLURBS[group])
+            lines.append('')
         lines.append('| File | Component | Size |')
         lines.append('| :--- | :--- | ---: |')
         for path in members:
@@ -118,9 +153,13 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
     lines += [
         '## Quick start',
         '',
-        '**Windows** — run `UPN-Setup-x64.exe`. It installs the desktop app, the `upn` CLI/TUI and the `upnd` background daemon.',
+        '### Windows',
         '',
-        '**Linux client** — grab the binaries for your architecture, then:',
+        'Run `UPN-Setup-x64.exe`. It installs the desktop app, the `upn` CLI/TUI and the `upnd` background daemon. Import your `upn://v1/...` profile in the app and connect.',
+        '',
+        '### Linux client',
+        '',
+        'Grab the binaries for your architecture, then:',
         '',
         '```bash',
         'chmod +x upnd-linux-amd64 upn-linux-amd64',
@@ -128,7 +167,9 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
         './upn-linux-amd64',
         '```',
         '',
-        '**Ubuntu / Debian server** — verified install. The installer checks every file against `checksums.txt` before touching the system, and refuses piped execution:',
+        '### Ubuntu / Debian server',
+        '',
+        'Verified install. The installer checks every file against `checksums.txt` before touching the system, and refuses piped execution:',
         '',
         '```bash',
         f'curl -fsSLO {release_url}/install.sh',
@@ -141,17 +182,43 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
 
     if android:
         lines += [
-            f'**Android** — install [`{android}`]({release_url}/{android}), then import your `upn://v1/...` profile on the Configurations screen. Requires a server running `upnd` from this release or newer.',
+            '### Android',
             '',
-            '**Android upgrade note:** APKs from earlier builds signed with random throwaway keys cannot be updated in place; uninstall the old app before installing one of those APKs.',
+            f'1. Download [`{android}`]({release_url}/{android}) on the phone and open it from the notification or the Files app.',
+            '2. If Android says installs from this source are not allowed, tap **Settings** on the prompt and enable **Allow from this source** (also under **Settings → Apps → Special app access → Install unknown apps**), then open the APK again.',
+            '3. If Play Protect shows **Unsafe app blocked** or an unknown-app warning, tap **More details → Install anyway** (some builds offer **Scan app** first; the install continues from that screen either way).',
+            '4. Open UPN, go to **Configurations**, and import your `upn://v1/...` profile.',
+            '',
+            '**Why “unknown source”?** Android only trusts apps installed from Google Play by default. UPN is self-signed and distributed directly from GitHub, so the phone asks you to confirm the install. It is not a defect in the APK: it is signed with the project release key (fingerprint below), has a newer `versionCode` than earlier builds, is not debuggable, and targets API 34. No app code can suppress this system prompt.',
+            '',
+            '**Upgrading:** builds signed with the current release key install over each other and keep profiles. If a build signed with an earlier random key is installed, export the profile, uninstall the old app, install this APK, then import the profile again.',
+            '',
+            'Requires a server running `upnd` from this release or newer.',
             '',
         ]
 
     lines += [
+        '## Updating an existing install',
+        '',
+        '- **Server:** run the installer again (`sudo bash install.sh`); it keeps `/etc/upn` and your client records. Restart with `sudo systemctl restart upnd`.',
+        '- **Windows / Linux clients:** install the new release over the old one; profiles and settings are kept.',
+        '- **Android:** see the upgrade note above. Profile DNS and the post-connect self-test now use the tunnel gateway, so make sure the server is updated too.',
+        '',
         '## Verification',
         '',
-        f'Every file is listed in [`checksums.txt`]({release_url}/checksums.txt) (SHA-256).',
+        f'Every file is listed in [`checksums.txt`]({release_url}/checksums.txt) (SHA-256). The file provides integrity checks only; it is not cryptographically signed.',
         '',
+    ]
+
+    if android:
+        lines += [
+            f'Android APK signing certificate SHA-256: `{ANDROID_CERT_SHA256}`',
+            '',
+            'Check it with `apksigner verify --verbose --print-certs ' + android + '`.',
+            '',
+        ]
+
+    lines += [
         '<details>',
         '<summary>Show SHA-256 checksums</summary>',
         '',
@@ -189,11 +256,18 @@ def render(repo: str, tag: str, dist: Path, notes: str) -> str:
 
 
 def main() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser()
     parser.add_argument('--repo', required=True, help='owner/name')
     parser.add_argument('--tag', required=True)
     parser.add_argument('--dist', required=True, type=Path)
     parser.add_argument('--notes', type=Path, help='file with GitHub generated notes')
+    parser.add_argument(
+        '--highlights',
+        type=Path,
+        default=repo_root / 'docs' / 'RELEASE_HIGHLIGHTS.md',
+        help='Markdown file with the highlights for this build',
+    )
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
 
@@ -201,8 +275,10 @@ def main() -> None:
     if args.notes and args.notes.is_file():
         notes = args.notes.read_text(encoding='utf-8')
 
+    highlights = load_highlights(args.highlights)
+
     args.out.write_text(
-        render(args.repo, args.tag, args.dist, notes),
+        render(args.repo, args.tag, args.dist, notes, highlights),
         encoding='utf-8',
     )
 

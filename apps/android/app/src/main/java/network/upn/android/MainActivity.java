@@ -127,6 +127,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        applyVersionLabel();
         store = new ProfileStore(this);
 
         tabHome = findViewById(R.id.tabHome);
@@ -364,6 +365,40 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     protected void onStop() {
         TunnelState.removeListener(this);
         super.onStop();
+    }
+
+    /**
+     * Shows the version name of the installed APK (from its manifest) instead of a
+     * hard-coded string, so the badge always matches the build the user installed.
+     */
+    private void applyVersionLabel() {
+        String versionName = null;
+        try {
+            PackageManager packageManager = getPackageManager();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                versionName = packageManager.getPackageInfo(
+                        getPackageName(), PackageManager.PackageInfoFlags.of(0)).versionName;
+            } else {
+                versionName = packageManager.getPackageInfo(getPackageName(), 0).versionName;
+            }
+        } catch (Exception ignored) {
+            // Keep the layout's default label if the package manager cannot answer.
+        }
+        if (versionName == null) {
+            return;
+        }
+        String trimmed = versionName.trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        TextView badge = findViewById(R.id.versionBadge);
+        if (badge != null) {
+            badge.setText("v" + trimmed);
+        }
+        TextView value = findViewById(R.id.appVersionValue);
+        if (value != null) {
+            value.setText(trimmed);
+        }
     }
 
     private void selectTab(int index) {

@@ -96,7 +96,7 @@ public class UpnVpnService extends VpnService {
     };
     private static final int DNS_PROBE_TIMEOUT_MS = 2500;
     private static final String DNS_PROBE_HOST = "example.com";
-    private static final String USER_AGENT = "UPN-Android/1.0.0";
+    private static final String USER_AGENT = "UPN-Android/1.0";
     // Data path verification: wait for netd to bind the VPN network to this
     // UID before the first probe, then retry with backoff. A single filtered
     // probe domain or a hijacked DNS answer (10.10.34.36) must not leave the
@@ -1760,7 +1760,7 @@ public class UpnVpnService extends VpnService {
             return "Client ID is not authorized on the server. Import your configuration URI again or add it to clients.json.";
         }
         if ("tunnel_unavailable".equals(code) || "unsupported".equals(code)) {
-            return "Server tunnel is unavailable. Update upnd on your server (v1.0.0+) and restart the UPN service.";
+            return "Server tunnel is unavailable. Update upnd on your server (v1.0+) and restart the UPN service.";
         }
         if ("pool_exhausted".equals(code)) {
             return "Server has no free VPN addresses right now. Try again later.";

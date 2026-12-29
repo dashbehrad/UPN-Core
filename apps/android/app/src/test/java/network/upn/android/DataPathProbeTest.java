@@ -113,7 +113,7 @@ public class DataPathProbeTest {
                     new DataPathProbe.Endpoint(base + "/error", false),
                     new DataPathProbe.Endpoint(base + "/ok", true),
             };
-            DataPathProbe.Result result = DataPathProbe.lookup(endpoints, "UPN-Android/1.0.0");
+            DataPathProbe.Result result = DataPathProbe.lookup(endpoints, "UPN-Android/1.0");
             assertTrue("lookup should succeed through the last endpoint: " + result.error, result.ok());
             assertEquals("185.19.33.21", result.ip);
             assertEquals(4, result.attempts);
@@ -127,7 +127,7 @@ public class DataPathProbeTest {
             server.route("/should-not-hit", 200, "{\"ip\":\"185.19.33.21\",\"success\":true}");
             String url = "http://localhost:" + server.port() + "/should-not-hit";
             DataPathProbe.Result result = DataPathProbe.lookup(
-                    new DataPathProbe.Endpoint[]{new DataPathProbe.Endpoint(url, true)}, "UPN-Android/1.0.0");
+                    new DataPathProbe.Endpoint[]{new DataPathProbe.Endpoint(url, true)}, "UPN-Android/1.0");
             assertFalse("a hostname resolving to 127.0.0.1 must be skipped as hijacked", result.ok());
             assertNotNull(result.error);
             assertTrue("error should explain the non-public DNS answer: " + result.error,
@@ -144,7 +144,7 @@ public class DataPathProbeTest {
             DataPathProbe.Result result = DataPathProbe.lookup(new DataPathProbe.Endpoint[]{
                     new DataPathProbe.Endpoint(base + "/hijack", false),
                     new DataPathProbe.Endpoint(base + "/hijack", false),
-            }, "UPN-Android/1.0.0");
+            }, "UPN-Android/1.0");
             assertFalse(result.ok());
             assertNull(result.ip);
             assertNotNull(result.error);

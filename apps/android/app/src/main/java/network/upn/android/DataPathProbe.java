@@ -77,7 +77,7 @@ public final class DataPathProbe {
     private static final int CONNECT_TIMEOUT_MS = 6000;
     private static final int READ_TIMEOUT_MS = 6000;
     private static final int MAX_BODY_BYTES = 8192;
-    private static final String DEFAULT_USER_AGENT = "UPN-Android/1.0.0";
+    private static final String DEFAULT_USER_AGENT = "UPN-Android/1.0";
 
     private DataPathProbe() {
     }

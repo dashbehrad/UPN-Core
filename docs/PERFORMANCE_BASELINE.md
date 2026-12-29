@@ -1,4 +1,4 @@
-# Historical baseline — recorded before the 1.0.0 TLS transport changes; the plaintext-path descriptions and measurements below are not a current transport specification.
+# Historical baseline — recorded before the 1.0 TLS transport changes; the plaintext-path descriptions and measurements below are not a current transport specification.
 
 # Performance Baseline
 
