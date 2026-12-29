@@ -118,7 +118,7 @@ Download `UPN-Android-v1.0.apk` from the [latest release](https://github.com/das
 3. **Pass the Play Protect prompt.** If Google Play Protect shows *“Unsafe app blocked”* or an unknown-app warning, tap **More details → Install anyway** (some builds offer **Scan app** first; either way the install continues from that screen).
 4. **Upgrading an old install.** If a build signed with an earlier random key is installed, uninstall it first (export your profile), then install this APK and import the profile again. Builds signed with the current release key update in place and keep profiles.
 
-**Why the “unknown source” prompt appears.** Android only trusts apps installed from Google Play by default. UPN is distributed directly from GitHub and signed with its own release key, so the phone cannot vouch for the developer through Play and asks you to confirm. It is the operating system's warning about sideloading, not a fault in the APK: the release APK is signed with the same key as earlier builds of this release, has a newer `versionCode` than the previous build, is not debuggable, targets API 34, and carries v1 + v2 + v3 signatures. Newer Android versions and Play Protect sometimes show only **Install anyway** (without the **Scan app** shortcut) for a freshly built APK they have not seen before; no code inside the APK can remove this prompt, and the app cannot grant itself the install permission.
+**Why the “unknown source” prompt appears.** Android only trusts apps installed from Google Play by default. UPN is distributed directly from GitHub and signed with its own release key, so the phone cannot vouch for the developer through Play and asks you to confirm. It is the operating system's warning about sideloading, not a fault in the APK: the release APK is signed with the same key as earlier builds of this release, has a newer `versionCode` than the previous build, is not debuggable, targets API 34, and carries APK Signature Scheme v2 and v3 signatures. Newer Android versions and Play Protect sometimes show only **Install anyway** (without the **Scan app** shortcut) for a freshly built APK they have not seen before; no code inside the APK can remove this prompt, and the app cannot grant itself the install permission.
 
 ## Transports
 
@@ -190,7 +190,7 @@ On every push and pull request, CI runs Go tests with the race detector, `go vet
 
 Release APKs are signed using a stable keystore held in GitHub Actions secrets. APKs from earlier releases that used a randomly generated signing key cannot be updated in place with the stable-key APK. **Export your profile, uninstall the earlier app, install the new APK, and import the profile again.**
 
-Each release APK is signed with the APK signature schemes v1 (JAR), v2 and v3. The release certificate is:
+Each release APK is signed with APK Signature Scheme v2 and v3 (the Android Gradle Plugin does not add a v1 JAR signature for `minSdk` 24+, and this app targets Android 8.0+). The release certificate is:
 
 ```text
 Subject:       CN=UPN, OU=UPN, O=UPN, C=IR

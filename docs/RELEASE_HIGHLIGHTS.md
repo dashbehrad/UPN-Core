@@ -3,4 +3,4 @@
 - **No more crash on Disconnect.** Teardown only interrupts the probe thread, every worker and state listener catches `Throwable`, and each disconnect step is guarded.
 - **Server fixes for real hosts.** `/etc/upn` and the files the wizard writes belong to `root:upn` so `upnd` can read `server.json`, and the systemd unit allows `/dev/net/tun` by path and major:minor and pulls in `modprobe@tun.service`.
 - **Version 1.0.** The version string is now `1.0` everywhere (core, CLI, Windows installer, Debian package, Android `versionName`, User-Agent), and the Android app reads its version from the installed APK.
-- **Android signing and install.** Release APKs now carry v1 (JAR) + v2 + v3 signatures, and the install guide below walks through Android's “unknown source” prompt.
+- **Android signing and install.** Release APKs now also carry the v3 signature block alongside v2, and the install guide below walks through Android's “unknown source” prompt.

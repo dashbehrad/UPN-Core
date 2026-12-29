@@ -28,11 +28,9 @@ android {
                 storePassword releaseKeystorePassword
                 keyAlias releaseKeyAlias
                 keyPassword releaseKeyPassword
-                // Sign with every scheme this APK can carry: v1 (JAR signature in
-                // META-INF) so third-party installers and package analyzers that only
-                // understand JAR signatures still see a signed app, v2 for Android 7+
-                // and v3 for the rotation-capable signature block on Android 9+.
-                enableV1Signing true
+                // Sign with the v2 and v3 schemes explicitly. The Android Gradle
+                // Plugin only adds a v1 (JAR) signature when minSdk is below 24;
+                // this app targets Android 8.0+ (minSdk 26), where v2/v3 are used.
                 enableV2Signing true
                 enableV3Signing true
             }
