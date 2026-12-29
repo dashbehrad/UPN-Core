@@ -250,16 +250,16 @@ Verified present in v4.2.32 (`settingengine.go`): `SetICECredentials` (l.446), `
 | `SetNetworkTypes` | `[NetworkTypeUDP4]` | UDP4 only, no IPv6 candidates, no TCP candidates |
 | `SetICEMulticastDNSMode` | `ice.MulticastDNSModeDisabled` | no mDNS `.local` candidates, no local hostname leaks |
 | `SetICETCPMux` / `DisableActiveTCP` | `nil` / `true` | no TCP mux, no TCP candidates (WebRTC-only over UDP) |
-| `SetICEUDPMux` | server: `ice.NewUDPMuxDefault` on the single bound socket; client: none (ephemeral port, optionally `SetEphemeralUDPPortRange` per profile) | one known server port; client source port is ephemeral |
+| `SetICEUDPMux` | server: `ice.NewUDPMuxDefault` on the single bound socket; client: a per-session `ice.NewUDPMuxDefault` over a socket the client owns, with 4 MiB kernel buffers (§15.3) | one known server port; on the client the mux is the only way to supply a socket with sized buffers |
 | `SetInterfaceFilter` | reject `upn-srv0`, `tun0`, `wintun*`, Android `tun*`, loopback unless testing | never gather candidates on the tunnel interface itself (routing loop) |
 | `SetICETimeouts` | 25 s disconnected, 30 s failed, 10 s keepalive | review's starting values (10–15 s keepalive, 20–30 s disconnect) |
 | `SetICECredentials` | derived per window (§3.2) | credential in the ufrag; no signaling |
 | `SetICEMaxBindingRequests` | default (do not raise) | keep the first STUN cheap |
 | Server `DisableCertificateFingerprintVerification(true)` | only on the server, only because `AUTH` binds `cli_fp` | see §3.6 |
-| Server `SetAnsweringDTLSRole(dtls.ConnectionRoleServer)` | explicit | server is the passive DTLS side |
+| Server `SetAnsweringDTLSRole(pion.DTLSRoleServer)` | explicit | server is the passive DTLS side (§15.8) |
 | `Configuration.Certificates` | server: persistent cert; client: ephemeral per PC | server fingerprint is pinned in the profile |
 | `Configuration.ICEServers` | empty (no STUN/TURN) | Direct-style; the server address is known |
-| `SetReceiveMTU(1150)` | client and server | keep SCTP chunks inside the tunnel MTU |
+| `SetReceiveMTU(1500)` | client and server | size of pion's ICE read buffer; must exceed pion's fixed 1191-byte SCTP outbound MTU plus DTLS overhead. The tunnel MTU (1100) is a separate value (§15.2) |
 
 ## 8. Network change, re-dial and IP resume
 
@@ -302,7 +302,7 @@ Verified present in v4.2.32 (`settingengine.go`): `SetICECredentials` (l.446), `
 | `tunnel/tunnel.go` (+ new `tunnel_windows.go`, `tunnel_linux.go`, `tunnel_android.go` via build tags) | real TUN: Wintun on Windows (create adapter, MTU 1100, IPv4 route 0.0.0.0/0, DNS), `tun` device on Linux, Android stays in Java; `PrepareAndActivate` returns a handle the controller can feed from `Session.Tun()` |
 | `cmd/labtest` (temporary) | deleted (done before this commit) |
 | Removed | `internal/wsconn/`, `internal/dpi/`, `transport/ws.go`, `pool.go`, `warmpool.go`, `tune.go`, `pin.go`, `dpi_oob.go`; `github.com/gorilla/websocket` from `go.mod` |
-| `go.mod` | add `github.com/pion/webrtc/v4 v4.2.32`, `github.com/pion/ice/v4` (transitive, pin via go.mod), `github.com/pion/sctp`, `github.com/pion/dtls/v3 v3.1.16`; `github.com/pion/stun/v3` for the listener's STUN parse; remove gorilla/websocket |
+| `go.mod` | add `github.com/pion/webrtc/v4 v4.2.32`, `github.com/pion/ice/v4` (transitive, pin via go.mod), `github.com/pion/sctp`, `github.com/pion/dtls/v3 v3.1.16`; `github.com/pion/stun/v4 v4.0.1` for the listener's STUN parse; remove gorilla/websocket |
 
 ### 9.3 Changed: Rust (desktop/terminal)
 
@@ -341,11 +341,11 @@ Verified present in v4.2.32 (`settingengine.go`): `SetICECredentials` (l.446), `
 | `github.com/pion/ice/v4` | resolved transitively; pinned in `go.mod` | `UDPMux`, `MulticastDNSMode`, `NetworkTypeUDP4` |
 | `github.com/pion/dtls/v3` | `v3.1.16` | DTLS (via webrtc); also the replace target for covert-dtls |
 | `github.com/pion/sctp` | transitive | SCTP |
-| `github.com/pion/stun/v3` | latest at implementation time | listener's STUN parse |
+| `github.com/pion/stun/v4` | `v4.0.1` | listener's STUN parse (§15.4) |
 | `github.com/psiphon-labs/covert-dtls` | `v0.0.0-20260423180104-2d3b15cbc8be` (evaluation only, M8) | DTLS ClientHello mimicry via `replace github.com/pion/dtls/v3 => …`; must be API-compatible; evaluated, not committed to the product until the milestone passes |
 | removed | `github.com/gorilla/websocket` | — |
 
-`go.mod` keeps `go 1.23`; the toolchain used for the baseline is go1.27.3.
+`go.mod` moves to `go 1.24.0` (required by pion/webrtc v4.2.32, §15.4); the toolchain used for the baseline is go1.27.3.
 
 ## 11. Milestones
 
@@ -391,3 +391,18 @@ Each milestone ends with a runnable check and a number recorded against the base
 1. Windows: is TUN mode required at launch, or is System Proxy mode (through `s-N` streams) acceptable for the first WebRTC release with TUN following in M4? The plan builds both, in that order.
 2. Server port: accept 3478 as the default, or prefer a random high port per server (the review allows either)?
 3. Multiple `server_endpoints` in one profile: useful as a hedge against a blocked port; the plan supports the field, the installer can emit one endpoint per chosen port.
+
+## 15. M1 spike results (pion v4.2.32, loopback) — changes to this plan
+
+The M1 spike is `core/go/internal/webrtc` (`creds.go`, `sdp.go`, `settings.go`, `listener.go`, `client.go` and its tests). Every M1 exit criterion passes over loopback; the numbers are in the commit message. Where this section conflicts with text above, this section wins.
+
+1. **The synthesized server description needs an `a=candidate` line, not just `c=` and the m-line port.** pion/webrtc v4.2.32 builds remote candidates only from `a=candidate` attributes (`extractICEDetailsFromMedia`, `sdp.go`); the `c=` address and the m-line port of a remote description are ignored. Without the line the client fails with `Failed to ping without candidate pairs`. `SynthesizeServerDescription` emits `a=candidate:1 1 udp 2122260223 <ip> <port> typ host ufrag <srv-ufrag>` and `a=end-of-candidates`. The client's synthesized offer stays candidate-less: the server learns the client's address as a peer-reflexive candidate from its first STUN request, which is what §3.4 wants.
+2. **`SetReceiveMTU` is pion's ICE read buffer, not the tunnel MTU; it must stay at 1500.** pion/webrtc hardcodes the SCTP outbound MTU at 1191 bytes (`sctpOutboundMTU`, `constants.go:45`) and has no setter for it. With `SetReceiveMTU(1100)` the ICE transport drops its own full-size datagrams (`mux: failed to read from packetio.Buffer short buffer`): measured, a 16 KiB echo message never arrived, and the 1 KiB tun test only passed because those datagrams happened to fit. The spike uses `SetReceiveMTU(1500)` and keeps the tunnel MTU (1100) as the TUN/advertised value only. Consequence for §6: a 1100-byte tun packet plus its prefix fits one SCTP chunk, outer datagram about 1150–1170 bytes; a larger message (the `s-N` streams) is fragmented by SCTP into ~1191-byte chunks, outer datagram about 1230 bytes, so the path MTU must be at least 1280 or the stream channels must cap their message size. Add to M6: capture the outer datagram sizes with tcpdump.
+3. **Kernel UDP socket buffers on both ends.** With the kernel default receive buffer (~208 KiB) a burst of 2000 × 1 KiB datagrams loses 7–12 % on loopback with zero network loss, and SCTP cannot tell that from network loss. The listener sets `SO_RCVBUF` 4 MiB and `SO_SNDBUF` 1 MiB on its socket. The client had no socket of its own (pion creates one internally and exposes no buffer hook), so `Dial` now creates the socket itself and wraps it in a per-session `ice.NewUDPMuxDefault` through `SetICEUDPMux` — the only pion API that accepts a caller-supplied socket. Effects: the client source port is stable for the life of the session, a new socket is created per session (§8's "new PeerConnection on new sockets" still holds), and `Session.Close` closes the mux, which closes the socket.
+4. **Toolchain and modules.** pion/webrtc v4.2.32 requires `go 1.24.0`, so `core/go/go.mod` moves from `go 1.23` to `go 1.24.0` (it also pulls x/crypto v0.48.0, x/net v0.50.0, x/sys v0.41.0). pion/stun is **v4** (`github.com/pion/stun/v4 v4.0.1`), not v3. Direct requires after `go mod tidy`: `github.com/pion/webrtc/v4 v4.2.32`, `github.com/pion/ice/v4 v4.4.11`, `github.com/pion/stun/v4 v4.0.1`.
+5. **Credential derivation as implemented (§3.2's sketch is close but not exact).** The PRF transcript includes the client id: `prf(label, win) = HMAC-SHA256(K, "upn-cred-v2|" || client_id || "|" || label || "|" || win)[0:12]`, with labels `s-ufrag`, `s-pwd`, `s-pwd2`, `c-ufrag`, `c-pwd`, `c-pwd2`; `srv_ufrag = "upn" + hex(prf("s-ufrag", win))` (27 chars), `srv_pwd = hex(prf("s-pwd", win)) || hex(prf("s-pwd2", win))` (48 chars), the client values the same way. `K = SHA-256("upn-cred-v2|" || lower(auth_token_hex))`. The registry accepts windows `win` and `win-1`. The installer and the Android client should copy `creds.go`, not the §3.2 formula.
+6. **Pre-negotiated channels: settled, and not used.** With `Negotiated:true` pion skips DCEP, so each side reports only the parameters it created the channel with: a client channel created `Ordered:false, MaxRetransmits:0` was reported by the server as `Ordered:true, MaxRetransmits:nil`, and messages still flowed — the mismatch is silent. The in-band (DCEP) channel reads back `Ordered=false, MaxRetransmits=0` on both ends. §5.1 stands.
+7. **Direct-style bootstrap timing.** The first STUN request is consumed to create the session and is dropped; pion's retransmission lands on the registered ufrag. Full setup (STUN + DTLS + ctrl DCEP + AUTH + tun DCEP) on loopback: 255–262 ms typical, 59 ms best. No replay buffer for the first packet is needed; the retransmit covers it.
+8. **`SetAnsweringDTLSRole` takes `pion.DTLSRoleServer`** (`webrtc.DTLSRole`), not `dtls.ConnectionRoleServer`. The client keeps SDP fingerprint verification on: the fingerprint in the synthesized answer is the profile's pinned value, so DTLS fails if the server presents anything else.
+9. **Not measured by the spike**: real-network loss and latency (M6 netem), ICE timeout behaviour across a stall, resume (§8), `s-N` throughput, and everything Windows/Android. The 1 % shim result and the 5-minute soak are loopback-only numbers.
+10. **Measured loopback results, and one concurrency fix the race detector found.** `go test -race` flagged two races in the first draft: `Listener.mux` was written in `Listen` while the mux read loop, started inside `NewUDPMuxDefault`, could already call `onUnhandledPacket`; and `ServerSession.authTimer` was written in `createSession` after the session had become reachable from pion's data-channel goroutines. Both are fixed (the mux sits behind an `atomic.Pointer`; the auth timer is armed before the session is published and guarded by the session mutex), and `go test -race ./internal/webrtc/` is clean. Numbers on this sandbox (Linux, 127.0.0.1): 1 % drop shim, 2000 × 1000 B each way → 1.00 % lost client→server and 0.75 % server→client, 0 duplicates, max gap 39–41 ms, stream drained in 530–790 ms; 5-minute soak, 116 rounds each of 32 MiB up (ctrl echo, sha256 verified) and 32 MiB down (tun) → 3711 MiB up, 3712 MiB down delivered 100.000 %, up 17–48 MiB/s, down 20–27 MiB/s, goroutines 2 after close (baseline 3, worst 6 right after close), heap 4 MiB. All loopback with no netem: not a prediction for real links.

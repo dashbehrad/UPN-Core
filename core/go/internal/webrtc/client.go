@@ -1,0 +1,404 @@
+package webrtc
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/ice/v4"
+	pion "github.com/pion/webrtc/v4"
+)
+
+// AuthOK is the server's answer to a successful AUTH.
+type AuthOK struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	VPNIP     string `json:"vpn_ip"`
+	MTU       int    `json:"mtu"`
+	DNS       string `json:"dns"`
+}
+
+type authErr struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// DialConfig configures the client side.
+type DialConfig struct {
+	Endpoint        Endpoint
+	ClientID        string
+	Key             []byte // credential key K (see CredentialKey)
+	Now             func() time.Time
+	MTU             int
+	Timeouts        Timeouts
+	IncludeLoopback bool
+	InterfaceFilter func(string) bool
+	AuthTimeout     time.Duration // default 15 s
+	TunOpenTimeout  time.Duration // default 5 s
+
+	// authMutate is a test hook that lets a test tamper with the AUTH message
+	// before it is sent (wrong MAC, wrong fingerprint, stale timestamp).
+	authMutate func(*AuthRequest)
+}
+
+// Session is one client-side WebRTC session.
+type Session struct {
+	pc       *pion.PeerConnection
+	ctrl     *pion.DataChannel
+	tun      *pion.DataChannel
+	creds    Creds
+	identity *Identity
+	mux      *ice.UDPMuxDefault
+
+	Auth AuthOK
+
+	mu        sync.Mutex
+	tunOrder  bool
+	tunMaxRet *uint16
+	onTun     func([]byte)
+
+	echoMu   sync.Mutex
+	echoLast *echoAck
+	echoWake chan struct{}
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+type echoAck struct {
+	total uint64
+	sum   [32]byte
+}
+
+// Dial performs the Direct-style session setup: derive the credentials,
+// synthesize the server's description, start ICE, authenticate on ctrl, open
+// the tun channel. It returns only after AUTH_OK and an open tun channel.
+func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
+	if err := cfg.Endpoint.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.ClientID == "" || len(cfg.Key) == 0 {
+		return nil, errors.New("webrtc: dial needs client id and credential key")
+	}
+	if cfg.AuthTimeout <= 0 {
+		cfg.AuthTimeout = 15 * time.Second
+	}
+	if cfg.TunOpenTimeout <= 0 {
+		cfg.TunOpenTimeout = 5 * time.Second
+	}
+	now := time.Now()
+	if cfg.Now != nil {
+		now = cfg.Now()
+	}
+	ident, err := NewIdentity("upn-webrtc-client")
+	if err != nil {
+		return nil, err
+	}
+	creds := DeriveCredentials(cfg.ClientID, cfg.Key, WindowFor(now))
+	// The client owns its UDP socket so it can size the kernel buffers: the
+	// default ~208 KiB receive buffer overflows under a tun burst (measured in
+	// TestLossShimTun: 7 % silent loss at 2000 x 1 KiB back to back), and SCTP
+	// cannot tell that loss from network loss. A per-session UDPMux is how pion
+	// lets the caller supply the socket.
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		return nil, fmt.Errorf("webrtc: client udp socket: %w", err)
+	}
+	_ = udpConn.SetReadBuffer(socketReadBuffer)
+	_ = udpConn.SetWriteBuffer(socketWriteBuffer)
+	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: udpConn})
+	se := newSettingEngine(creds.ClientUfrag, creds.ClientPwd, EngineConfig{
+		MTU:             cfg.MTU,
+		Timeouts:        cfg.Timeouts,
+		IncludeLoopback: cfg.IncludeLoopback,
+		InterfaceFilter: cfg.InterfaceFilter,
+		UDPMux:          mux,
+	}, false)
+	api := pion.NewAPI(pion.WithSettingEngine(se))
+	pc, err := api.NewPeerConnection(pion.Configuration{
+		Certificates: []pion.Certificate{*ident.Cert},
+	})
+	if err != nil {
+		_ = mux.Close()
+		return nil, fmt.Errorf("webrtc: client peer connection: %w", err)
+	}
+	cleanup := func() {
+		_ = pc.Close()
+		_ = mux.Close()
+	}
+	s := &Session{
+		pc:       pc,
+		creds:    creds,
+		identity: ident,
+		mux:      mux,
+		echoWake: make(chan struct{}),
+	}
+	ordered := true
+	ctrl, err := pc.CreateDataChannel("ctrl", &pion.DataChannelInit{Ordered: &ordered})
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: create ctrl: %w", err)
+	}
+	s.ctrl = ctrl
+
+	authOKCh := make(chan AuthOK, 1)
+	authErrCh := make(chan error, 1)
+	openCh := make(chan struct{}, 1)
+	failCh := make(chan error, 1)
+
+	ctrl.OnOpen(func() {
+		select {
+		case openCh <- struct{}{}:
+		default:
+		}
+	})
+	ctrl.OnMessage(func(m pion.DataChannelMessage) {
+		if !m.IsString {
+			s.onCtrlBinary(m.Data)
+			return
+		}
+		var head struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(m.Data, &head); err != nil {
+			return
+		}
+		switch head.Type {
+		case "auth_ok":
+			var ok AuthOK
+			if json.Unmarshal(m.Data, &ok) == nil {
+				select {
+				case authOKCh <- ok:
+				default:
+				}
+			}
+		case "auth_err":
+			var e authErr
+			_ = json.Unmarshal(m.Data, &e)
+			select {
+			case authErrCh <- fmt.Errorf("webrtc: auth rejected: %s (%s)", e.Code, e.Message):
+			default:
+			}
+		}
+	})
+	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) {
+		if state == pion.PeerConnectionStateFailed || state == pion.PeerConnectionStateClosed {
+			select {
+			case failCh <- fmt.Errorf("webrtc: peer connection %s", state):
+			default:
+			}
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: create offer: %w", err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: set local description: %w", err)
+	}
+	answer := pion.SessionDescription{Type: pion.SDPTypeAnswer, SDP: SynthesizeServerDescription(cfg.Endpoint, creds.ServerUfrag, creds.ServerPwd)}
+	if err := pc.SetRemoteDescription(answer); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: set remote description: %w", err)
+	}
+
+	// Wait for ctrl to open, then send AUTH.
+	authTimer := time.NewTimer(cfg.AuthTimeout)
+	defer authTimer.Stop()
+	select {
+	case <-openCh:
+	case err := <-failCh:
+		cleanup()
+		return nil, err
+	case <-authTimer.C:
+		cleanup()
+		return nil, errors.New("webrtc: ctrl channel did not open in time")
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	}
+
+	req := AuthRequest{
+		Type:      "auth",
+		V:         2,
+		ClientID:  cfg.ClientID,
+		SessionID: randomID(),
+		CliFP:     ident.Fingerprint,
+		SrvFP:     NormalizeFingerprint(cfg.Endpoint.Fingerprint),
+		TS:        now.Unix(),
+	}
+	req.MAC = hex.EncodeToString(AuthMAC(cfg.Key, req.ClientID, req.SessionID, req.CliFP, req.SrvFP, req.TS))
+	if cfg.authMutate != nil {
+		cfg.authMutate(&req)
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := ctrl.SendText(string(body)); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: send auth: %w", err)
+	}
+
+	select {
+	case ok := <-authOKCh:
+		s.Auth = ok
+	case err := <-authErrCh:
+		cleanup()
+		return nil, err
+	case err := <-failCh:
+		cleanup()
+		return nil, err
+	case <-authTimer.C:
+		cleanup()
+		return nil, errors.New("webrtc: no AUTH_OK in time")
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	}
+
+	// AUTH_OK received: open the tun channel in-band with the reliability
+	// parameters the plan requires (unreliable, unordered).
+	f := false
+	var zero uint16
+	tun, err := pc.CreateDataChannel("tun", &pion.DataChannelInit{Ordered: &f, MaxRetransmits: &zero})
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: create tun: %w", err)
+	}
+	s.tun = tun
+	s.tunOrder = tun.Ordered()
+	s.tunMaxRet = tun.MaxRetransmits()
+	tunOpen := make(chan struct{}, 1)
+	tun.OnOpen(func() {
+		select {
+		case tunOpen <- struct{}{}:
+		default:
+		}
+	})
+	tun.OnMessage(func(m pion.DataChannelMessage) {
+		s.mu.Lock()
+		h := s.onTun
+		s.mu.Unlock()
+		if h != nil {
+			h(m.Data)
+		}
+	})
+	tunTimer := time.NewTimer(cfg.TunOpenTimeout)
+	defer tunTimer.Stop()
+	select {
+	case <-tunOpen:
+	case err := <-failCh:
+		cleanup()
+		return nil, err
+	case <-tunTimer.C:
+		cleanup()
+		return nil, errors.New("webrtc: tun channel did not open in time")
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	}
+	return s, nil
+}
+
+func (s *Session) onCtrlBinary(data []byte) {
+	if len(data) != 1+8+32 || data[0] != ctrlBinaryEchoAck {
+		return
+	}
+	var a echoAck
+	a.total = binary.BigEndian.Uint64(data[1:9])
+	copy(a.sum[:], data[9:])
+	s.echoMu.Lock()
+	s.echoLast = &a
+	close(s.echoWake)
+	s.echoWake = make(chan struct{})
+	s.echoMu.Unlock()
+}
+
+// PC returns the underlying PeerConnection.
+func (s *Session) PC() *pion.PeerConnection { return s.pc }
+
+// Creds returns the derived credentials used by this session.
+func (s *Session) Creds() Creds { return s.creds }
+
+// Identity returns the client's ephemeral DTLS identity.
+func (s *Session) Identity() *Identity { return s.identity }
+
+// Tun returns the tun data channel.
+func (s *Session) Tun() *pion.DataChannel { return s.tun }
+
+// Ctrl returns the ctrl data channel.
+func (s *Session) Ctrl() *pion.DataChannel { return s.ctrl }
+
+// TunReliability reports what the client side sees for the tun channel.
+func (s *Session) TunReliability() (ordered bool, maxRetransmits *uint16) {
+	return s.tunOrder, s.tunMaxRet
+}
+
+// OnTun registers the callback for packets arriving on the tun channel.
+func (s *Session) OnTun(f func([]byte)) {
+	s.mu.Lock()
+	s.onTun = f
+	s.mu.Unlock()
+}
+
+// SendTun sends one packet on the tun channel, dropping it when the buffer is
+// above the high-water mark.
+func (s *Session) SendTun(p []byte) error {
+	if s.tun.BufferedAmount() > tunHighWater {
+		return ErrBackpressure
+	}
+	return s.tun.Send(p)
+}
+
+// SendEcho sends one chunk for the server's byte-counting echo (soak test).
+func (s *Session) SendEcho(payload []byte) error {
+	buf := make([]byte, 1+len(payload))
+	buf[0] = ctrlBinaryEchoReq
+	copy(buf[1:], payload)
+	return s.ctrl.Send(buf)
+}
+
+// WaitEcho waits for an echo ack with at least the given total byte count.
+func (s *Session) WaitEcho(ctx context.Context, atLeast uint64) (uint64, [32]byte, error) {
+	var zero [32]byte
+	for {
+		s.echoMu.Lock()
+		last := s.echoLast
+		wake := s.echoWake
+		s.echoMu.Unlock()
+		if last != nil && last.total >= atLeast {
+			return last.total, last.sum, nil
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return 0, zero, ctx.Err()
+		}
+	}
+}
+
+// Close closes the PeerConnection.
+func (s *Session) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		err = s.pc.Close()
+		if s.mux != nil {
+			_ = s.mux.Close()
+		}
+	})
+	return err
+}
