@@ -32,8 +32,11 @@ pub const DEFAULT_TUNNEL_IPV6_PREFIX: &str = "fd88::";
 /// Default UDP port of the WebRTC Direct listener (not 443, so it is not
 /// mistaken for HTTPS and does not collide with a web server).
 pub const DEFAULT_WEBRTC_PORT: u16 = 3478;
-/// Default alternate WebRTC UDP port, offered when the main one is blocked.
-pub const DEFAULT_WEBRTC_ALT_PORT: u16 = 3479;
+/// Default alternate WebRTC UDP ports, offered when the main one is blocked.
+/// 8443 and 2053 are the usual "second choice" ports (8443 is in many
+/// corporate allow-lists; 2053 is Cloudflare's alternate HTTPS port), both
+/// well above the privileged range so the daemon can bind them unprivileged.
+pub const DEFAULT_WEBRTC_ALT_PORTS: [u16; 2] = [8443, 2053];
 /// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1150.
 pub const DEFAULT_WEBRTC_MTU: u16 = 1100;
 /// System account that owns the server state and runs the systemd unit
@@ -392,35 +395,76 @@ fn prompt_port(label: &str, default_port: u16, used: &[u16], proto: PortProto) -
     }
 }
 
-/// Prompt for an optional UDP port (the WebRTC alternate port). An empty
-/// answer, `none`, `-` or `0` skips it.
-fn prompt_optional_udp_port(
-    label: &str,
-    default_port: u16,
-    used: &[u16],
-) -> io::Result<Option<u16>> {
-    loop {
-        let raw = prompt(label, Some(&default_port.to_string()))?;
-        let lowered = raw.trim().to_lowercase();
-        if lowered.is_empty() || lowered == "none" || lowered == "-" || lowered == "0" {
-            return Ok(None);
-        }
-        let Ok(p) = raw.parse::<u16>() else {
-            println!("Invalid port number (or 'none' to skip).");
+/// Parse a comma- or space-separated list of UDP ports (`"8443, 2053"`).
+/// Returns `None` for the skip words (empty, `none`, `-`, `0`) and for an
+/// invalid entry the message to show the operator.
+fn parse_udp_port_list(raw: &str) -> Result<Option<Vec<u16>>, String> {
+    let trimmed = raw.trim().to_lowercase();
+    if trimmed.is_empty() || trimmed == "none" || trimmed == "-" || trimmed == "0" {
+        return Ok(None);
+    }
+    let mut ports: Vec<u16> = Vec::new();
+    for part in trimmed.split([',', ' ', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
             continue;
+        }
+        let Ok(p) = part.parse::<u16>() else {
+            return Err(format!("Invalid port number '{part}'."));
         };
         if p == 0 {
-            return Ok(None);
+            return Err("Port must be 1..65535.".to_string());
         }
-        if used.contains(&p) {
-            println!("Port {p} is already assigned to another UPN listener.");
+        if ports.contains(&p) {
+            return Err(format!("Port {p} is listed twice."));
+        }
+        ports.push(p);
+    }
+    if ports.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ports))
+}
+
+/// Prompt for optional UDP ports (the WebRTC alternate ports), a comma-
+/// separated list. An empty answer, `none`, `-` or `0` skips them all.
+fn prompt_optional_udp_ports(
+    label: &str,
+    defaults: &[u16],
+    used: &[u16],
+) -> io::Result<Vec<u16>> {
+    let default_text = defaults
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    loop {
+        let raw = prompt(label, Some(&default_text))?;
+        let ports = match parse_udp_port_list(&raw) {
+            Ok(Some(ports)) => ports,
+            Ok(None) => return Ok(Vec::new()),
+            Err(msg) => {
+                println!("{msg} (or 'none' to skip)");
+                continue;
+            }
+        };
+        let mut ok = true;
+        for &p in &ports {
+            if used.contains(&p) {
+                println!("Port {p} is already assigned to another UPN listener.");
+                ok = false;
+                break;
+            }
+            if !check_udp_port_available(p) {
+                println!("UDP port {p} is already in use on this host.");
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
             continue;
         }
-        if !check_udp_port_available(p) {
-            println!("UDP port {p} is already in use on this host.");
-            continue;
-        }
-        return Ok(Some(p));
+        return Ok(ports);
     }
 }
 
@@ -466,15 +510,13 @@ pub fn run_install_wizard() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     used_ports.push(webrtc_p);
-    let webrtc_alt = prompt_optional_udp_port(
-        "WebRTC alternate UDP port ('none' to skip)",
-        DEFAULT_WEBRTC_ALT_PORT,
+    let webrtc_alt = prompt_optional_udp_ports(
+        "WebRTC alternate UDP ports, comma-separated ('none' to skip)",
+        &DEFAULT_WEBRTC_ALT_PORTS,
         &used_ports,
     )
     .map_err(|e| e.to_string())?;
-    if let Some(p) = webrtc_alt {
-        used_ports.push(p);
-    }
+    used_ports.extend(webrtc_alt.iter().copied());
     let udp_ports = used_ports.clone();
 
     // Step 2/3: Firewall & Systemd Service
@@ -502,7 +544,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         ws_port: None,
         relay_port: None,
         webrtc_port: Some(webrtc_p),
-        webrtc_alt_ports: webrtc_alt.into_iter().collect(),
+        webrtc_alt_ports: webrtc_alt,
         webrtc_dtls_cert_path: "/etc/upn/certs/webrtc_dtls_cert.pem".to_string(),
         webrtc_dtls_key_path: "/etc/upn/certs/webrtc_dtls_key.pem".to_string(),
         domain: public_endpoint,
@@ -1315,10 +1357,11 @@ mod tests {
 
     #[test]
     fn firewall_plans_open_webrtc_udp_ports() {
-        let ufw = super::firewall_plan("ufw", &[], &[3478, 3479]);
+        let ufw = super::firewall_plan("ufw", &[], &[3478, 8443, 2053]);
         assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
         assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3478/udp"]));
-        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3479/udp"]));
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "8443/udp"]));
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "2053/udp"]));
         assert!(!ufw
             .iter()
             .any(|cmd| cmd.iter().any(|a| a.ends_with("/tcp") && a != "22/tcp")));
@@ -1329,13 +1372,44 @@ mod tests {
             .any(|cmd| cmd == &["firewall-cmd", "--permanent", "--add-port=3478/udp"]));
         assert_eq!(fwd.last().unwrap(), &vec!["firewall-cmd", "--reload"]);
 
-        let nft = super::firewall_plan("nft", &[], &[3478, 3479]);
-        for port in ["3478", "3479"] {
+        let nft = super::firewall_plan("nft", &[], &[3478, 8443, 2053]);
+        for port in ["3478", "8443", "2053"] {
             assert!(nft.iter().any(|cmd| {
                 cmd.windows(4)
                     .any(|w| w == ["udp", "dport", port, "accept"])
             }));
         }
+    }
+
+    #[test]
+    fn alternate_udp_port_defaults_and_list_parsing() {
+        // Default policy (M7): 3478 is the primary, 8443 and 2053 are the
+        // alternates offered by the installer.
+        assert_eq!(super::DEFAULT_WEBRTC_PORT, 3478);
+        assert_eq!(super::DEFAULT_WEBRTC_ALT_PORTS, [8443, 2053]);
+        assert_eq!(
+            super::parse_udp_port_list("8443,2053").unwrap(),
+            Some(vec![8443, 2053])
+        );
+        assert_eq!(
+            super::parse_udp_port_list(" 8443 , 2053 ").unwrap(),
+            Some(vec![8443, 2053])
+        );
+        assert_eq!(
+            super::parse_udp_port_list("8443 2053").unwrap(),
+            Some(vec![8443, 2053])
+        );
+        assert_eq!(
+            super::parse_udp_port_list("9443").unwrap(),
+            Some(vec![9443])
+        );
+        for skip in ["", "  ", "none", "NONE", "-", "0"] {
+            assert_eq!(super::parse_udp_port_list(skip).unwrap(), None);
+        }
+        assert!(super::parse_udp_port_list("8443,abc").is_err());
+        assert!(super::parse_udp_port_list("8443,8443").is_err());
+        assert!(super::parse_udp_port_list("8443,0").is_err());
+        assert!(super::parse_udp_port_list("70000").is_err());
     }
 
     #[test]
@@ -1397,7 +1471,7 @@ mod tests {
             "ws_port": null,
             "relay_port": null,
             "webrtc_port": 3478,
-            "webrtc_alt_ports": [3479],
+            "webrtc_alt_ports": [8443, 2053],
             "webrtc_dtls_cert_path": "/etc/upn/certs/webrtc_dtls_cert.pem",
             "webrtc_dtls_key_path": "/etc/upn/certs/webrtc_dtls_key.pem",
             "domain": "203.0.113.5",
@@ -1414,14 +1488,15 @@ mod tests {
         }"#;
         let cfg: super::ServerConfig = serde_json::from_str(v2).unwrap();
         assert_eq!(cfg.webrtc_port, Some(3478));
-        assert_eq!(cfg.webrtc_alt_ports, vec![3479]);
+        assert_eq!(cfg.webrtc_alt_ports, vec![8443, 2053]);
         assert_eq!(cfg.mtu, 1100);
         assert!(cfg.ws_port.is_none() && cfg.tcp_tls_port.is_none());
         assert!(super::uses_webrtc_enrollment(&cfg));
         // Round-trip keeps the Go core's field names.
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["webrtc_port"], 3478);
-        assert_eq!(json["webrtc_alt_ports"][0], 3479);
+        assert_eq!(json["webrtc_alt_ports"][0], 8443);
+        assert_eq!(json["webrtc_alt_ports"][1], 2053);
         assert_eq!(json["mtu"], 1100);
         assert!(json.get("ws_port").is_some());
     }

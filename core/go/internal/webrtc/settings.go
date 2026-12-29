@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pion/dtls/v3/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
@@ -263,6 +264,11 @@ type EngineConfig struct {
 	// enumeration (SettingEngine.SetNet). Android uses a FixedNet here
 	// because netlink is restricted there (see fixednet.go).
 	Net transport.Net
+	// ClientHelloHook, when non-nil, replaces the DTLS ClientHello message
+	// the client sends (SettingEngine.SetDTLSClientHelloMessageHook). The
+	// covert-dtls ClientHello mimicry plugs in here (see mimicry_covert.go);
+	// the server ignores it.
+	ClientHelloHook func(handshake.MessageClientHello) handshake.Message
 }
 
 func (c EngineConfig) mtu() int {
@@ -301,6 +307,9 @@ func newSettingEngine(ufrag, pwd string, cfg EngineConfig, server bool) pion.Set
 	}
 	if cfg.Net != nil {
 		se.SetNet(cfg.Net)
+	}
+	if !server && cfg.ClientHelloHook != nil {
+		se.SetDTLSClientHelloMessageHook(cfg.ClientHelloHook)
 	}
 	if server {
 		se.DisableCertificateFingerprintVerification(true)

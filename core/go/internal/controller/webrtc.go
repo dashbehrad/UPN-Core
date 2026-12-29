@@ -240,6 +240,10 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	}
 
 	info := sess.Info()
+	// Transport.Connect races several endpoints on different credential slots
+	// when the first one is slow (M7), so the slot that actually came up is
+	// the one reported by the session, not the one the loop asked for.
+	usedSlot = info.Slot
 	var pump *tunPump
 	activeTransport := transportiface.TransportWebRTC
 	if mode == ModeTUN {
@@ -428,7 +432,7 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 		if info.ResumeToken != "" {
 			c.resumeToken = info.ResumeToken
 		}
-		c.resumeSlot = uint8((int(slot) + 1) % webrtc.CredentialSlots)
+		c.resumeSlot = uint8((info.Slot + 1) % webrtc.CredentialSlots)
 		c.reconnects++
 		rttMs := int64(probe.RTTMs + 0.5)
 		probeRTT := probe.RTTMs

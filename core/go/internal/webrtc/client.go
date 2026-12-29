@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/dtls/v3/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
@@ -69,6 +70,18 @@ type DialConfig struct {
 	// default 0). A session that resumes must use a different slot from the
 	// session it is taking over from, so its ufrag is new to the listener.
 	Slot int
+	// DTLSMimicry, when true, replaces the DTLS ClientHello with a captured
+	// browser ClientHello (github.com/Psiphon-Labs/covert-dtls), so a DPI box
+	// that fingerprints the handshake sees a Chrome/Firefox DTLS 1.2 hello
+	// instead of pion's. Only builds made with -tags covertdtls
+	// -modfile=go.covert.mod have it; other builds reject the flag (see
+	// MimicryAvailable). The server side is unchanged: only the client's
+	// ClientHello is mimicked.
+	DTLSMimicry bool
+	// ClientHelloHook, when set, replaces the DTLS ClientHello message before
+	// it is sent. DTLSMimicry sets it; tests and experiments can set it
+	// directly.
+	ClientHelloHook func(handshake.MessageClientHello) handshake.Message
 	// OnStage, when set, is called as the session progresses with the
 	// transportiface.Stage* values: endpoint_reachable (UDP socket bound and
 	// local description installed), session_establishing (STUN/DTLS in
@@ -93,6 +106,7 @@ type Session struct {
 	creds    Creds
 	identity *Identity
 	mux      *ice.UDPMuxDefault
+	slot     int
 
 	Auth AuthOK
 
@@ -166,6 +180,13 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		return nil, err
 	}
 	creds := DeriveCredentialsSlot(cfg.ClientID, cfg.Key, WindowFor(now), cfg.Slot)
+	if cfg.DTLSMimicry && cfg.ClientHelloHook == nil {
+		hook, err := newMimicryHook()
+		if err != nil {
+			return nil, err
+		}
+		cfg.ClientHelloHook = hook
+	}
 	// The client owns its UDP socket so it can size the kernel buffers: the
 	// default ~208 KiB receive buffer overflows under a tun burst (measured in
 	// TestLossShimTun: 7 % silent loss at 2000 x 1 KiB back to back), and SCTP
@@ -203,6 +224,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		InterfaceFilter: cfg.InterfaceFilter,
 		UDPMux:          mux,
 		Net:             cfg.Net,
+		ClientHelloHook: cfg.ClientHelloHook,
 	}, false)
 	api := pion.NewAPI(pion.WithSettingEngine(se))
 	pc, err := api.NewPeerConnection(pion.Configuration{
@@ -222,6 +244,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		creds:     creds,
 		identity:  ident,
 		mux:       mux,
+		slot:      cfg.Slot,
 		echoWake:  make(chan struct{}),
 		dnsWait:   make(map[uint32]chan DNSReply),
 		done:      make(chan struct{}),

@@ -97,6 +97,7 @@ func (s *Session) Info() transportiface.SessionInfo {
 		DNS:         s.Auth.DNS,
 		Gateway:     GatewayForVPNIP(s.Auth.VPNIP),
 		ResumeToken: s.Auth.SessionToken,
+		Slot:        s.slot,
 	}
 }
 

@@ -31,6 +31,9 @@ import (
 //	UPN_WEBRTC_LAB_HTTP=127.0.0.1:18080    (a target reachable from the daemon)
 //	UPN_WEBRTC_LAB_PATH=/blob32m.bin       (optional)
 //	UPN_WEBRTC_LAB_SHA256=<hex>            (optional, checked when set)
+//	UPN_WEBRTC_LAB_ALT_PORTS=8443,2053     (optional: extra profile endpoints after the primary, the way an
+//	                                         installer-written upn://v2 profile lists the alternate ports; the M7
+//	                                         failover run drops the primary and expects the session to land on one)
 func TestLabDaemonWebRTC(t *testing.T) {
 	portStr := os.Getenv("UPN_WEBRTC_LAB_PORT")
 	if portStr == "" {
@@ -68,7 +71,11 @@ func TestLabDaemonWebRTC(t *testing.T) {
 	}
 	// The lab daemon listens on loopback, so the client must allow loopback
 	// candidates; production uses the default (loopback excluded).
-	c.SetWebRTCTransport(&webrtc.Transport{Dial: webrtc.DialConfig{IncludeLoopback: true}})
+	// NewTransport() picks up UPN_WEBRTC_DTLS_MIMICRY in a -tags covertdtls
+	// build; loopback is allowed only because the lab daemon runs here.
+	tr := webrtc.NewTransport()
+	tr.Dial.IncludeLoopback = true
+	c.SetWebRTCTransport(tr)
 	c.SetProbeTimeout(5 * time.Second)
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -76,13 +83,25 @@ func TestLabDaemonWebRTC(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	endpoints := []config.WebRTCEndpoint{{Transport: config.V2TransportDirect, Address: addr, Port: port, DTLSFingerprint: fp}}
+	for _, alt := range strings.Split(os.Getenv("UPN_WEBRTC_LAB_ALT_PORTS"), ",") {
+		alt = strings.TrimSpace(alt)
+		if alt == "" {
+			continue
+		}
+		altPort, err := strconv.Atoi(alt)
+		if err != nil {
+			t.Fatalf("UPN_WEBRTC_LAB_ALT_PORTS: %v", err)
+		}
+		endpoints = append(endpoints, config.WebRTCEndpoint{Transport: config.V2TransportDirect, Address: addr, Port: altPort, DTLSFingerprint: fp})
+	}
 	payload := config.V2ProfilePayload{
 		ProtocolVersion:   config.ProtocolVersionV2,
 		ProfileID:         "lab-v2",
 		ProfileName:       "Lab daemon",
 		IssuedAt:          now.Add(-time.Hour).Unix(),
 		ExpiresAt:         now.Add(24 * time.Hour).Unix(),
-		ServerEndpoints:   []config.WebRTCEndpoint{{Transport: config.V2TransportDirect, Address: addr, Port: port, DTLSFingerprint: fp}},
+		ServerEndpoints:   endpoints,
 		ClientCredentials: config.V2ClientCredentials{ClientID: client, AuthToken: token},
 		MTU:               1100,
 		RoutingPolicy:     config.RoutingPolicy{FullTunnel: true},

@@ -135,6 +135,11 @@ type SessionInfo struct {
 	Gateway string `json:"gateway"`
 	// ResumeToken is the session token for IP resume. Never serialized.
 	ResumeToken string `json:"-"`
+	// Slot is the credential slot (0..CredentialSlots-1) this session used.
+	// Transport.Connect picks the slot per endpoint attempt when it races
+	// several endpoints, so the controller reads it back to resume on a
+	// different slot next time.
+	Slot int `json:"slot,omitempty"`
 }
 
 // Session is one authenticated tunnel session.

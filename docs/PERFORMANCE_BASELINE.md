@@ -243,3 +243,17 @@ So a stall is detected at ~26 s (keepalive 10 s + ICE disconnected 25 s), the cl
 - The legacy WSS/TCP transports were **not** measured under the same impairment: they are TCP and need a real qdisc, which this kernel lacks; the comparison in §7.5 is clean-path only. Pending on a netem-capable host.
 - Windows, Android and real mobile networks: Pending (no device or network here).
 - `connect` includes the in-tunnel probe (spike data plane), like the controller's connect time, not a bare ICE handshake.
+
+## 8. M7: endpoint failover timings (lab)
+
+Real `upnd` built from `webrtc/migration` (default build, root, lab config `webrtc_port: 3478`, `webrtc_alt_ports: [8443, 2053]`), client `TestLabDaemonWebRTC` on the same host with a profile listing all three endpoints (`UPN_WEBRTC_LAB_ALT_PORTS=8443,2053`), HTTP target `192.168.77.1:18081` serving a 32 MiB file. Filtering is an `nft` rule (`table ip m7drop`, input hook, `udp dport 3478 counter drop`) — a silent drop like an ISP filter, not a closed port.
+
+| Scenario | Connect → `DataPlaneOperational` | Endpoint used | SOCKS5 `GET /blob32m.bin` | Notes |
+|---|---|---|---|---|
+| primary 3478 open | 408 ms | `192.168.77.254:3478` | 33,554,432 B in 775 ms (41.3 MiB/s), sha-256 equal | alternate endpoints never dialled |
+| UDP 3478 dropped | 2.26 s | `192.168.77.254:8443` | 33,554,432 B in 1.74 s (18.4 MiB/s), sha-256 equal | 40 packets / 6,400 B dropped by the rule (STUN retransmits); cost = 2 s stagger + 0.26 s session |
+| UDP 3478 dropped, client built `-tags covertdtls` with `UPN_WEBRTC_DTLS_MIMICRY=1` | 2.27 s | `:8443` | 33,554,432 B in 733 ms (43.7 MiB/s), sha-256 equal | mimicked ClientHello, same server |
+
+In-process (loopback, `endpoint_race_test.go`): a filtered primary plus a live alternate with a 250 ms stagger connects in 507 ms (slot 1); an open primary wins in 257 ms with the alternate never dialled; two filtered endpoints fail with `all 2 endpoint(s) failed` after the 1.5 s attempt timeout (903 ms: the auth timeout fired first).
+
+These are single runs on a 2 vCPU sandbox with a loopback-class path; the 18.4 MiB/s row is noise (the next run on the same path measured 43.7 MiB/s). Real-network failover (ISP filtering, RTT) is Pending.
