@@ -4,10 +4,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -68,36 +72,170 @@ type Identity struct {
 	Fingerprint string // normalized "sha-256 AA:BB:..."
 }
 
-// NewIdentity generates a self-signed ECDSA P-256 certificate suitable for
-// DTLS-SRTP and returns it with its fingerprint.
-func NewIdentity(commonName string) (*Identity, error) {
+// certFingerprint returns the normalized sha-256 fingerprint of a certificate.
+// It is computed directly over the DER, so it always matches what
+// "openssl x509 -fingerprint -sha256" prints and what DTLS puts in the SDP.
+// (pion's Certificate.GetFingerprints is only usable on a certificate pion
+// created itself: webrtc.NewCertificate re-signs its template, so passing a
+// parsed certificate there yields a different certificate on every call.)
+func certFingerprint(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	var b strings.Builder
+	b.WriteString("sha-256 ")
+	for i, v := range sum {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		fmt.Fprintf(&b, "%02X", v)
+	}
+	return b.String()
+}
+
+// newSelfSignedIdentity builds a self-signed ECDSA P-256 certificate for DTLS
+// and wraps it for pion without re-signing it, so the fingerprint reported in
+// Identity always belongs to the PEM bytes returned alongside.
+func newSelfSignedIdentity(commonName string, validFor time.Duration) (ident *Identity, certPEM, keyPEM []byte, err error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("webrtc: generate key: %w", err)
+		return nil, nil, nil, fmt.Errorf("webrtc: generate key: %w", err)
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	if err != nil {
-		return nil, fmt.Errorf("webrtc: serial: %w", err)
+		return nil, nil, nil, fmt.Errorf("webrtc: serial: %w", err)
 	}
 	now := time.Now()
 	tpl := x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName},
 		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(365 * 24 * time.Hour),
+		NotAfter:              now.Add(validFor),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 	}
-	cert, err := pion.NewCertificate(key, tpl)
+	der, err := x509.CreateCertificate(rand.Reader, &tpl, &tpl, &key.PublicKey, key)
 	if err != nil {
-		return nil, fmt.Errorf("webrtc: create certificate: %w", err)
+		return nil, nil, nil, fmt.Errorf("webrtc: create certificate: %w", err)
 	}
-	fps, err := cert.GetFingerprints()
-	if err != nil || len(fps) == 0 {
-		return nil, fmt.Errorf("webrtc: certificate fingerprint: %w", err)
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("webrtc: parse certificate: %w", err)
 	}
-	return &Identity{Cert: cert, Fingerprint: NormalizeFingerprint("sha-256 " + fps[0].Value)}, nil
+	pc := pion.CertificateFromX509(key, cert)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("webrtc: marshal key: %w", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return &Identity{Cert: &pc, Fingerprint: certFingerprint(cert)}, certPEM, keyPEM, nil
+}
+
+// NewIdentity generates a self-signed ECDSA P-256 certificate suitable for
+// DTLS-SRTP and returns it with its fingerprint.
+func NewIdentity(commonName string) (*Identity, error) {
+	ident, _, _, err := newSelfSignedIdentity(commonName, 365*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	return ident, nil
+}
+
+// LoadOrCreateIdentity returns the persistent server DTLS identity stored at
+// certPath/keyPath, creating and saving a new one on first use. The client
+// pins the fingerprint (the profile's dtls_fingerprint), so the server must
+// keep the same certificate across restarts.
+func LoadOrCreateIdentity(certPath, keyPath, commonName string) (*Identity, error) {
+	if certPath == "" || keyPath == "" {
+		return nil, fmt.Errorf("webrtc: identity paths are required")
+	}
+	if certPEM, err := os.ReadFile(certPath); err == nil {
+		keyPEM, kerr := os.ReadFile(keyPath)
+		if kerr != nil {
+			return nil, fmt.Errorf("webrtc: read identity key %s: %w", keyPath, kerr)
+		}
+		ident, lerr := parseIdentity(certPEM, keyPEM)
+		if lerr != nil {
+			return nil, fmt.Errorf("webrtc: load identity %s: %w", certPath, lerr)
+		}
+		return ident, nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("webrtc: read identity cert %s: %w", certPath, err)
+	}
+
+	ident, certPEM, keyPEM, err := generateIdentity(commonName)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return nil, fmt.Errorf("webrtc: identity directory: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(certPath), 0o755); err != nil {
+		return nil, fmt.Errorf("webrtc: identity directory: %w", err)
+	}
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+		return nil, fmt.Errorf("webrtc: write identity key: %w", err)
+	}
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+		return nil, fmt.Errorf("webrtc: write identity cert: %w", err)
+	}
+	return ident, nil
+}
+
+func generateIdentity(commonName string) (ident *Identity, certPEM, keyPEM []byte, err error) {
+	ident, certPEM, keyPEM, err = newSelfSignedIdentity(commonName, 10*365*24*time.Hour)
+	return ident, certPEM, keyPEM, err
+}
+
+func parseIdentity(certPEM, keyPEM []byte) (*Identity, error) {
+	cb, _ := pem.Decode(certPEM)
+	if cb == nil || cb.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("no CERTIFICATE block")
+	}
+	kb, _ := pem.Decode(keyPEM)
+	if kb == nil {
+		return nil, fmt.Errorf("no private key block")
+	}
+	var key any
+	var err error
+	switch kb.Type {
+	case "EC PRIVATE KEY":
+		key, err = x509.ParseECPrivateKey(kb.Bytes)
+	case "PRIVATE KEY":
+		key, err = x509.ParsePKCS8PrivateKey(kb.Bytes)
+	default:
+		return nil, fmt.Errorf("unsupported key block %q", kb.Type)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cert, err := x509.ParseCertificate(cb.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	pc := pion.CertificateFromX509(key, cert)
+	return &Identity{Cert: &pc, Fingerprint: certFingerprint(cert)}, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // DefaultInterfaceFilter excludes tunnel interfaces from ICE candidate

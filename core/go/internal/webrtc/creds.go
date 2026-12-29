@@ -64,14 +64,36 @@ func WindowFor(t time.Time) int64 {
 	return t.Unix() / CredentialWindowSeconds
 }
 
-// DeriveCredentials computes the four ICE values for a client and a window.
+// CredentialSlots is how many independent ufrag sets a client has per window.
+// A client that resumes on a new network opens a new PeerConnection with the
+// next slot: a different ufrag means the listener's STUN demux creates a
+// fresh session instead of feeding the request to the old one, and the resume
+// token carried in AUTH then moves the lease over.
+const CredentialSlots = 4
+
+// DeriveCredentials computes the four ICE values for a client and a window
+// (slot 0).
 func DeriveCredentials(clientID string, key []byte, window int64) Creds {
+	return DeriveCredentialsSlot(clientID, key, window, 0)
+}
+
+// DeriveCredentialsSlot computes the four ICE values for one of the client's
+// CredentialSlots in a window. Slot 0 is identical to DeriveCredentials; other
+// slots mix the slot number into every PRF label.
+func DeriveCredentialsSlot(clientID string, key []byte, window int64, slot int) Creds {
+	if slot < 0 {
+		slot = 0
+	}
+	slotTag := ""
+	if slot > 0 {
+		slotTag = "#" + strconv.Itoa(slot)
+	}
 	prf := func(label string) []byte {
 		m := hmac.New(sha256.New, key)
 		m.Write([]byte(credDomain))
 		m.Write([]byte(clientID))
 		m.Write([]byte("|"))
-		m.Write([]byte(label))
+		m.Write([]byte(label + slotTag))
 		m.Write([]byte("|"))
 		m.Write([]byte(strconv.FormatInt(window, 10)))
 		return m.Sum(nil)
@@ -203,19 +225,21 @@ func (r *Registry) Clients() []string {
 	return out
 }
 
-// rebuildLocked recomputes the ufrag map for windows w and w-1.
+// rebuildLocked recomputes the ufrag map for windows w and w-1 and every slot.
 func (r *Registry) rebuildLocked(w int64) {
 	if r.built == w && len(r.byUfrag) > 0 {
 		return
 	}
-	m := make(map[string]entry, len(r.records)*2)
+	m := make(map[string]entry, len(r.records)*2*CredentialSlots)
 	for _, rec := range r.records {
 		if rec.revoked {
 			continue
 		}
 		for _, win := range []int64{w, w - 1} {
-			c := DeriveCredentials(rec.clientID, rec.key, win)
-			m[c.ServerUfrag] = entry{creds: c, key: rec.key}
+			for slot := 0; slot < CredentialSlots; slot++ {
+				c := DeriveCredentialsSlot(rec.clientID, rec.key, win, slot)
+				m[c.ServerUfrag] = entry{creds: c, key: rec.key}
+			}
 		}
 	}
 	r.byUfrag = m
@@ -266,6 +290,13 @@ type AuthRequest struct {
 	SrvFP     string `json:"srv_fp"` // fingerprint of the certificate the client saw from the server
 	TS        int64  `json:"ts"`     // unix seconds
 	MAC       string `json:"mac"`    // hex HMAC-SHA256(K, AuthTranscript(...))
+	// ResumeToken is the session_token from a previous AUTH_OK: the server
+	// hands the same lease to this session if the token is live (or within the
+	// resume grace) and the client id matches. It is a lease hint carried
+	// inside DTLS, not part of the MAC: the MAC already binds K and the DTLS
+	// certificate fingerprint of this very connection, so a token alone cannot
+	// authenticate anything.
+	ResumeToken string `json:"resume_token,omitempty"`
 }
 
 // AuthTranscript is the exact byte string covered by the AUTH MAC. It binds

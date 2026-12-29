@@ -23,6 +23,9 @@ type AuthOK struct {
 	VPNIP     string `json:"vpn_ip"`
 	MTU       int    `json:"mtu"`
 	DNS       string `json:"dns"`
+	// SessionToken is the resume token: pass it as DialConfig.ResumeToken
+	// after a network change to get the same lease back.
+	SessionToken string `json:"session_token,omitempty"`
 }
 
 type authErr struct {
@@ -44,9 +47,21 @@ type DialConfig struct {
 	AuthTimeout     time.Duration // default 15 s
 	TunOpenTimeout  time.Duration // default 5 s
 
+	// ResumeToken is a previous session's AuthOK.SessionToken. When the
+	// server still holds the lease (live session or within its resume grace)
+	// the new session takes the same client address over.
+	ResumeToken string
+	// Slot selects one of the client's CredentialSlots (0..CredentialSlots-1,
+	// default 0). A session that resumes must use a different slot from the
+	// session it is taking over from, so its ufrag is new to the listener.
+	Slot int
+
 	// authMutate is a test hook that lets a test tamper with the AUTH message
 	// before it is sent (wrong MAC, wrong fingerprint, stale timestamp).
 	authMutate func(*AuthRequest)
+	// skipAuth is a test hook: open the channels without sending AUTH, to
+	// prove the server forwards nothing before AUTH_OK.
+	skipAuth bool
 }
 
 // Session is one client-side WebRTC session.
@@ -69,8 +84,16 @@ type Session struct {
 	echoLast *echoAck
 	echoWake chan struct{}
 
+	dns     *pion.DataChannel
+	dnsMu   sync.Mutex
+	dnsWait map[uint32]chan DNSReply
+	dnsSeq  atomic.Uint32
+
+	streamSeq atomic.Uint32
+
 	closed    atomic.Bool
 	closeOnce sync.Once
+	done      chan struct{}
 }
 
 type echoAck struct {
@@ -88,6 +111,9 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if cfg.ClientID == "" || len(cfg.Key) == 0 {
 		return nil, errors.New("webrtc: dial needs client id and credential key")
 	}
+	if cfg.Slot < 0 || cfg.Slot >= CredentialSlots {
+		return nil, fmt.Errorf("webrtc: slot %d out of range 0..%d", cfg.Slot, CredentialSlots-1)
+	}
 	if cfg.AuthTimeout <= 0 {
 		cfg.AuthTimeout = 15 * time.Second
 	}
@@ -102,7 +128,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	creds := DeriveCredentials(cfg.ClientID, cfg.Key, WindowFor(now))
+	creds := DeriveCredentialsSlot(cfg.ClientID, cfg.Key, WindowFor(now), cfg.Slot)
 	// The client owns its UDP socket so it can size the kernel buffers: the
 	// default ~208 KiB receive buffer overflows under a tun burst (measured in
 	// TestLossShimTun: 7 % silent loss at 2000 x 1 KiB back to back), and SCTP
@@ -140,6 +166,8 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		identity: ident,
 		mux:      mux,
 		echoWake: make(chan struct{}),
+		dnsWait:  make(map[uint32]chan DNSReply),
+		done:     make(chan struct{}),
 	}
 	ordered := true
 	ctrl, err := pc.CreateDataChannel("ctrl", &pion.DataChannelInit{Ordered: &ordered})
@@ -229,44 +257,47 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		return nil, ctx.Err()
 	}
 
-	req := AuthRequest{
-		Type:      "auth",
-		V:         2,
-		ClientID:  cfg.ClientID,
-		SessionID: randomID(),
-		CliFP:     ident.Fingerprint,
-		SrvFP:     NormalizeFingerprint(cfg.Endpoint.Fingerprint),
-		TS:        now.Unix(),
-	}
-	req.MAC = hex.EncodeToString(AuthMAC(cfg.Key, req.ClientID, req.SessionID, req.CliFP, req.SrvFP, req.TS))
-	if cfg.authMutate != nil {
-		cfg.authMutate(&req)
-	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	if err := ctrl.SendText(string(body)); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("webrtc: send auth: %w", err)
-	}
+	if !cfg.skipAuth {
+		req := AuthRequest{
+			Type:      "auth",
+			V:         2,
+			ClientID:  cfg.ClientID,
+			SessionID: randomID(),
+			CliFP:     ident.Fingerprint,
+			SrvFP:     NormalizeFingerprint(cfg.Endpoint.Fingerprint),
+			TS:        now.Unix(),
+		}
+		req.ResumeToken = cfg.ResumeToken
+		req.MAC = hex.EncodeToString(AuthMAC(cfg.Key, req.ClientID, req.SessionID, req.CliFP, req.SrvFP, req.TS))
+		if cfg.authMutate != nil {
+			cfg.authMutate(&req)
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		if err := ctrl.SendText(string(body)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("webrtc: send auth: %w", err)
+		}
 
-	select {
-	case ok := <-authOKCh:
-		s.Auth = ok
-	case err := <-authErrCh:
-		cleanup()
-		return nil, err
-	case err := <-failCh:
-		cleanup()
-		return nil, err
-	case <-authTimer.C:
-		cleanup()
-		return nil, errors.New("webrtc: no AUTH_OK in time")
-	case <-ctx.Done():
-		cleanup()
-		return nil, ctx.Err()
+		select {
+		case ok := <-authOKCh:
+			s.Auth = ok
+		case err := <-authErrCh:
+			cleanup()
+			return nil, err
+		case err := <-failCh:
+			cleanup()
+			return nil, err
+		case <-authTimer.C:
+			cleanup()
+			return nil, errors.New("webrtc: no AUTH_OK in time")
+		case <-ctx.Done():
+			cleanup()
+			return nil, ctx.Err()
+		}
 	}
 
 	// AUTH_OK received: open the tun channel in-band with the reliability
@@ -306,6 +337,37 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	case <-tunTimer.C:
 		cleanup()
 		return nil, errors.New("webrtc: tun channel did not open in time")
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	}
+
+	// The dns channel is opened in-band after tun, ordered and reliable: DNS
+	// messages are small and must not be dropped.
+	dnsDC, err := pc.CreateDataChannel("dns", &pion.DataChannelInit{Ordered: &ordered})
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("webrtc: create dns: %w", err)
+	}
+	s.dns = dnsDC
+	dnsDC.OnMessage(s.onDNSMessage)
+	dnsOpen := make(chan struct{}, 1)
+	dnsDC.OnOpen(func() {
+		select {
+		case dnsOpen <- struct{}{}:
+		default:
+		}
+	})
+	dnsTimer := time.NewTimer(cfg.TunOpenTimeout)
+	defer dnsTimer.Stop()
+	select {
+	case <-dnsOpen:
+	case err := <-failCh:
+		cleanup()
+		return nil, err
+	case <-dnsTimer.C:
+		cleanup()
+		return nil, errors.New("webrtc: dns channel did not open in time")
 	case <-ctx.Done():
 		cleanup()
 		return nil, ctx.Err()
@@ -395,6 +457,7 @@ func (s *Session) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		close(s.done)
 		err = s.pc.Close()
 		if s.mux != nil {
 			_ = s.mux.Close()

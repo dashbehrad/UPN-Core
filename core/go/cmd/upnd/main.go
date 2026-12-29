@@ -71,12 +71,23 @@ type serverFileConfig struct {
 	TLSCertPath         string   `json:"tls_cert_path"`
 	TLSKeyPath          string   `json:"tls_key_path"`
 	MaxPeers            uint32   `json:"max_peers"`
+
+	// WebRTC (M2): the UDP listener is enabled only when webrtc_port is set.
+	// The legacy TLS listeners above stay as they are.
+	WebrtcPort         *uint16  `json:"webrtc_port"`
+	WebrtcAltPorts     []uint16 `json:"webrtc_alt_ports"`
+	WebrtcDTLSCertPath string   `json:"webrtc_dtls_cert_path"`
+	WebrtcDTLSKeyPath  string   `json:"webrtc_dtls_key_path"`
 }
 
 type clientRecord struct {
 	ClientID        string `json:"client_id"`
 	AuthTokenSHA256 string `json:"auth_token_sha256,omitempty"`
 	Revoked         bool   `json:"revoked"`
+	// CredentialKey is the hex of webrtc.CredentialKey(token), the key the
+	// WebRTC listener derives ICE ufrags from. Optional: records without it
+	// can still use the legacy transports but cannot use WebRTC.
+	CredentialKey string `json:"credential_key,omitempty"`
 }
 
 func loadClientRecords(clientsPath string) ([]clientRecord, error) {
@@ -621,6 +632,10 @@ func startServerListeners(cfgPath string) {
 	if cfg.RelayPort != nil && *cfg.RelayPort > 0 {
 		listenTCP(*cfg.RelayPort, "relay", true)
 	}
+
+	// WebRTC UDP listener(s): enabled by webrtc_port, alongside the legacy
+	// TLS listeners above.
+	startWebrtcListeners(cfg, cfgPath, getRaw, policy, upstreams, clients, limiter, maxPeers)
 }
 
 // bufferedConn preserves bytes already buffered while peeking for the HTTP

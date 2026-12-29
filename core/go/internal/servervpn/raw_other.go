@@ -21,7 +21,9 @@ type Config struct {
 }
 
 // RawServer is only implemented on Linux servers.
-type RawServer struct{}
+type RawServer struct {
+	stats rawStats
+}
 
 var errUnsupported = errors.New("UPN2 raw IP tunnel is supported on Linux servers only")
 
@@ -36,6 +38,10 @@ func (*RawServer) Release([4]byte) {}
 func (*RawServer) Handle(net.Conn, *bufio.Reader, [4]byte) {}
 
 func (*RawServer) AttachClient([4]byte, func([]byte)) func() {
+	return func() {}
+}
+
+func (*RawServer) AttachClientKeepLease([4]byte, func([]byte)) func() {
 	return func() {}
 }
 

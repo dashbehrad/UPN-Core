@@ -1,14 +1,9 @@
 package webrtc
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"net"
 	"net/netip"
 	"sync"
@@ -35,6 +30,10 @@ const (
 
 	ctrlBinaryEchoReq = 0x02
 	ctrlBinaryEchoAck = 0x03
+
+	// defaultResumeGrace is how long a closed session's lease stays reserved
+	// for a client that reconnects with its session token.
+	defaultResumeGrace = 30 * time.Second
 )
 
 // ListenerConfig configures the server side.
@@ -48,10 +47,36 @@ type ListenerConfig struct {
 	InterfaceFilter func(string) bool
 	AuthTimeout     time.Duration // default 10 s
 
+	// DataPlane receives the client's tun packets and delivers the server's
+	// tun packets back. Nil means "spike mode": the session advertises a fixed
+	// 10.88.0.2 lease and nothing is forwarded.
+	DataPlane DataPlane
+	// Streams dials s-N stream targets. Nil rejects stream opens.
+	Streams StreamOpener
+	// Resolver answers dns channel queries. Nil answers with an error.
+	Resolver Resolver
+	// ResumeGrace is how long a closed session's lease stays reserved for a
+	// resume token. 0 means the default (30 s); negative releases immediately.
+	ResumeGrace time.Duration
+	// AllowSession is consulted for every new STUN session (per source IP in
+	// upnd: the existing auth limiter). Nil allows all.
+	AllowSession func(netip.AddrPort) bool
+	// MaxSessions caps concurrently live sessions (0 = no cap).
+	MaxSessions int
+
 	// Hooks (all optional), called from the listener's goroutines.
 	OnAuth       func(*ServerSession)
 	OnTun        func(*ServerSession)
 	OnTunMessage func(*ServerSession, []byte)
+}
+
+// tokenEntry is a resume token: the lease it protects, the client it belongs
+// to and the session currently holding it (nil while in the resume grace).
+type tokenEntry struct {
+	clientID string
+	lease    [4]byte
+	owner    *ServerSession
+	timer    *time.Timer
 }
 
 // Listener is the server's single UDP socket plus the ufrag demux. It creates
@@ -66,9 +91,18 @@ type Listener struct {
 	mu       sync.Mutex
 	sessions map[string]*ServerSession // by server ufrag
 	creating map[string]struct{}
+	tokens   map[[16]byte]*tokenEntry
+	rejects  map[string]uint64
 
-	unknown atomic.Uint64
-	dropped atomic.Uint64
+	unknown             atomic.Uint64
+	dropped             atomic.Uint64
+	sessionsCreated     atomic.Uint64
+	sessionsClosed      atomic.Uint64
+	authOK              atomic.Uint64
+	rateLimited         atomic.Uint64
+	maxSessionsRejected atomic.Uint64
+	createFailed        atomic.Uint64
+	resumeHits          atomic.Uint64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -115,6 +149,8 @@ func Listen(cfg ListenerConfig) (*Listener, error) {
 		identity: ident,
 		sessions: make(map[string]*ServerSession),
 		creating: make(map[string]struct{}),
+		tokens:   make(map[[16]byte]*tokenEntry),
+		rejects:  make(map[string]uint64),
 		closed:   make(chan struct{}),
 	}
 	// NewUDPMuxDefault starts reading the socket immediately, so a packet can
@@ -145,6 +181,34 @@ func (l *Listener) Identity() *Identity { return l.identity }
 // expired ufrag.
 func (l *Listener) UnknownUfrags() uint64 { return l.unknown.Load() }
 
+// Counters returns a snapshot of the listener's session-level counters.
+func (l *Listener) Counters() ListenerCounters {
+	l.mu.Lock()
+	rej := make(map[string]uint64, len(l.rejects))
+	for k, v := range l.rejects {
+		rej[k] = v
+	}
+	l.mu.Unlock()
+	return ListenerCounters{
+		SessionsCreated: l.sessionsCreated.Load(),
+		SessionsClosed:  l.sessionsClosed.Load(),
+		AuthOK:          l.authOK.Load(),
+		AuthFailed:      rej["auth_failed"],
+		RejectedByCode:  rej,
+		UnknownUfrag:    l.unknown.Load(),
+		RateLimited:     l.rateLimited.Load(),
+		MaxSessions:     l.maxSessionsRejected.Load(),
+		CreateFailed:    l.createFailed.Load(),
+		ResumeHits:      l.resumeHits.Load(),
+	}
+}
+
+func (l *Listener) countReject(code string) {
+	l.mu.Lock()
+	l.rejects[code]++
+	l.mu.Unlock()
+}
+
 // onUnhandledPacket is called synchronously by the UDPMux read loop for every
 // packet that cannot be routed to an existing muxed connection. It must not
 // block and the slice is reused, so the work is handed to a goroutine with a
@@ -171,11 +235,20 @@ func (l *Listener) onUnhandledPacket(data []byte, from netip.AddrPort) {
 		l.unknown.Add(1)
 		return
 	}
+	if l.cfg.AllowSession != nil && !l.cfg.AllowSession(from) {
+		l.rateLimited.Add(1)
+		return
+	}
 	l.mu.Lock()
 	_, exists := l.sessions[srvUfrag]
 	_, busy := l.creating[srvUfrag]
 	if exists || busy {
 		l.mu.Unlock()
+		return
+	}
+	if l.cfg.MaxSessions > 0 && len(l.sessions)+len(l.creating) >= l.cfg.MaxSessions {
+		l.mu.Unlock()
+		l.maxSessionsRejected.Add(1)
 		return
 	}
 	l.creating[srvUfrag] = struct{}{}
@@ -191,6 +264,7 @@ func (l *Listener) onUnhandledPacket(data []byte, from netip.AddrPort) {
 		}()
 		if err := l.createSession(e); err != nil {
 			l.dropped.Add(1)
+			l.createFailed.Add(1)
 		}
 	}()
 }
@@ -266,6 +340,7 @@ func (l *Listener) createSession(e entry) error {
 	default:
 	}
 	l.sessions[e.creds.ServerUfrag] = s
+	l.sessionsCreated.Add(1)
 	l.mu.Unlock()
 	return nil
 }
@@ -285,11 +360,104 @@ func (l *Listener) removeSession(s *ServerSession) {
 	l.mu.Lock()
 	if cur, ok := l.sessions[s.ufrag]; ok && cur == s {
 		delete(l.sessions, s.ufrag)
+		l.sessionsClosed.Add(1)
 	}
 	l.mu.Unlock()
 }
 
-// Close closes all sessions, the mux and the UDP socket.
+func (l *Listener) resumeGrace() time.Duration {
+	switch {
+	case l.cfg.ResumeGrace < 0:
+		return 0
+	case l.cfg.ResumeGrace == 0:
+		return defaultResumeGrace
+	default:
+		return l.cfg.ResumeGrace
+	}
+}
+
+// registerToken records the lease behind a resume token for a live session.
+func (l *Listener) registerToken(tok [16]byte, s *ServerSession) {
+	l.mu.Lock()
+	l.tokens[tok] = &tokenEntry{clientID: s.clientID, lease: s.lease, owner: s}
+	l.mu.Unlock()
+}
+
+// claimToken moves the lease behind tok to s when the token is live or in its
+// grace period and belongs to the same client. A live previous session is
+// handed over (detached and closed) without releasing the lease.
+func (l *Listener) claimToken(tok [16]byte, s *ServerSession) ([16]byte, bool) {
+	l.mu.Lock()
+	e, ok := l.tokens[tok]
+	if !ok || e.clientID != s.clientID {
+		l.mu.Unlock()
+		return [16]byte{}, false
+	}
+	// Rotate the token on every claim: the token that travelled on the old
+	// connection is spent, and the new session gets a fresh one for the same
+	// lease.
+	newTok := randomToken()
+	delete(l.tokens, tok)
+	l.tokens[newTok] = e
+	old := e.owner
+	e.owner = s
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	lease := e.lease
+	l.resumeHits.Add(1)
+	l.mu.Unlock()
+	s.lease = lease
+	s.hasLease = true
+	if old != nil && old != s {
+		old.handOver()
+	}
+	return newTok, true
+}
+
+// releaseTokenLater leaves the lease of a closing session reserved for the
+// resume grace, then releases it through the data plane.
+func (l *Listener) releaseTokenLater(tok [16]byte, s *ServerSession, grace time.Duration) {
+	l.mu.Lock()
+	e, ok := l.tokens[tok]
+	if !ok || e.owner != s {
+		l.mu.Unlock()
+		return
+	}
+	e.owner = nil
+	if grace <= 0 {
+		delete(l.tokens, tok)
+		lease := e.lease
+		l.mu.Unlock()
+		l.releaseLease(lease)
+		return
+	}
+	e.timer = time.AfterFunc(grace, func() { l.expireToken(tok) })
+	l.mu.Unlock()
+}
+
+func (l *Listener) expireToken(tok [16]byte) {
+	l.mu.Lock()
+	e, ok := l.tokens[tok]
+	if !ok || e.owner != nil {
+		l.mu.Unlock()
+		return
+	}
+	delete(l.tokens, tok)
+	lease := e.lease
+	l.mu.Unlock()
+	l.releaseLease(lease)
+}
+
+func (l *Listener) releaseLease(lease [4]byte) {
+	if dp := l.cfg.DataPlane; dp != nil {
+		dp.Release(lease)
+	}
+}
+
+// Close closes all sessions, the mux and the UDP socket, and releases every
+// lease this listener still holds a token for.
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		close(l.closed)
@@ -302,6 +470,15 @@ func (l *Listener) Close() error {
 		for _, s := range list {
 			s.Close()
 		}
+		l.mu.Lock()
+		for tok, e := range l.tokens {
+			if e.timer != nil {
+				e.timer.Stop()
+			}
+			delete(l.tokens, tok)
+			l.releaseLease(e.lease)
+		}
+		l.mu.Unlock()
 		if mux := l.mux.Load(); mux != nil {
 			_ = mux.Close()
 		}
@@ -309,271 +486,4 @@ func (l *Listener) Close() error {
 	})
 	l.wg.Wait()
 	return nil
-}
-
-// ServerSession is one server-side PeerConnection, keyed by its derived
-// server ufrag. It is unauthenticated until AUTH on ctrl succeeds; nothing is
-// exposed to the data plane before that.
-type ServerSession struct {
-	id       string
-	clientID string
-	ufrag    string
-	creds    Creds
-	key      []byte
-	pc       *pion.PeerConnection
-	listener *Listener
-
-	mu        sync.Mutex
-	ctrl      *pion.DataChannel
-	tun       *pion.DataChannel
-	tunOrder  bool
-	tunMaxRet *uint16
-	echoBytes uint64
-	echoHash  hash.Hash
-
-	authed    atomic.Bool
-	authTimer *time.Timer
-	closed    atomic.Bool
-	created   time.Time
-}
-
-// ID returns the session id.
-func (s *ServerSession) ID() string { return s.id }
-
-// ClientID returns the client the ufrag resolved to.
-func (s *ServerSession) ClientID() string { return s.clientID }
-
-// PC returns the underlying PeerConnection (tests and M2 integration).
-func (s *ServerSession) PC() *pion.PeerConnection { return s.pc }
-
-// Authed reports whether AUTH succeeded.
-func (s *ServerSession) Authed() bool { return s.authed.Load() }
-
-// Ctrl returns the ctrl channel once it exists.
-func (s *ServerSession) Ctrl() *pion.DataChannel {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ctrl
-}
-
-// Tun returns the tun channel once it exists.
-func (s *ServerSession) Tun() *pion.DataChannel {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.tun
-}
-
-// TunReliability reports the reliability parameters the server observed on
-// the in-band tun channel (from DCEP).
-func (s *ServerSession) TunReliability() (ordered bool, maxRetransmits *uint16, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.tun == nil {
-		return false, nil, false
-	}
-	return s.tunOrder, s.tunMaxRet, true
-}
-
-// SendTun sends one packet on the tun channel, dropping it when the buffer is
-// above the high-water mark or when the session is not authenticated.
-func (s *ServerSession) SendTun(p []byte) error {
-	if !s.authed.Load() {
-		return ErrNotAuthenticated
-	}
-	s.mu.Lock()
-	dc := s.tun
-	s.mu.Unlock()
-	if dc == nil {
-		return errors.New("webrtc: tun channel not open")
-	}
-	if dc.BufferedAmount() > tunHighWater {
-		return ErrBackpressure
-	}
-	return dc.Send(p)
-}
-
-// SendCtrl sends a JSON control message.
-func (s *ServerSession) SendCtrl(v any) error {
-	s.mu.Lock()
-	dc := s.ctrl
-	s.mu.Unlock()
-	if dc == nil {
-		return errors.New("webrtc: ctrl channel not open")
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return dc.SendText(string(b))
-}
-
-func (s *ServerSession) onDataChannel(dc *pion.DataChannel) {
-	switch dc.Label() {
-	case "ctrl":
-		s.mu.Lock()
-		s.ctrl = dc
-		s.mu.Unlock()
-		dc.OnMessage(s.onCtrlMessage)
-	case "tun":
-		ordered := dc.Ordered()
-		maxRet := dc.MaxRetransmits()
-		s.mu.Lock()
-		s.tun = dc
-		s.tunOrder = ordered
-		s.tunMaxRet = maxRet
-		s.mu.Unlock()
-		dc.OnMessage(func(m pion.DataChannelMessage) {
-			if s.listener.cfg.OnTunMessage != nil {
-				s.listener.cfg.OnTunMessage(s, m.Data)
-			}
-		})
-		if s.listener.cfg.OnTun != nil {
-			s.listener.cfg.OnTun(s)
-		}
-	default:
-		// Unknown in-band channel: ignored in the spike.
-	}
-}
-
-// onCtrlMessage handles JSON control messages and the spike's binary echo
-// (used only by the soak test).
-func (s *ServerSession) onCtrlMessage(m pion.DataChannelMessage) {
-	if !m.IsString {
-		s.onCtrlBinary(m.Data)
-		return
-	}
-	var head struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(m.Data, &head); err != nil {
-		return
-	}
-	switch head.Type {
-	case "auth":
-		s.handleAuth(m.Data)
-	case "ping":
-		_ = s.SendCtrl(map[string]any{"type": "pong", "ts": nowUnix()})
-	}
-}
-
-// onCtrlBinary implements a byte-counting echo for the soak test:
-// [0x02][payload...] -> [0x03][uint64 total bytes][32-byte sha256 of all payload].
-func (s *ServerSession) onCtrlBinary(data []byte) {
-	if len(data) < 1 || data[0] != ctrlBinaryEchoReq {
-		return
-	}
-	s.mu.Lock()
-	s.echoBytes += uint64(len(data) - 1)
-	_, _ = s.echoHash.Write(data[1:])
-	total := s.echoBytes
-	sum := s.echoHash.Sum(nil)
-	s.mu.Unlock()
-	ack := make([]byte, 1+8+32)
-	ack[0] = ctrlBinaryEchoAck
-	binary.BigEndian.PutUint64(ack[1:9], total)
-	copy(ack[9:], sum)
-	s.mu.Lock()
-	ctrl := s.ctrl
-	s.mu.Unlock()
-	if ctrl != nil {
-		_ = ctrl.Send(ack)
-	}
-}
-
-func (s *ServerSession) handleAuth(data []byte) {
-	var req AuthRequest
-	if err := json.Unmarshal(data, &req); err != nil {
-		s.reject("bad_auth", "malformed auth message")
-		return
-	}
-	if s.authed.Load() {
-		s.reject("bad_auth", "duplicate auth")
-		return
-	}
-	if req.ClientID != s.clientID {
-		s.reject("client_mismatch", "auth client does not match ufrag")
-		return
-	}
-	if s.listener.cfg.Registry.Revoked(req.ClientID) {
-		s.reject("revoked", "client is revoked")
-		return
-	}
-	var remoteCert []byte
-	if tr := s.pc.SCTP(); tr != nil && tr.Transport() != nil {
-		remoteCert = tr.Transport().GetRemoteCertificate()
-	}
-	if len(remoteCert) == 0 {
-		s.reject("no_dtls", "no remote DTLS certificate")
-		return
-	}
-	actualCliFP := Fingerprint(remoteCert)
-	if err := VerifyAuth(s.key, &req, actualCliFP, s.listener.identity.Fingerprint, time.Now()); err != nil {
-		s.reject("auth_failed", err.Error())
-		return
-	}
-	s.authed.Store(true)
-	s.stopAuthTimer()
-	_ = s.SendCtrl(map[string]any{
-		"type":       "auth_ok",
-		"session_id": s.id,
-		"vpn_ip":     "10.88.0.2",
-		"mtu":        s.listener.cfg.MTU,
-		"dns":        "10.88.0.1",
-	})
-	if s.listener.cfg.OnAuth != nil {
-		s.listener.cfg.OnAuth(s)
-	}
-}
-
-// reject sends an auth_err and closes the session shortly after, so the
-// message has a chance to leave the SCTP queue.
-func (s *ServerSession) reject(code, msg string) {
-	_ = s.SendCtrl(map[string]any{"type": "auth_err", "code": code, "message": msg})
-	s.stopAuthTimer()
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		s.Close()
-	}()
-}
-
-// Close closes the PeerConnection and removes the session from the listener.
-func (s *ServerSession) Close() error {
-	if s.closed.Swap(true) {
-		return nil
-	}
-	s.stopAuthTimer()
-	s.listener.removeSession(s)
-	return s.pc.Close()
-}
-
-// armAuthTimer starts the AUTH deadline. The timer pointer is guarded by s.mu
-// because handleAuth, reject and Close run on pion goroutines and can race
-// with the session's creation.
-func (s *ServerSession) armAuthTimer(d time.Duration) {
-	t := time.AfterFunc(d, func() {
-		if !s.authed.Load() {
-			s.reject("auth_timeout", "no AUTH within the allowed time")
-		}
-	})
-	s.mu.Lock()
-	s.authTimer = t
-	s.mu.Unlock()
-}
-
-// stopAuthTimer stops the AUTH deadline if it is armed. It is safe to call
-// from the timer callback itself and from multiple goroutines.
-func (s *ServerSession) stopAuthTimer() {
-	s.mu.Lock()
-	t := s.authTimer
-	s.authTimer = nil
-	s.mu.Unlock()
-	if t != nil {
-		t.Stop()
-	}
-}
-
-func randomID() string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
 }

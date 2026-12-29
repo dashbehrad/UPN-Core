@@ -85,6 +85,9 @@ type RawServer struct {
 	mu       sync.Mutex
 	clients  map[[4]byte]*rawClient
 	reserved map[[4]byte]bool
+
+	// stats are the per-hop counters (see raw_stats.go).
+	stats rawStats
 }
 
 type rawClient struct {
@@ -284,6 +287,7 @@ func (s *RawServer) readLoop() {
 			}
 			return
 		}
+		s.stats.tunRead.Add(1)
 		if n < 20 || buf[0]>>4 != 4 {
 			continue
 		}
@@ -293,13 +297,16 @@ func (s *RawServer) readLoop() {
 		c := s.clients[dst]
 		s.mu.Unlock()
 		if c == nil {
+			s.stats.routeNoClient.Add(1)
 			continue
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 		select {
 		case c.send <- pkt:
+			s.stats.txQueued.Add(1)
 		default:
+			s.stats.txQueueDropped.Add(1)
 		}
 	}
 }
@@ -361,9 +368,11 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 				binary.BigEndian.PutUint16(frame[:2], uint16(len(pkt)))
 				copy(frame[2:], pkt)
 				if _, err := conn.Write(frame); err != nil {
+					s.stats.txWriteErr.Add(1)
 					_ = conn.Close()
 					return
 				}
+				s.stats.txWritten.Add(1)
 			case <-c.done:
 				return
 			}
@@ -394,6 +403,18 @@ func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
 // used by the UDP raw tunnel, where packets are delivered as datagrams instead
 // of over a TCP stream.
 func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
+	return s.attachClient(ip, deliver, false)
+}
+
+// AttachClientKeepLease is AttachClient for the WebRTC data plane: the
+// cleanup function detaches the deliver callback but leaves ip reserved, so a
+// session that resumes within the listener's resume grace can attach to the
+// same address. The lease is freed by Release once the grace expires.
+func (s *RawServer) AttachClientKeepLease(ip [4]byte, deliver func([]byte)) func() {
+	return s.attachClient(ip, deliver, true)
+}
+
+func (s *RawServer) attachClient(ip [4]byte, deliver func([]byte), keepLease bool) func() {
 	c := &rawClient{
 		send: make(chan []byte, 512),
 		done: make(chan struct{}),
@@ -405,6 +426,7 @@ func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
 		for {
 			select {
 			case pkt := <-c.send:
+				s.stats.txDelivered.Add(1)
 				deliver(pkt)
 			case <-c.done:
 				return
@@ -419,7 +441,9 @@ func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
 			if cur, ok := s.clients[ip]; ok && cur == c {
 				delete(s.clients, ip)
 			}
-			delete(s.reserved, ip)
+			if !keepLease {
+				delete(s.reserved, ip)
+			}
 			s.mu.Unlock()
 		})
 	}
@@ -432,6 +456,7 @@ func (s *RawServer) InjectClientPacket(ip [4]byte, pkt []byte) {
 	c := s.clients[ip]
 	s.mu.Unlock()
 	if c == nil {
+		s.stats.rxNoClient.Add(1)
 		return
 	}
 	_ = s.handleClientPacket(c, ip, pkt)
@@ -442,24 +467,35 @@ func (s *RawServer) InjectClientPacket(ip [4]byte, pkt []byte) {
 // in-tunnel DNS proxy; every other packet must pass the source-address check
 // and the egress policy before it is written to the shared TUN device.
 func (s *RawServer) handleClientPacket(c *rawClient, assigned [4]byte, pkt []byte) error {
+	s.stats.rxFrames.Add(1)
+	s.stats.rxBytes.Add(uint64(len(pkt)))
 	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		s.stats.rxInvalid.Add(1)
 		return nil
 	}
 	var src, dst [4]byte
 	copy(src[:], pkt[12:16])
 	copy(dst[:], pkt[16:20])
 	if src != assigned {
+		s.stats.rxSrcMismatch.Add(1)
 		return nil
 	}
 	if s.tryHandleDNSQuery(c, assigned, pkt, dst) {
+		s.stats.dnsQueries.Add(1)
 		return nil
 	}
 	if !s.acceptsClientPacket(pkt, assigned) {
+		s.stats.rxPolicyDeny.Add(1)
 		return nil
 	}
 	s.tunMu.Lock()
 	_, err := s.tun.Write(pkt)
 	s.tunMu.Unlock()
+	if err != nil {
+		s.stats.tunWriteErr.Add(1)
+	} else {
+		s.stats.tunWritten.Add(1)
+	}
 	return err
 }
 
