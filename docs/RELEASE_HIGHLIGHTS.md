@@ -4,3 +4,4 @@
 - **Server fixes for real hosts.** `/etc/upn` and the files the wizard writes belong to `root:upn` so `upnd` can read `server.json`, and the systemd unit allows `/dev/net/tun` by path and major:minor and pulls in `modprobe@tun.service`.
 - **Version 1.0.** The version string is now `1.0` everywhere (core, CLI, Windows installer, Debian package, Android `versionName`, User-Agent), and the Android app reads its version from the installed APK.
 - **Android signing and install.** Release APKs now also carry the v3 signature block alongside v2, and the install guide below walks through Android's “unknown source” prompt.
+- **Reliable IPC token when two cores start together.** `upnd` now creates the IPC token under a cross-process lock and publishes it atomically, so a desktop auto-launch and an installer starting at the same moment can no longer end up with different tokens and refuse each other's IPC requests.

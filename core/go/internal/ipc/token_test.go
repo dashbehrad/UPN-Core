@@ -106,6 +106,89 @@ func TestLoadOrCreateTokenRotatesMalformedAndTightensPermissions(t *testing.T) {
 	}
 }
 
+// A malformed leftover used to be rotated by every caller independently, so
+// concurrent callers could each keep a different token. They must agree on the
+// token that ends up on disk.
+func TestLoadOrCreateTokenConcurrentRotationAgrees(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upn", "upn-ipc.token")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("stale-garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	tokens := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tokens[i], errs[i] = LoadOrCreateToken(path)
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if tokens[i] != tokens[0] {
+			t.Fatalf("concurrent callers disagreed: %q != %q", tokens[i], tokens[0])
+		}
+	}
+	stored, ok, err := readToken(path)
+	if err != nil || !ok {
+		t.Fatalf("stored token unreadable: ok=%v err=%v", ok, err)
+	}
+	if stored != tokens[0] {
+		t.Fatalf("returned token %q differs from stored token %q", tokens[0], stored)
+	}
+}
+
+// Concurrent creation must not leave temporary files or a partial token
+// behind, and the stored file must always be complete.
+func TestLoadOrCreateTokenConcurrentLeavesCleanDirectory(t *testing.T) {
+	for round := 0; round < 10; round++ {
+		dir := filepath.Join(t.TempDir(), "upn")
+		path := filepath.Join(dir, "upn-ipc.token")
+		const workers = 8
+		var wg sync.WaitGroup
+		errs := make([]error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				_, errs[i] = LoadOrCreateToken(path)
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d worker %d: %v", round, i, err)
+			}
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			switch entry.Name() {
+			case "upn-ipc.token", "upn-ipc.token.lock":
+			default:
+				t.Fatalf("round %d left unexpected file %q in token directory", round, entry.Name())
+			}
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok := strings.TrimSpace(string(raw)); !ValidTokenFormat(tok) {
+			t.Fatalf("round %d stored token %q is not complete", round, tok)
+		}
+	}
+}
+
 func TestLoadOrCreateTokenRejectsSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")

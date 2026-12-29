@@ -3,7 +3,9 @@ package ipc
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,9 @@ import (
 const (
 	tokenBytes  = 32
 	TokenHexLen = tokenBytes * 2
+	// tokenInitAttempts bounds the retry loop used when another process is
+	// rotating or replacing the token file at the same time.
+	tokenInitAttempts = 8
 )
 
 // ValidTokenFormat reports whether tok is a 256-bit lowercase/uppercase hex token.
@@ -30,6 +35,12 @@ func ValidTokenFormat(tok string) bool {
 // LoadOrCreateToken returns the IPC bearer token. The token file must be a
 // regular file reachable only by the current user; permissions are tightened
 // when possible and insecure files are rejected. A malformed token is rotated.
+//
+// Creation is serialized across processes and published atomically. Two cores
+// can start together (installer plus desktop auto-launch); without the lock
+// and the atomic publish one process could read the half-written file of the
+// other, treat it as malformed, and replace it, leaving each process with a
+// different token so every IPC request would be denied.
 func LoadOrCreateToken(tokenPath string) (string, error) {
 	dir := filepath.Dir(tokenPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -39,65 +50,64 @@ func LoadOrCreateToken(tokenPath string) (string, error) {
 		return "", err
 	}
 
-	if tok, ok, err := readToken(tokenPath); err != nil {
-		// A stale token file that the current user cannot read (for example one
-		// left behind by an elevated process under another account) would block
-		// the core forever. Try to replace it; only fail if it cannot be removed.
-		if removeErr := os.Remove(tokenPath); removeErr != nil && !os.IsNotExist(removeErr) {
+	unlock, err := lockTokenFile(tokenPath + ".lock")
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	for attempt := 0; attempt < tokenInitAttempts; attempt++ {
+		tok, ok, err := readToken(tokenPath)
+		if err != nil {
+			// A stale token file that the current user cannot read (for example
+			// one left behind by an elevated process under another account)
+			// would block the core forever. Try to replace it; only fail if it
+			// cannot be removed.
+			if removeErr := os.Remove(tokenPath); removeErr != nil && !os.IsNotExist(removeErr) {
+				return "", err
+			}
+			continue
+		}
+		if ok {
+			if err := secureTokenFile(tokenPath); err != nil {
+				return "", err
+			}
+			return tok, nil
+		}
+
+		// The file is missing or malformed (including a symlink): clear any
+		// leftover before claiming the path.
+		if err := os.Remove(tokenPath); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("remove malformed IPC token: %w", err)
+		}
+
+		newTok, err := newToken()
+		if err != nil {
 			return "", err
 		}
-	} else if ok {
+		// Publish without overwriting: if another process created the file in
+		// the meantime, read its token on the next attempt instead of
+		// replacing it.
+		if err := publishToken(tokenPath, newTok); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			return "", err
+		}
 		if err := secureTokenFile(tokenPath); err != nil {
 			return "", err
 		}
-		return tok, nil
+		return newTok, nil
 	}
+	return "", fmt.Errorf("IPC token %s could not be initialized after %d attempts", tokenPath, tokenInitAttempts)
+}
 
+func newToken() (string, error) {
 	buf := make([]byte, tokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("generate IPC token: %w", err)
 	}
-	tok := hex.EncodeToString(buf)
-
-	// Claim the token path without overwriting an existing file. When two core
-	// processes start together (installer plus desktop auto-launch), both
-	// must end up using the same token or every IPC request would be denied.
-	f, err := os.OpenFile(tokenPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		_, writeErr := f.WriteString(tok)
-		closeErr := f.Close()
-		if writeErr != nil {
-			_ = os.Remove(tokenPath)
-			return "", fmt.Errorf("write IPC token: %w", writeErr)
-		}
-		if closeErr != nil {
-			_ = os.Remove(tokenPath)
-			return "", fmt.Errorf("close IPC token: %w", closeErr)
-		}
-		if err := secureTokenFile(tokenPath); err != nil {
-			return "", err
-		}
-		return tok, nil
-	}
-	if os.IsExist(err) {
-		if existing, ok, readErr := readToken(tokenPath); readErr != nil {
-			return "", readErr
-		} else if ok {
-			if err := secureTokenFile(tokenPath); err != nil {
-				return "", err
-			}
-			return existing, nil
-		}
-	}
-
-	// A malformed token was left behind: replace it atomically.
-	if err := writeTokenAtomic(tokenPath, []byte(tok)); err != nil {
-		return "", err
-	}
-	if err := secureTokenFile(tokenPath); err != nil {
-		return "", err
-	}
-	return tok, nil
+	return hex.EncodeToString(buf), nil
 }
 
 // readToken reads and validates an existing token file. A missing or malformed
@@ -117,37 +127,35 @@ func readToken(tokenPath string) (string, bool, error) {
 	return tok, true, nil
 }
 
-func writeTokenAtomic(tokenPath string, data []byte) error {
+// publishToken writes the token to a private temporary file and hard-links it
+// into place. Readers therefore only ever see a complete token, and the link
+// fails with fs.ErrExist instead of overwriting a file that another process
+// published first.
+func publishToken(tokenPath, tok string) error {
 	dir := filepath.Dir(tokenPath)
 	tmp, err := os.CreateTemp(dir, "upn-ipc-token-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create token temp file: %w", err)
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
+	defer func() { _ = os.Remove(tmpName) }()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("restrict token temp file: %w", err)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.WriteString(tok); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("write IPC token: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return fmt.Errorf("sync IPC token: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return fmt.Errorf("close IPC token: %w", err)
 	}
-	if err := os.Rename(tmpName, tokenPath); err != nil {
-		return fmt.Errorf("commit IPC token: %w", err)
+	if err := os.Link(tmpName, tokenPath); err != nil {
+		return fmt.Errorf("publish IPC token: %w", err)
 	}
-	cleanup = false
 	return nil
 }
