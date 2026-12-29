@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConnectionState {
@@ -21,9 +20,9 @@ pub enum ConnectionState {
 }
 
 impl ConnectionState {
-    /// True when the tunnel is usable: `Connected` for the legacy v1
-    /// transports and `DataPlaneOperational` for WebRTC (set only after an
-    /// in-tunnel probe succeeded).
+    /// True when the tunnel is usable: `DataPlaneOperational` for WebRTC (set
+    /// only after an in-tunnel probe succeeded). `Connected` is kept only so
+    /// older status payloads still decode.
     pub fn is_operational(self) -> bool {
         matches!(
             self,
@@ -52,34 +51,23 @@ pub enum ConnectionMode {
     Tun,
 }
 
-/// Upstream transport used by the core to reach the UPN server.
+/// Upstream transport used by the core to reach the UPN server. Since M8
+/// WebRTC Direct over UDP is the only transport; the legacy `tcp`/`wss`
+/// variants were removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
-    Tcp,
     #[default]
-    #[serde(alias = "ws")]
-    Wss,
-    /// WebRTC Direct data plane, selected automatically by `upn://v2` profiles.
     Webrtc,
 }
 
 impl TransportMode {
-    /// Wire name used by the Go core (`tcp`, `wss`, `webrtc`).
+    /// Wire name used by the Go core.
     pub fn as_str(self) -> &'static str {
         match self {
-            TransportMode::Tcp => "tcp",
-            TransportMode::Wss => "wss",
             TransportMode::Webrtc => "webrtc",
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct ClientCredentials {
-    pub client_id: String,
-    pub public_key: String,
-    pub auth_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,66 +85,6 @@ pub struct DnsState {
     pub effective: DnsConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ProfileMetadata {
-    pub fingerprint_sha256: String,
-    pub issuer: String,
-    pub notes: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct RoutingPolicy {
-    pub full_tunnel: bool,
-    pub include_cidrs: Vec<String>,
-    pub exclude_cidrs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct VpnAddresses {
-    pub ipv4_cidr: String,
-    pub ipv6_cidr: String,
-}
-
-/// Field order matches Go's `config.CanonicalProfile` exactly for deterministic
-/// cross-language canonical JSON serialization and SHA-256 fingerprint calculation.
-#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
-pub struct CanonicalProfile {
-    #[zeroize(skip)]
-    pub allowed_transports: Vec<String>,
-    pub client_credentials: ClientCredentials,
-    #[zeroize(skip)]
-    pub dns_defaults: DnsConfig,
-    #[zeroize(skip)]
-    pub exit_node_allowed: bool,
-    #[zeroize(skip)]
-    pub expires_at: i64,
-    #[zeroize(skip)]
-    pub issued_at: i64,
-    #[zeroize(skip)]
-    pub metadata: ProfileMetadata,
-    #[zeroize(skip)]
-    pub mtu: u16,
-    #[zeroize(skip)]
-    pub peer_identity: String,
-    #[zeroize(skip)]
-    pub profile_id: String,
-    #[zeroize(skip)]
-    pub profile_name: String,
-    #[zeroize(skip)]
-    pub protocol_version: u32,
-    #[zeroize(skip)]
-    pub relay_endpoints: Vec<String>,
-    #[zeroize(skip)]
-    pub routing_policy: RoutingPolicy,
-    #[zeroize(skip)]
-    pub server_endpoints: Vec<String>,
-    #[zeroize(skip)]
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub server_pin: String,
-    #[zeroize(skip)]
-    pub vpn_addresses: VpnAddresses,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileSummary {
     pub profile_id: String,
@@ -170,7 +98,7 @@ pub struct ProfileSummary {
     pub expires_at: i64,
     pub last_connected_at: i64,
     pub active: bool,
-    /// 1 for legacy `upn://v1` profiles, 2 for WebRTC `upn://v2` profiles.
+    /// Always 2 since M8: `upn://v2` (WebRTC) is the only profile format.
     #[serde(default)]
     pub profile_format: u32,
     /// Pinned server DTLS certificate fingerprint of a v2 profile.
@@ -183,10 +111,6 @@ impl ProfileSummary {
     pub fn is_webrtc(&self) -> bool {
         self.profile_format >= 2 || !self.dtls_fingerprint.is_empty()
     }
-}
-
-fn default_dpi_vector() -> String {
-    "auto".to_string()
 }
 
 fn default_split_mode() -> String {
@@ -204,8 +128,6 @@ pub struct StatusSnapshot {
     pub mode: ConnectionMode,
     #[serde(default)]
     pub transport: TransportMode,
-    #[serde(default = "default_dpi_vector")]
-    pub dpi_vector: String,
     #[serde(default = "default_split_mode")]
     pub split_mode: String,
     #[serde(default)]
@@ -221,6 +143,11 @@ pub struct StatusSnapshot {
     /// Remote endpoint of the active session, e.g. "203.0.113.5:3478".
     #[serde(default)]
     pub endpoint: String,
+    /// Set when TUN mode (the default) could not activate its adapter and the
+    /// session came up in System Proxy mode instead; empty otherwise. `mode`
+    /// already reports `system_proxy` in that case.
+    #[serde(default)]
+    pub fallback_reason: String,
 }
 
 /// Client-side per-hop counters of the active WebRTC session, mirroring
@@ -323,7 +250,6 @@ mod tests {
             "active_profile_id": "prof-1",
             "mode": "tun",
             "transport": "webrtc",
-            "dpi_vector": "auto",
             "split_mode": "all",
             "active_transport": "webrtc_tun",
             "exit_node": "",
@@ -344,23 +270,34 @@ mod tests {
     }
 
     #[test]
-    fn legacy_status_without_new_fields_still_decodes() {
+    fn tun_fallback_status_reports_system_proxy_and_reason() {
         let raw = r#"{
-            "state": "Connected",
+            "state": "DataPlaneOperational",
             "active_profile_id": "p",
             "mode": "system_proxy",
-            "transport": "wss",
-            "active_transport": "wss",
+            "transport": "webrtc",
+            "active_transport": "webrtc_system_proxy",
             "exit_node": "",
             "session_started_at": 0,
             "local_proxy_addr": "127.0.0.1:1080",
-            "last_error": ""
+            "last_error": "",
+            "fallback_reason": "tun_unavailable: wintun.dll not found"
         }"#;
-        let s: StatusSnapshot = serde_json::from_str(raw).expect("legacy status");
+        let s: StatusSnapshot = serde_json::from_str(raw).expect("fallback status");
+        assert_eq!(s.mode, ConnectionMode::SystemProxy);
         assert!(s.state.is_operational());
+        assert!(s.fallback_reason.starts_with("tun_unavailable"));
         assert!(!s.session_verified);
         assert!(s.endpoint.is_empty());
         assert!(s.stage.is_empty());
+        // Without the field (normal TUN session) it decodes as empty.
+        let ok: StatusSnapshot = serde_json::from_str(
+            r#"{"state":"Disconnected","active_profile_id":"","mode":"tun","transport":"webrtc",
+                "active_transport":"","exit_node":"","session_started_at":0,
+                "local_proxy_addr":"","last_error":""}"#,
+        )
+        .expect("status without fallback_reason");
+        assert!(ok.fallback_reason.is_empty());
     }
 
     #[test]
@@ -390,16 +327,12 @@ mod tests {
             serde_json::to_string(&TransportMode::Webrtc).unwrap(),
             "\"webrtc\""
         );
-        assert_eq!(
-            serde_json::to_string(&TransportMode::Wss).unwrap(),
-            "\"wss\""
-        );
-        assert_eq!(
-            serde_json::to_string(&TransportMode::Tcp).unwrap(),
-            "\"tcp\""
-        );
-        let ws: TransportMode = serde_json::from_str("\"ws\"").unwrap();
-        assert_eq!(ws, TransportMode::Wss);
+        let t: TransportMode = serde_json::from_str("\"webrtc\"").unwrap();
+        assert_eq!(t, TransportMode::Webrtc);
+        assert_eq!(t.as_str(), "webrtc");
+        // Legacy transport names are no longer accepted.
+        assert!(serde_json::from_str::<TransportMode>("\"wss\"").is_err());
+        assert!(serde_json::from_str::<TransportMode>("\"tcp\"").is_err());
     }
 
     #[test]
@@ -423,15 +356,6 @@ mod tests {
         assert!(p.is_webrtc());
         assert_eq!(p.profile_format, 2);
         assert_eq!(p.dtls_fingerprint, "sha-256:AA:BB");
-
-        let v1 = r#"{"profile_id":"p1","profile_name":"v1","server_endpoints":["h:443"],
-            "peer_identity":"x","allowed_transports":["wss"],"exit_node_allowed":false,
-            "fingerprint_sha256":"f","issued_at":0,"expires_at":0,"last_connected_at":0,
-            "active":false}"#;
-        let p1: ProfileSummary = serde_json::from_str(v1).expect("v1 profile summary");
-        assert!(!p1.is_webrtc());
-        assert_eq!(p1.profile_format, 0);
-        assert!(p1.dtls_fingerprint.is_empty());
     }
 
     #[test]

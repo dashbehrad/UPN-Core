@@ -23,15 +23,11 @@ import android.system.OsConstants;
 import android.system.StructPollfd;
 import android.util.Log;
 
-import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.EOFException;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
-import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -39,16 +35,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.Proxy;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
-import java.security.cert.CertificateException;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -57,11 +46,6 @@ import java.util.Locale;
 import java.util.Random;
 import java.util.regex.Pattern;
 
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 public class UpnVpnService extends VpnService {
     private static final String TAG = "UpnVpnService";
@@ -116,7 +100,6 @@ public class UpnVpnService extends VpnService {
     private static final int DATA_PATH_FAST_ATTEMPTS = 3;
 
     private final Object lock = new Object();
-    private final Object writeLock = new Object();
     private volatile boolean active = false;
     private volatile boolean stopping = false;
     private volatile long generation = 0;
@@ -128,15 +111,11 @@ public class UpnVpnService extends VpnService {
     private volatile int activeMtu = DEFAULT_MTU;
     private volatile String activeServerDns = FALLBACK_DNS;
     private volatile String activeProfileId = "";
-    private volatile OutputStream tunnelOut;
-    private volatile String dpiVector = DpiOob.AUTO;
     private volatile boolean firstTxLogged = false;
     private volatile boolean firstRxLogged = false;
     private volatile boolean ipv6FastFailLogged = false;
     private volatile boolean noTrafficGuardDone = false;
     private final Random dnsRandom = new Random();
-    private Socket socket;
-    private volatile Socket tlsSocket;
     private volatile Thread publicIpThread;
     private ParcelFileDescriptor tunPfd;
 
@@ -154,16 +133,6 @@ public class UpnVpnService extends VpnService {
     private volatile long rttMs = -1;
     private volatile long webrtcReconnects = 0;
     private volatile ConnectivityManager.NetworkCallback networkCallback;
-
-    private static final class Endpoint {
-        final String host;
-        final int port;
-
-        Endpoint(String host, int port) {
-            this.host = host;
-            this.port = port;
-        }
-    }
 
     @Override
     public void onCreate() {
@@ -236,9 +205,7 @@ public class UpnVpnService extends VpnService {
             generation++;
         }
 
-        final String selectedTransport = new TransportPrefs(this).get();
-        final boolean v2 = profile.isV2();
-        ipv4Only = v2;
+        ipv4Only = true;
         webrtcEstablished = false;
         webrtcLocalIp = "";
         webrtcIfaceName = "";
@@ -246,8 +213,6 @@ public class UpnVpnService extends VpnService {
         webrtcIfaceMtu = 0;
         rttMs = -1;
         webrtcReconnects = 0;
-        // Both transports now use TLS; urgent-byte DPI splitting must not alter TLS record framing.
-        dpiVector = DpiOob.OFF;
         firstTxLogged = false;
         firstRxLogged = false;
         ipv6FastFailLogged = false;
@@ -262,7 +227,7 @@ public class UpnVpnService extends VpnService {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
             s.stage = "";
-            s.transport = v2 ? TRANSPORT_WEBRTC : selectedTransport;
+            s.transport = TRANSPORT_WEBRTC;
             s.profileName = profile.name;
             s.vpnIp = "";
             s.publicIp = "";
@@ -299,368 +264,17 @@ public class UpnVpnService extends VpnService {
         thread.start();
     }
 
-    private Socket wrapTls(Socket raw, String host, int port, String pin) throws IOException {
-        if (pin == null || pin.trim().isEmpty()) {
-            throw new IOException("This profile has no server key pin. Re-export the profile from the server with `upn server add-client`.");
-        }
-        final byte[] expectedPin;
-        try {
-            expectedPin = android.util.Base64.decode(pin.trim(), android.util.Base64.DEFAULT);
-        } catch (IllegalArgumentException e) {
-            throw new IOException("This profile has an invalid server key pin. Re-export the profile from the server with `upn server add-client`.", e);
-        }
-        if (expectedPin.length != 32) {
-            throw new IOException("This profile has an invalid server key pin. Re-export the profile from the server with `upn server add-client`.");
-        }
-        try {
-            SSLContext ctx = SSLContext.getInstance("TLS");
-            ctx.init(null, new TrustManager[]{new X509TrustManager() {
-                @Override
-                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-                    throw new CertificateException("Client authentication is not used by the UPN server.");
-                }
-
-                @Override
-                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-                    if (chain == null || chain.length == 0 || chain[0] == null) {
-                        throw new CertificateException("Server presented no certificate.");
-                    }
-                    for (X509Certificate certificate : chain) {
-                        if (certificate == null) {
-                            throw new CertificateException("Server presented an invalid certificate chain.");
-                        }
-                        certificate.checkValidity();
-                    }
-                    X509Certificate leaf = chain[0];
-                    final byte[] actualPin;
-                    try {
-                        actualPin = MessageDigest.getInstance("SHA-256").digest(leaf.getPublicKey().getEncoded());
-                    } catch (GeneralSecurityException e) {
-                        throw new CertificateException("Could not calculate the server key pin.", e);
-                    }
-                    if (!MessageDigest.isEqual(expectedPin, actualPin)) {
-                        throw new CertificateException("Server key pin mismatch — possible man-in-the-middle or the server was reinstalled.");
-                    }
-                }
-
-                @Override
-                public X509Certificate[] getAcceptedIssuers() {
-                    return new X509Certificate[0];
-                }
-            }}, new SecureRandom());
-            SSLSocket ssl = (SSLSocket) ctx.getSocketFactory().createSocket(raw, host, port, true);
-            ssl.setUseClientMode(true);
-            try {
-                SSLParameters params = ssl.getSSLParameters();
-                // The server uses a self-signed certificate and may be pinned to an IP; identity comes from the pin, not the hostname.
-                params.setEndpointIdentificationAlgorithm(null);
-                ssl.setSSLParameters(params);
-            } catch (Exception ignored) {
-            }
-            ssl.setSoTimeout(10000);
-            ssl.startHandshake();
-            return ssl;
-        } catch (GeneralSecurityException e) {
-            throw new IOException("TLS handshake failed: " + e.getMessage(), e);
-        }
-    }
-
-    private List<String> endpointCandidates(Profile profile, boolean preferTls443) {
-        List<String> out = new ArrayList<>();
-        if (profile.endpoints != null && !profile.endpoints.trim().isEmpty()) {
-            for (String part : profile.endpoints.split(",")) {
-                String ep = part.trim();
-                if (!ep.isEmpty() && !out.contains(ep)) {
-                    out.add(ep);
-                }
-            }
-        }
-        String primary = profile.endpoint == null ? "" : profile.endpoint.trim();
-        if (!primary.isEmpty() && !out.contains(primary)) {
-            out.add(0, primary);
-        }
-        if (preferTls443 && out.size() > 1) {
-            List<String> preferred = new ArrayList<>();
-            List<String> rest = new ArrayList<>();
-            for (String ep : out) {
-                if (ep.endsWith(":443")) {
-                    preferred.add(ep);
-                } else {
-                    rest.add(ep);
-                }
-            }
-            preferred.addAll(rest);
-            return preferred;
-        }
-        return out;
-    }
-
     private void runConnect(Profile profile) {
-        if (profile.isV2()) {
-            // upn://v2 profiles use the WebRTC (gomobile) core; the legacy
-            // TCP/WSS path below stays untouched for upn://v1 profiles.
-            runConnectWebrtc(profile);
+        if (!profile.isV2()) {
+            // Only signed upn://v2 (WebRTC) profiles exist since M8. A stored
+            // upn://v1 profile is refused with the reissue instructions.
+            failTunnel("This is an old upn://v1 profile, which is no longer supported. "
+                    + "Reissue a upn://v2 profile from the server (run `upnd -add-client <name>` on the server) and import it again.");
             return;
         }
-        String configured = new TransportPrefs(this).get();
-        final String selectedTransport = TransportPrefs.TCP.equals(configured) ? TransportPrefs.TCP : TransportPrefs.WSS;
-        boolean wssMode = TransportPrefs.WSS.equals(selectedTransport);
-        TunnelState.update(s -> s.transport = selectedTransport);
-        long startNs = System.nanoTime();
-        Socket sock = null;
-        Socket tlsSock = null;
-        InputStream netIn = null;
-        OutputStream netOut = null;
-        ParcelFileDescriptor pfd = null;
-        try {
-            List<String> candidates = endpointCandidates(profile, wssMode);
-            if (candidates.isEmpty()) {
-                throw new IOException("No server endpoint configured.");
-            }
-            boolean useTokenDefault = profile.hasAuthToken();
-            String reply = null;
-            int rttMs = 1;
-            IOException lastError = null;
-            for (String candidate : candidates) {
-                Endpoint endpoint;
-                try {
-                    endpoint = parseEndpoint(candidate);
-                } catch (Exception e) {
-                    lastError = new IOException("Invalid server endpoint " + candidate + ": " + e.getMessage());
-                    continue;
-                }
-                InetSocketAddress address = new InetSocketAddress(endpoint.host, endpoint.port);
-                if (address.isUnresolved()) {
-                    lastError = new UnknownHostException("Cannot resolve server host " + endpoint.host);
-                    continue;
-                }
-                boolean useToken = useTokenDefault;
-                reply = null;
-                for (int attempt = 0; attempt < 1; attempt++) {
-                    sock = new Socket();
-                    tlsSock = null;
-                    synchronized (lock) {
-                        if (stopping || !active) {
-                            throw new IOException("Connection cancelled.");
-                        }
-                        socket = sock;
-                    }
-                    try {
-                        sock.setTcpNoDelay(true);
-                        sock.setKeepAlive(true);
-                        try {
-                            sock.setSendBufferSize(96 * 1024);
-                            sock.setReceiveBufferSize(256 * 1024);
-                        } catch (Exception ignored) {
-                        }
-                        boolean protectedBefore = protectSocket(sock);
-                        sock.connect(address, 10000);
-                        // Always protect after connect as well: on some Android
-                        // builds protecting an unconnected socket is a no-op.
-                        boolean protectedOk = protectSocket(sock) || protectedBefore;
-                        if (!protectedOk) {
-                            throw new IOException("Could not protect the tunnel socket from the VPN.");
-                        }
-                        if (attempt == 0) {
-                            rttMs = (int) Math.max(1, (System.nanoTime() - startNs) / 1_000_000L);
-                        }
-                        sock.setSoTimeout(10000);
-                        tlsSock = wrapTls(sock, endpoint.host, endpoint.port, profile.serverPin);
-                        tlsSocket = tlsSock;
-                        tlsSock.setSoTimeout(10000);
-                        if (wssMode) {
-                            WebSocketStream ws = WebSocketStream.connect(tlsSock, endpoint.host, endpoint.port, "/upn");
-                            netIn = ws.getInputStream();
-                            netOut = ws.getOutputStream();
-                        } else {
-                            // Direct UPN2 transport also runs over the authenticated TLS stream, never plaintext TCP.
-                            netIn = tlsSock.getInputStream();
-                            netOut = tlsSock.getOutputStream();
-                        }
-
-                        StringBuilder header = new StringBuilder("UPN2 ")
-                                .append(profile.peerId.trim())
-                                .append(' ')
-                                .append(profile.clientId.trim());
-                        if (useToken) {
-                            header.append(' ').append(profile.authToken.trim());
-                        }
-                        header.append('\n');
-                        netOut.write(header.toString().getBytes(StandardCharsets.UTF_8));
-                        netOut.flush();
-
-                        reply = readLine(netIn, 256);
-                        if (reply == null) {
-                            throw new IOException("Server closed the connection during the handshake.");
-                        }
-                    } catch (IOException e) {
-                        if (stopping || !active) {
-                            throw e;
-                        }
-                        Log.w(TAG, "Connect attempt failed for " + candidate + ": " + safeMessage(e));
-                        lastError = e;
-                        closeQuietly(tlsSock);
-                        tlsSock = null;
-                        tlsSocket = null;
-                        synchronized (lock) {
-                            if (socket == sock) {
-                                socket = null;
-                            }
-                        }
-                        closeQuietly(sock);
-                        sock = null;
-                        netIn = null;
-                        netOut = null;
-                        reply = null;
-                        break;
-                    }
-                    break;
-                }
-                if (reply != null && sock != null && netIn != null && netOut != null) {
-                    break;
-                }
-                closeQuietly(tlsSock);
-                tlsSock = null;
-                tlsSocket = null;
-                synchronized (lock) {
-                    if (socket == sock) {
-                        socket = null;
-                    }
-                }
-                closeQuietly(sock);
-                sock = null;
-                netIn = null;
-                netOut = null;
-            }
-            if (reply == null || sock == null || netIn == null || netOut == null) {
-                if (lastError != null && lastError.getMessage() != null) {
-                    throw new IOException(lastError.getMessage());
-                }
-                throw new IOException("Server closed the connection during the handshake.");
-            }
-            if (!reply.startsWith("OK ")) {
-                String code = reply.startsWith("ERR ") ? reply.substring(4).trim() : reply.trim();
-                throw new IOException(describeServerError(code));
-            }
-            String[] parts = reply.split("\\s+");
-            if (parts.length < 2) {
-                throw new IOException("Malformed handshake reply from the server.");
-            }
-            String vpnIp = parts[1];
-            int mtu = DEFAULT_MTU;
-            if (parts.length >= 3) {
-                try {
-                    mtu = Integer.parseInt(parts[2]);
-                } catch (NumberFormatException ignored) {
-                }
-            }
-            if (mtu < 1280 || mtu > 1500) {
-                mtu = FALLBACK_MTU;
-            }
-            String serverDns = FALLBACK_DNS;
-            if (parts.length >= 4 && DnsConfig.isValidIpv4(parts[3])) {
-                serverDns = parts[3];
-            } else if (DnsConfig.isValidIpv4(profile.dnsPrimaryV4)) {
-                serverDns = profile.dnsPrimaryV4;
-            }
-            if (tlsSock != null) {
-                tlsSock.setSoTimeout(0);
-            } else {
-                sock.setSoTimeout(0);
-            }
-
-            DnsPrefs dnsPrefs = new DnsPrefs(this);
-            final DnsConfig.Effective effective;
-            try {
-                effective = DnsConfig.resolveEffective(
-                        dnsPrefs.getAppConfig(),
-                        dnsPrefs.getProfileOverride(profile.id),
-                        serverDns,
-                        FALLBACK_DNS);
-            } catch (IllegalArgumentException e) {
-                throw new IOException(e.getMessage());
-            }
-            if (effective.interfaceServers.isEmpty()) {
-                throw new IOException("No IPv4 DNS server is available for the VPN interface.");
-            }
-
-            pfd = establishInterface(vpnIp, mtu, effective.interfaceServers);
-            if (pfd == null) {
-                throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
-            }
-            Log.i(TAG, "Handshake OK: ip=" + vpnIp + " mtu=" + mtu + " dns=" + effective.serversDisplay()
-                    + " transport=" + selectedTransport + " endpoint=" + sock.getInetAddress().getHostAddress()
-                    + ":" + sock.getPort() + " dpi=" + dpiVector);
-            final long gen = generation;
-            long myIfaceGen;
-            synchronized (lock) {
-                if (stopping || !active) {
-                    throw new IOException("Connection cancelled.");
-                }
-                tunPfd = pfd;
-                currentTunFd = pfd.getFileDescriptor();
-                ifaceGen++;
-                myIfaceGen = ifaceGen;
-            }
-            activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
-            activeDnsSource = effective.source;
-            activeVpnIp = vpnIp;
-            activeMtu = mtu;
-            activeServerDns = serverDns;
-            activeProfileId = profile.id;
-
-            final int finalMtu = mtu;
-            final int finalRttMs = rttMs;
-            final String activeDns = effective.serversDisplay();
-            final String activeSource = effective.source;
-            final long connectedAt = System.currentTimeMillis();
-            TunnelState.update(s -> {
-                s.status = TunnelState.Status.CONNECTED;
-                s.message = "Handshake OK — verifying data path…";
-                s.profileName = profile.name;
-                s.vpnIp = vpnIp;
-                s.publicIp = "";
-                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
-                s.mtu = finalMtu;
-                s.dns = activeDns;
-                s.dnsSource = activeSource;
-                s.dnsError = "";
-                s.rttMs = finalRttMs;
-                s.rxBytes = 0;
-                s.txBytes = 0;
-                s.tunPacketsRead = 0;
-                s.socketBytesWritten = 0;
-                s.socketBytesRead = 0;
-                s.tunPacketsWritten = 0;
-                s.rxSpeed = 0;
-                s.txSpeed = 0;
-                s.connectedAt = connectedAt;
-            });
-            updateNotification(profile.name + " • " + vpnIp);
-            startIoThreads(netIn, netOut, mtu, gen, myIfaceGen);
-        } catch (Throwable t) {
-            closeQuietly(pfd);
-            closeQuietly(tlsSock);
-            tlsSocket = null;
-            synchronized (lock) {
-                if (socket == sock) {
-                    socket = null;
-                }
-            }
-            closeQuietly(sock);
-            if (!stopping) {
-                if (t instanceof Exception) {
-                    failTunnel(friendlyError((Exception) t));
-                } else {
-                    Log.e(TAG, "connect failed with " + t, t);
-                    failTunnel("Connection failed: " + t);
-                }
-            }
-        }
+        runConnectWebrtc(profile);
     }
 
-    // ------------------------------------------------------------------
-    // WebRTC (upn://v2) data path
     // ------------------------------------------------------------------
 
     /** IPv4 address, interface name/index and MTU of the physical network under the VPN. */
@@ -1310,70 +924,6 @@ public class UpnVpnService extends VpnService {
         return list;
     }
 
-    private void startIoThreads(final InputStream netIn, final OutputStream netOut, int mtu, final long gen, final long myIfaceGen) {
-        tunnelOut = netOut;
-        startTunReader(gen, myIfaceGen);
-
-        Thread netRx = new Thread(() -> {
-            try {
-                DataInputStream din = new DataInputStream(new BufferedInputStream(netIn, 65536));
-                while (!stopping && gen == generation) {
-                    int len;
-                    try {
-                        len = din.readUnsignedShort();
-                    } catch (EOFException eof) {
-                        break;
-                    }
-                    socketBytesRead += 2;
-                    if (len < 20) {
-                        throw new IOException("server sent an invalid packet frame");
-                    }
-                    byte[] packet = new byte[len];
-                    din.readFully(packet);
-                    socketBytesRead += len;
-                    if (((packet[0] >> 4) & 0x0f) != 4) {
-                        continue;
-                    }
-                    FileDescriptor fd = currentTunFd;
-                    if (fd == null) {
-                        continue;
-                    }
-                    try {
-                        writeTunPacket(fd, packet);
-                    } catch (ErrnoException e) {
-                        // The interface may be replaced during a live DNS update.
-                        if (e.errno == OsConstants.EBADF || e.errno == OsConstants.ENODEV || e.errno == OsConstants.EINVAL) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    tunPacketsWritten++;
-                    if (!firstRxLogged) {
-                        firstRxLogged = true;
-                        Log.i(TAG, "First packet received from server (" + len + " bytes)");
-                    }
-                    rxBytesAdd(len);
-                }
-                if (!stopping && gen == generation) {
-                    failTunnel("The server closed the tunnel connection.");
-                }
-            } catch (ErrnoException | IOException e) {
-                if (!stopping && gen == generation) {
-                    failTunnel("Tunnel connection lost while receiving: " + safeMessage(e));
-                }
-            } catch (Throwable t) {
-                if (!stopping && gen == generation) {
-                    Log.e(TAG, "net reader crashed", t);
-                    failTunnel("Tunnel receive loop failed: " + t);
-                }
-            }
-        }, "upn-net-rx");
-
-        netRx.start();
-        startSampler(gen);
-        startPublicIpLookup(gen);
-    }
-
     private void startSampler(final long gen) {
         Thread sampler = new Thread(() -> {
             try {
@@ -1388,10 +938,8 @@ public class UpnVpnService extends VpnService {
                 if (stopping || gen != generation) {
                     return;
                 }
-                if (ipv4Only) {
-                    // WebRTC: socket counters come from the Go core's session stats.
-                    refreshWebrtcCounters();
-                }
+                // WebRTC: socket counters come from the Go core's session stats.
+                refreshWebrtcCounters();
                 final long rx = rxBytes;
                 final long tx = txBytes;
                 final long packetsRead = tunPacketsRead;
@@ -1411,11 +959,8 @@ public class UpnVpnService extends VpnService {
                         && System.currentTimeMillis() - snap.connectedAt > 10_000L) {
                     noTrafficGuardDone = true;
                     Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; failing tunnel");
-                    failTunnel(ipv4Only
-                            ? "Connected, but the server is not returning any traffic through the WebRTC tunnel. "
-                            + "Reconnect; if it persists the server may be dropping tun packets."
-                            : "Connected, but the server is not returning any traffic. "
-                            + "Update the server daemon (upnd) to the latest release and restart upn-server, then reconnect.");
+                    failTunnel("Connected, but the server is not returning any traffic through the WebRTC tunnel. "
+                            + "Reconnect; if it persists the server may be dropping tun packets.");
                     return;
                 }
                 TunnelState.update(s -> {
@@ -1430,9 +975,7 @@ public class UpnVpnService extends VpnService {
                     s.tunPacketsWritten = packetsWritten;
                     s.rxSpeed = rxSpeed;
                     s.txSpeed = txSpeed;
-                    if (ipv4Only) {
-                        s.rttMs = rttMs;
-                    }
+                    s.rttMs = rttMs;
                 });
                 if (System.currentTimeMillis() / 1000L % 5L == 0L) {
                     Log.i("upn-stats", "tun_packets_read=" + packetsRead
@@ -1457,7 +1000,7 @@ public class UpnVpnService extends VpnService {
      * "data path not verified" even when the tunnel worked.
      */
     private void startPublicIpLookup(final long gen) {
-        final String prefix = ipv4Only ? "Connected" : "Handshake OK";
+        final String prefix = "Connected";
         Thread worker = new Thread(() -> {
             try {
                 // Let netd bind the freshly established VPN network to this UID
@@ -1567,132 +1110,9 @@ public class UpnVpnService extends VpnService {
     }
 
 
-    /** Starts a reader for the given interface generation and packet tunnel generation. */
+    /** Starts the TUN reader for the given interface and tunnel generations. */
     private void startTunReader(final long tunnelGen, final long myIfaceGen) {
-        if (ipv4Only) {
-            startWebrtcTunReader(tunnelGen, myIfaceGen);
-            return;
-        }
-        final FileDescriptor tunFd = currentTunFd;
-        if (tunFd == null) {
-            return;
-        }
-        Thread tunRx = new Thread(() -> {
-            try {
-            byte[] buf = new byte[32768];
-            byte[] frame = new byte[32768 + 2];
-            StructPollfd[] pollFds = new StructPollfd[]{new StructPollfd()};
-            pollFds[0].fd = tunFd;
-            pollFds[0].events = (short) OsConstants.POLLIN;
-                while (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
-                    pollFds[0].revents = 0;
-                    int ready;
-                    try {
-                        ready = Os.poll(pollFds, 500);
-                    } catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EINTR) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    if (ready <= 0) {
-                        continue;
-                    }
-                    short revents = pollFds[0].revents;
-                    if ((revents & OsConstants.POLLIN) == 0) {
-                        if ((revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) {
-                            break;
-                        }
-                        continue;
-                    }
-                    int n;
-                    try {
-                        n = Os.read(tunFd, buf, 0, buf.length);
-                    } catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) {
-                            continue;
-                        }
-                        throw e;
-                    }
-                    if (n > 0) {
-                        tunPacketsRead++;
-                    }
-                    int ipVersion = (buf[0] >> 4) & 0x0f;
-                    if (ipVersion == 6) {
-                        // IPv6 is black-holed for leak protection, but rejecting
-                        // it silently makes apps hang on AAAA addresses. Send
-                        // ICMPv6 unreachable so they fall back to IPv4 at once.
-                        sendIcmpv6Unreachable(tunFd, buf, n);
-                        continue;
-                    }
-                    if (n < 20 || ipVersion != 4) {
-                        continue;
-                    }
-                    OutputStream out = tunnelOut;
-                    if (out == null) {
-                        continue;
-                    }
-                    frame[0] = (byte) ((n >> 8) & 0xff);
-                    frame[1] = (byte) (n & 0xff);
-                    System.arraycopy(buf, 0, frame, 2, n);
-                    DpiOob.Plan dpiPlan = DpiOob.plan(buf, n, dpiVector);
-                    Socket tunnelSocket = socket;
-                    boolean dpiWritten = false;
-                    if (dpiPlan.cuts.length > 0 && tunnelSocket != null) {
-                        synchronized (writeLock) {
-                            int total = n + 2;
-                            int prev = 0;
-                            boolean wrote = false;
-                            for (int i = 0; i < dpiPlan.cuts.length; i++) {
-                                int pos = dpiPlan.cuts[i] + 2;
-                                if (pos <= prev || pos >= total) {
-                                    continue;
-                                }
-                                out.write(frame, prev, pos - prev);
-                                prev = pos;
-                                wrote = true;
-                                if (i < dpiPlan.oob.length && dpiPlan.oob[i]) {
-                                    try {
-                                        tunnelSocket.sendUrgentData(0x41 + ((i + n) % 26));
-                                    } catch (IOException ignored) {
-                                    }
-                                }
-                            }
-                            if (wrote) {
-                                out.write(frame, prev, total - prev);
-                                out.flush();
-                                dpiWritten = true;
-                            }
-                        }
-                    }
-                    if (!dpiWritten) {
-                        synchronized (writeLock) {
-                            out.write(frame, 0, n + 2);
-                            out.flush();
-                        }
-                    }
-                    socketBytesWritten += n + 2;
-                    if (!firstTxLogged) {
-                        firstTxLogged = true;
-                        Log.i(TAG, "First IPv4 packet sent through tunnel (" + n + " bytes)");
-                    }
-                    txBytesAdd(n);
-                }
-                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
-                    failTunnel("The VPN interface closed unexpectedly.");
-                }
-            } catch (ErrnoException | IOException e) {
-                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
-                    failTunnel("Tunnel connection lost while sending: " + safeMessage(e));
-                }
-            } catch (Throwable t) {
-                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
-                    Log.e(TAG, "tun reader crashed", t);
-                    failTunnel("Tunnel send loop failed: " + t);
-                }
-            }
-        }, "upn-tun-rx");
-        tunRx.start();
+        startWebrtcTunReader(tunnelGen, myIfaceGen);
     }
 
     /**
@@ -2014,92 +1434,6 @@ public class UpnVpnService extends VpnService {
         return q;
     }
 
-    private final Object icmpv6Lock = new Object();
-    private long lastIcmpv6Ns = 0L;
-    private volatile long icmpv6Dropped = 0L;
-
-    /**
-     * Rejects an IPv6 packet captured by the black-hole route with an ICMPv6
-     * Destination Unreachable (no route) so the kernel fails the connection
-     * immediately and apps fall back to IPv4 instead of waiting for timeouts.
-     */
-    private void sendIcmpv6Unreachable(FileDescriptor fd, byte[] orig, int len) {
-        if (fd == null || len < 40 || ((orig[0] >> 4) & 0x0f) != 6) {
-            return;
-        }
-        byte srcFirst = orig[8];
-        boolean srcIsZero = true;
-        for (int i = 8; i < 24; i++) {
-            if (orig[i] != 0) {
-                srcIsZero = false;
-                break;
-            }
-        }
-        if (srcIsZero || (srcFirst & 0xff) == 0xff) {
-            return;
-        }
-        synchronized (icmpv6Lock) {
-            long now = System.nanoTime();
-            if (now - lastIcmpv6Ns < 5_000_000L) {
-                icmpv6Dropped++;
-                return;
-            }
-            lastIcmpv6Ns = now;
-        }
-        int embedded = Math.min(len, 1232);
-        int icmpLen = 8 + embedded;
-        byte[] pkt = new byte[40 + icmpLen];
-        pkt[0] = 0x60;
-        pkt[4] = (byte) ((icmpLen >> 8) & 0xff);
-        pkt[5] = (byte) (icmpLen & 0xff);
-        pkt[6] = 58; // ICMPv6
-        pkt[7] = 64;
-        System.arraycopy(IPV6_SINK_BYTES, 0, pkt, 8, 16);
-        System.arraycopy(orig, 8, pkt, 24, 16);
-        int icmp = 40;
-        pkt[icmp] = 1; // Destination Unreachable
-        pkt[icmp + 1] = 0; // No route to destination
-        System.arraycopy(orig, 0, pkt, icmp + 8, embedded);
-        int sum = 0;
-        sum = checksumAdd(sum, pkt, 8, 16);
-        sum = checksumAdd(sum, pkt, 24, 16);
-        sum += (icmpLen >>> 16) & 0xffff;
-        sum += icmpLen & 0xffff;
-        sum += 58;
-        sum = checksumAdd(sum, pkt, icmp, icmpLen);
-        int check = (~checksumFold(sum)) & 0xffff;
-        pkt[icmp + 2] = (byte) ((check >> 8) & 0xff);
-        pkt[icmp + 3] = (byte) (check & 0xff);
-        try {
-            writeTunPacket(fd, pkt);
-            if (!ipv6FastFailLogged) {
-                ipv6FastFailLogged = true;
-                Log.i(TAG, "IPv6 traffic rejected with ICMPv6 unreachable for fast IPv4 fallback");
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private static int checksumAdd(int sum, byte[] buf, int off, int len) {
-        int i = off;
-        int end = off + len;
-        while (i + 1 < end) {
-            sum += ((buf[i] & 0xff) << 8) | (buf[i + 1] & 0xff);
-            i += 2;
-        }
-        if (i < end) {
-            sum += (buf[i] & 0xff) << 8;
-        }
-        return sum;
-    }
-
-    private static int checksumFold(int sum) {
-        while ((sum >> 16) != 0) {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        return sum;
-    }
-
     private static void writeTunPacket(FileDescriptor fd, byte[] packet) throws ErrnoException, InterruptedIOException {
         long deadline = System.currentTimeMillis() + 1000L;
         while (true) {
@@ -2258,21 +1592,13 @@ public class UpnVpnService extends VpnService {
             }
         }
         ParcelFileDescriptor pfd;
-        Socket sock;
         synchronized (lock) {
             pfd = tunPfd;
             tunPfd = null;
             currentTunFd = null;
-            tunnelOut = null;
             ifaceGen++;
-            sock = socket;
-            socket = null;
         }
         closeQuietly(pfd);
-        Socket tls = tlsSocket;
-        tlsSocket = null;
-        closeQuietly(tls);
-        closeQuietly(sock);
     }
 
     /**
@@ -2349,115 +1675,6 @@ public class UpnVpnService extends VpnService {
                 Log.e(TAG, "super.onDestroy failed", t);
             }
         }
-    }
-
-    private Endpoint parseEndpoint(String raw) throws IOException {
-        String value = raw == null ? "" : raw.trim();
-        if (value.isEmpty()) {
-            throw new IOException("Server endpoint is empty. Add a profile with host:port.");
-        }
-        String host;
-        String portPart;
-        if (value.startsWith("[")) {
-            int end = value.indexOf(']');
-            if (end < 0 || end + 1 >= value.length() || value.charAt(end + 1) != ':') {
-                throw new IOException("Invalid server endpoint format. Use host:port.");
-            }
-            host = value.substring(1, end);
-            portPart = value.substring(end + 2);
-        } else {
-            int idx = value.lastIndexOf(':');
-            if (idx <= 0 || idx == value.length() - 1) {
-                throw new IOException("Invalid server endpoint format. Use host:port.");
-            }
-            host = value.substring(0, idx).trim();
-            portPart = value.substring(idx + 1).trim();
-        }
-        int port;
-        try {
-            port = Integer.parseInt(portPart);
-        } catch (NumberFormatException e) {
-            throw new IOException("Invalid server port in endpoint.");
-        }
-        if (port < 1 || port > 65535) {
-            throw new IOException("Server port is out of range.");
-        }
-        if (host.isEmpty()) {
-            throw new IOException("Server endpoint has no host.");
-        }
-        return new Endpoint(host, port);
-    }
-
-    private boolean protectSocket(Socket sock) {
-        try {
-            if (protect(sock)) {
-                return true;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "protect(Socket) failed: " + e.getMessage());
-        }
-        ParcelFileDescriptor dup = null;
-        try {
-            dup = ParcelFileDescriptor.fromSocket(sock);
-            if (dup != null && protect(dup.getFd())) {
-                return true;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "protect(int) failed: " + e.getMessage());
-        } finally {
-            if (dup != null) {
-                try {
-                    dup.close();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        return false;
-    }
-
-    private static String readLine(InputStream in, int maxLength) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        while (out.size() <= maxLength) {
-            int b = in.read();
-            if (b == -1) {
-                return out.size() == 0 ? null : out.toString("UTF-8");
-            }
-            if (b == '\n') {
-                String line = out.toString("UTF-8");
-                return line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
-            }
-            out.write(b);
-        }
-        throw new IOException("Server handshake reply is too long.");
-    }
-
-    private static String describeServerError(String code) {
-        if ("invalid_peer".equals(code)) {
-            return "Server rejected the peer ID. Check that the Peer ID matches your server.";
-        }
-        if ("unauthorized_client".equals(code)) {
-            return "Client ID is not authorized on the server. Import your configuration URI again or add it to clients.json.";
-        }
-        if ("tunnel_unavailable".equals(code) || "unsupported".equals(code)) {
-            return "Server tunnel is unavailable. Update upnd on your server (v1.0+) and restart the UPN service.";
-        }
-        if ("pool_exhausted".equals(code)) {
-            return "Server has no free VPN addresses right now. Try again later.";
-        }
-        if ("invalid_header".equals(code)) {
-            return "Server rejected the authenticated tunnel header. Legacy tokenless retry is disabled; update the server and re-export the profile.";
-        }
-        return "Server rejected the connection: " + code;
-    }
-
-    private static String friendlyError(Exception e) {
-        if (e instanceof SocketTimeoutException) {
-            return "Connection timed out. Check the server endpoint and firewall.";
-        }
-        if (e instanceof UnknownHostException) {
-            return "Cannot resolve the server host. Check the server endpoint.";
-        }
-        return safeMessage(e);
     }
 
     private static String safeMessage(Exception e) {
@@ -2537,23 +1754,4 @@ public class UpnVpnService extends VpnService {
         }
     }
 
-    private static void closeQuietly(Socket sock) {
-        if (sock != null) {
-            try {
-                sock.close();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-
-
-    private static void closeQuietly(InputStream in) {
-        if (in != null) {
-            try {
-                in.close();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
 }

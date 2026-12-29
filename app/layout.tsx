@@ -5,7 +5,7 @@ import './globals.css'
 export const metadata: Metadata = {
   title: 'UPN — Private tunnel for your own server',
   description:
-    'UPN is a self-hosted private tunnel with pin-verified TLS, WSS and TCP transports, desktop proxy clients, and an Android VPN app.',
+    'UPN is a self-hosted private tunnel with pinned WebRTC over UDP, TUN and system-proxy desktop clients, and an Android VPN app.',
 }
 
 export const viewport: Viewport = {

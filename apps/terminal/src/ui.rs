@@ -74,13 +74,16 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
             let lines = vec![
                 Line::from(format!("Server Node: {} ({})", cfg.display_name, cfg.role)),
                 Line::from(format!("Endpoint: {}", cfg.public_endpoint)),
-                Line::from(format!("Transports: {:?}", cfg.transports)),
+                Line::from("Transport: WebRTC over UDP (the only transport)"),
                 Line::from(match cfg.webrtc_port {
                     Some(port) if !cfg.webrtc_alt_ports.is_empty() => {
                         format!("WebRTC UDP: {port} (alt {:?})", cfg.webrtc_alt_ports)
                     }
                     Some(port) => format!("WebRTC UDP: {port}"),
-                    None => "WebRTC UDP: not configured (legacy v1 enrollment)".to_string(),
+                    None => {
+                        "WebRTC UDP: not configured (set webrtc_port, e.g. 3478, in server.json)"
+                            .to_string()
+                    }
                 }),
                 Line::from(format!("Registered Clients: {}", app.server_clients.len())),
                 Line::from(format!(
@@ -130,16 +133,14 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     } else {
         format!("{:?} ({})", app.status.state, app.status.stage)
     };
-    let transport_line = match (
-        app.status.transport.as_str(),
-        app.status.active_transport.is_empty(),
-    ) {
-        ("legacy", true) => app.status.active_transport.clone(),
-        ("legacy", false) => format!("legacy / {}", app.status.active_transport),
-        (profile_transport, true) => profile_transport.to_string(),
-        (profile_transport, false) => {
-            format!("{profile_transport} / {}", app.status.active_transport)
-        }
+    let transport_line = if app.status.active_transport.is_empty() {
+        app.status.transport.as_str().to_string()
+    } else {
+        format!(
+            "{} / {}",
+            app.status.transport.as_str(),
+            app.status.active_transport
+        )
     };
 
     let mut lines = vec![
@@ -158,6 +159,13 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
         Line::from(format!("{}: {}", loc.t("home.mode"), mode_str)),
         Line::from(format!("{}: {}", loc.t("home.transport"), transport_line)),
     ];
+    if !app.status.fallback_reason.is_empty() {
+        // TUN is the default; the core fell back to System Proxy for this session.
+        lines.push(Line::from(format!(
+            "TUN unavailable — using System Proxy ({})",
+            app.status.fallback_reason
+        )));
+    }
     if !app.status.endpoint.is_empty() || !app.stats.vpn_ip.is_empty() {
         lines.push(Line::from(format!(
             "Endpoint: {} | VPN IP: {}",
@@ -215,7 +223,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 
 fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     if app.input_mode == InputMode::ImportUri {
-        let p = Paragraph::new(format!("upn://v1/... or upn://v2/... > {}", app.uri_buf)).block(
+        let p = Paragraph::new(format!("upn://v2/... > {}", app.uri_buf)).block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(loc.t("action.import")),
@@ -245,7 +253,7 @@ fn draw_configs(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
             } else {
                 " "
             };
-            let format_tag = if p.is_webrtc() { "v2" } else { "v1" };
+            let format_tag = "v2";
             ListItem::new(format!(
                 "{cursor} [{marker}] [{format_tag}] {} | {} | sha256:{}",
                 p.profile_name,
@@ -321,7 +329,7 @@ fn draw_diagnostics(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
 
 fn draw_about(f: &mut Frame, area: Rect, _app: &TuiApp, loc: Localizer) {
     let p = Paragraph::new(
-        "UPN — Ultimate Private Network\nRust Terminal UI + Go VPN Core\nLegacy profiles: protocol v1 (Argon2id + XChaCha20-Poly1305)\nWebRTC profiles: upn://v2 (Ed25519-signed, DTLS-bound, tun/dns/ctrl/s-N channels)",
+        "UPN — Ultimate Private Network\nRust Terminal UI + Go VPN Core\nWebRTC only: upn://v2 profiles (Ed25519-signed, DTLS-bound, tun/dns/ctrl/s-N channels)\nOld upn://v1 profiles are no longer supported — reissue a upn://v2 profile from the server",
     )
         .block(Block::default().borders(Borders::ALL).title(loc.t("nav.about")));
     f.render_widget(p, area);

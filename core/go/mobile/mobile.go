@@ -137,8 +137,8 @@ type importSummary struct {
 
 // ImportProfile decrypts and verifies a upn://v2 profile URI and returns a
 // JSON summary (importSummary) that includes the canonical profile JSON to
-// store. v1 URIs are rejected here: they keep using the legacy Java importer
-// and transports until M8.
+// store. A upn://v1 URI is rejected with the reissue message: the v1 profile
+// format and its Java transport path were removed in M8.
 func ImportProfile(uri string, password string) (string, error) {
 	uri = strings.TrimSpace(uri)
 	if uri == "" {
@@ -148,7 +148,7 @@ func ImportProfile(uri string, password string) (string, error) {
 		return "", errors.New("configuration must start with upn://")
 	}
 	if !strings.HasPrefix(uri, config.URIPrefixV2) {
-		return "", errors.New("unsupported configuration version: expected a upn://v2/ URI (upn://v1 profiles keep using the legacy path)")
+		return "", config.ErrLegacyProfile
 	}
 	if password == "" {
 		return "", errors.New("enter the export password you chose for this configuration")

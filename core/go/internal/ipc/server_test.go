@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,10 @@ import (
 )
 
 func TestIPCAuthAndOperations(t *testing.T) {
+	// Keep the profile store hermetic: a profile left in the real user config
+	// directory would make the v2 import below hit the identity-change guard.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "upn.sock")
 	ctrl := controller.NewController()
@@ -75,20 +80,19 @@ func TestIPCAuthAndOperations(t *testing.T) {
 		t.Fatalf("expected success, got %+v", resp.Error)
 	}
 
-	// 3. Import profile & list_profiles
-	prof := config.CanonicalProfile{
-		AllowedTransports: []string{"quic"},
-		ClientCredentials: config.ClientCredentials{ClientID: "c1", PublicKey: "pk1", AuthToken: "at1"},
-		DNSDefaults:       config.DNSDefaults{Mode: "auto"},
+	// 3. A upn://v1 profile is refused with the reissue message; a upn://v2 URI
+	// is imported.
+	v1 := config.CanonicalProfile{
+		AllowedTransports: []string{"wss"},
+		ClientCredentials: config.ClientCredentials{ClientID: "c1", AuthToken: "at1"},
 		MTU:               1380,
-		PeerIdentity:      "peer-1",
-		ProfileID:         "p-1",
-		ProfileName:       "Test Profile",
+		ProfileID:         "p-v1",
+		ProfileName:       "Old Profile",
 		ProtocolVersion:   1,
-		ServerEndpoints:   []string{"127.0.0.1:1"},
+		ServerEndpoints:   []string{"127.0.0.1:8443"},
 		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.2/24"},
 	}
-	payload, _ := json.Marshal(map[string]any{"profile": prof})
+	payload, _ := json.Marshal(map[string]any{"profile": v1})
 	_ = enc.Encode(Request{
 		RequestID:       "3",
 		ProtocolVersion: ProtocolVersion,
@@ -102,7 +106,32 @@ func TestIPCAuthAndOperations(t *testing.T) {
 	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
+	if resp.Success || resp.Error == nil || resp.Error.Code != "InvalidConfiguration" {
+		t.Fatalf("v1 import response: %+v", resp)
+	}
+	if !strings.Contains(resp.Error.Detail, "reissue") || !strings.Contains(resp.Error.Detail, "upn://v2") {
+		t.Fatalf("v1 rejection detail = %q, want a reissue hint", resp.Error.Detail)
+	}
+
+	uri, id := v2URI(t, "server-test-pass")
+	payload, _ = json.Marshal(map[string]string{"uri": uri, "password": "server-test-pass"})
+	_ = enc.Encode(Request{
+		RequestID:       "4",
+		ProtocolVersion: ProtocolVersion,
+		AuthToken:       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Operation:       "import_profile",
+		Payload:         payload,
+	})
+	if !scanner.Scan() {
+		t.Fatal("expected response")
+	}
+	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
 	if !resp.Success {
-		t.Fatalf("import_profile failed: %+v", resp.Error)
+		t.Fatalf("import_profile(v2) failed: %+v", resp.Error)
+	}
+	if res, _ := json.Marshal(resp.Result); !strings.Contains(string(res), id) {
+		t.Fatalf("import_profile result %s does not contain profile id %s", res, id)
 	}
 }

@@ -15,9 +15,9 @@ import (
 )
 
 // rawDataPlane adapts the lazily created *servervpn.RawServer to
-// webrtc.DataPlane. The WebRTC tun channel and the legacy UPN2 tunnel share
-// the same RawServer: same TUN device, same address pool, same NAT, same
-// in-tunnel DNS proxy, same egress policy.
+// webrtc.DataPlane. It is the only data plane on the server: same TUN device,
+// same address pool, same NAT, same in-tunnel DNS proxy, same egress policy
+// the removed UPN1/UPN2 transports used.
 type rawDataPlane struct {
 	get rawTunnelGetter
 }
@@ -59,10 +59,10 @@ func (d *rawDataPlane) Info() (int, string) {
 }
 
 // webrtcRegistrySync applies clients.json changes to the WebRTC credential
-// registry. A record is usable for WebRTC only if it carries credential_key
-// (hex of SHA256("upn-cred-v2|" + lowercase(token)), see webrtc.CredentialKey):
-// the server never stores the token itself, so the key has to be provisioned
-// alongside auth_token_sha256.
+// registry. A record is usable only if it carries credential_key (hex of
+// SHA256("upn-cred-v2|" + lowercase(token)), see webrtc.CredentialKey): the
+// server never stores the token itself, and no other transport exists that
+// could accept a record without the key.
 type webrtcRegistrySync struct {
 	mu      sync.Mutex
 	applied map[string]string // client id -> "keyhex|active" or "keyhex|revoked"
@@ -122,11 +122,12 @@ var webrtcListeners struct {
 	reg *webrtc.Registry
 }
 
-// startWebrtcListeners wires the WebRTC UDP listeners when the server config
-// enables them (webrtc_port, optional webrtc_alt_ports). The legacy TLS
-// listeners are untouched: this runs alongside them.
+// startWebrtcListeners binds the WebRTC UDP listeners (webrtc_port plus the
+// optional webrtc_alt_ports). Since M8 they are the server's only tunnel
+// transport, so a config without webrtc_port is an error, not a no-op.
 func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, upstreams []string, clients *clientStore, limiter *ipLimiter, maxPeers int) {
 	if cfg.WebrtcPort == nil || *cfg.WebrtcPort == 0 {
+		log.Printf("error: %s has no webrtc_port; WebRTC is the only tunnel transport (set webrtc_port, e.g. 3478)", cfgPath)
 		return
 	}
 	certPath := strings.TrimSpace(cfg.WebrtcDTLSCertPath)

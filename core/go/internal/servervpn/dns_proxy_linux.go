@@ -18,7 +18,7 @@ import (
 // In-tunnel DNS proxy.
 //
 // upnd advertises the tunnel gateway address (for example 10.88.0.1) as the
-// DNS server in the UPN2 handshake reply. The Android client installs that
+// DNS server in the tunnel session config. The Android client installs that
 // address on the VPN interface, so every DNS query the phone makes is sent
 // into the tunnel. RawServer intercepts those queries before the egress policy
 // check and forwards them to the server's own upstream resolvers (UDP first,

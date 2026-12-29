@@ -41,7 +41,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.UUID;
 
 public class MainActivity extends Activity implements TunnelState.Listener {
     private static final int REQ_VPN = 100;
@@ -75,10 +74,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private EditText importUri;
     private EditText importPassword;
-    private EditText manualName;
-    private EditText manualEndpoint;
-    private EditText manualPeer;
-    private EditText manualClientId;
     private TextView configFeedback;
     private LinearLayout profilesList;
 
@@ -97,12 +92,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TextView dnsScopeHint;
     private TextView dnsFeedback;
 
-    private RadioGroup transportGroup;
-    private RadioButton transportTcp;
-    private RadioButton transportWs;
     private TextView transportActive;
-    private Button dpiVectorButton;
-    private TextView dpiVectorHint;
 
     private RadioGroup splitModeGroup;
     private RadioButton splitAll;
@@ -156,10 +146,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         importUri = findViewById(R.id.importUri);
         importPassword = findViewById(R.id.importPassword);
-        manualName = findViewById(R.id.manualName);
-        manualEndpoint = findViewById(R.id.manualEndpoint);
-        manualPeer = findViewById(R.id.manualPeer);
-        manualClientId = findViewById(R.id.manualClientId);
         configFeedback = findViewById(R.id.configFeedback);
         profilesList = findViewById(R.id.profilesList);
 
@@ -178,12 +164,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         dnsScopeHint = findViewById(R.id.dnsScopeHint);
         dnsFeedback = findViewById(R.id.dnsFeedback);
 
-        transportGroup = findViewById(R.id.transportGroup);
-        transportTcp = findViewById(R.id.transportTcp);
-        transportWs = findViewById(R.id.transportWs);
         transportActive = findViewById(R.id.transportActive);
-        dpiVectorButton = findViewById(R.id.dpiVectorButton);
-        dpiVectorHint = findViewById(R.id.dpiVectorHint);
 
         splitModeGroup = findViewById(R.id.splitModeGroup);
         splitAll = findViewById(R.id.splitAll);
@@ -271,33 +252,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         });
         splitSelectAppsButton.setOnClickListener(v -> showSplitAppPicker(splitPrefs));
 
-        final DpiPrefs dpiPrefs = new DpiPrefs(this);
-        updateDpiButton(dpiPrefs.get());
-        dpiVectorButton.setOnClickListener(v -> {
-            String next = DpiOob.nextVector(dpiPrefs.get());
-            dpiPrefs.set(next);
-            updateDpiButton(next);
-            Toast.makeText(this, "DPI vector saved: " + DpiOob.label(next)
-                    + " (applies on next connect)", Toast.LENGTH_SHORT).show();
-        });
-
-        final TransportPrefs transportPrefs = new TransportPrefs(this);
-        if (TransportPrefs.TCP.equals(transportPrefs.get())) {
-            transportTcp.setChecked(true);
-        } else {
-            transportWs.setChecked(true);
-        }
-        transportGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            String mode = checkedId == R.id.transportWs ? TransportPrefs.WSS : TransportPrefs.TCP;
-            if (!mode.equals(transportPrefs.get())) {
-                transportPrefs.set(mode);
-                TunnelState.Status state = TunnelState.get().status;
-                if (TunnelState.isActive(state)) {
-                    Toast.makeText(this, "Transport saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
-                }
-            }
-            updateTransportStatus();
-        });
         updateTransportStatus();
 
         tabHome.setOnClickListener(v -> selectTab(0));
@@ -306,7 +260,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         connectButton.setOnClickListener(v -> onConnectClicked());
         diagnosticsButton.setOnClickListener(v -> onDiagnosticsClicked());
         findViewById(R.id.importButton).setOnClickListener(v -> onImportClicked());
-        findViewById(R.id.manualAddButton).setOnClickListener(v -> onManualAddClicked());
 
         dnsModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
             if (!dnsLoadingForm) {
@@ -445,8 +398,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         heroEndpoint.setText(profile.endpoint);
         cardProfileName.setText(profile.name);
         rowEndpoint.setText(profile.endpoint);
-        rowPeer.setText(profile.isV2() ? "WebRTC Direct (upn://v2)" : profile.peerId);
-        clientIdWarning.setVisibility(profile.hasCredentials() ? View.GONE : View.VISIBLE);
+        rowPeer.setText("WebRTC Direct (upn://v2)");
+        clientIdWarning.setVisibility(profile.isV2() ? View.GONE : View.VISIBLE);
     }
 
     @Override
@@ -571,16 +524,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         if (routesValue == null) {
             return;
         }
-        Profile active = store.active();
-        if (active != null && active.isV2()) {
-            routesValue.setText(prefs.isBypassLan()
-                    ? "Public IPv4 ranges only (LAN bypassed); IPv4-only interface"
-                    : "0.0.0.0/0 via VPN; IPv4-only interface (no IPv6 route)");
-            return;
-        }
         routesValue.setText(prefs.isBypassLan()
-                ? "Public ranges only (LAN bypassed)"
-                : "0.0.0.0/0 + ::/0 sink via VPN");
+                ? "Public IPv4 ranges only (LAN bypassed); IPv4-only interface"
+                : "0.0.0.0/0 via VPN; IPv4-only interface (no IPv6 route)");
     }
 
     private void updateSplitSelectionUi(SplitPrefs prefs) {
@@ -659,29 +605,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 .show();
     }
 
-    private void updateDpiButton(String vector) {
-        if (dpiVectorButton != null) {
-            dpiVectorButton.setText("DPI vector: " + DpiOob.label(vector) + " (tap to change)");
-        }
-    }
-
     private void updateTransportStatus() {
-        if (transportActive == null) {
-            return;
-        }
-        TunnelState.Snapshot snapshot = TunnelState.get();
-        Profile activeProfile = store.active();
-        if (activeProfile != null && activeProfile.isV2()) {
+        if (transportActive != null) {
             transportActive.setText("Tunnel transport: WebRTC (UDP)");
-            return;
-        }
-        String selected = new TransportPrefs(this).get();
-        String selectedLabel = TransportPrefs.WSS.equals(selected) ? "WSS (TLS)" : "TCP";
-        if (TunnelState.isActive(snapshot.status)) {
-            String active = TransportPrefs.WSS.equals(snapshot.transport) || "ws".equals(snapshot.transport) ? "WSS (TLS)" : "TCP";
-            transportActive.setText("Tunnel transport: " + active);
-        } else {
-            transportActive.setText("Selected transport: " + selectedLabel + " — applies on next connect");
         }
     }
 
@@ -919,12 +845,12 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         Profile profile = store.active();
         if (profile == null) {
             selectTab(1);
-            setConfigFeedback("Import a upn:// configuration first, or add a profile manually.", false);
+            setConfigFeedback("Import a upn://v2 configuration first.", false);
             return;
         }
-        if (!profile.hasCredentials()) {
+        if (!profile.isV2()) {
             selectTab(1);
-            setConfigFeedback("This profile has no Client ID. Import your configuration URI with its password, or add a profile with a Client ID.", false);
+            setConfigFeedback("This is an old upn://v1 profile, which is no longer supported. Reissue a upn://v2 profile from the server and import it again.", false);
             return;
         }
         maybeRequestNotificationsThenConnect();
@@ -1074,44 +1000,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }, "upn-import").start();
     }
 
-    private void onManualAddClicked() {
-        String name = manualName.getText().toString().trim();
-        String endpoint = manualEndpoint.getText().toString().trim();
-        String peer = manualPeer.getText().toString().trim();
-        String clientId = manualClientId.getText().toString().trim();
-        if (name.isEmpty()) {
-            setConfigFeedback("Enter a profile name.", false);
-            return;
-        }
-        if (endpoint.isEmpty() || !endpoint.contains(":")) {
-            setConfigFeedback("Enter a server endpoint as host:port.", false);
-            return;
-        }
-        if (peer.isEmpty()) {
-            setConfigFeedback("Enter the server Peer ID (peer-...).", false);
-            return;
-        }
-        if (clientId.isEmpty()) {
-            setConfigFeedback("Enter the Client ID issued by your server.", false);
-            return;
-        }
-        Profile profile = new Profile();
-        profile.id = UUID.randomUUID().toString();
-        profile.name = name;
-        profile.endpoint = endpoint;
-        profile.peerId = peer;
-        profile.clientId = clientId;
-        profile.createdAt = System.currentTimeMillis();
-        store.save(profile);
-        manualName.setText("");
-        manualEndpoint.setText("");
-        manualPeer.setText("");
-        manualClientId.setText("");
-        setConfigFeedback("Added \"" + name + "\".", true);
-        renderProfiles();
-        refreshHome();
-    }
-
     private void setConfigFeedback(String message, boolean success) {
         configFeedback.setText(message);
         configFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
@@ -1124,7 +1012,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         Profile activeProfile = store.active();
         if (profiles.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("No profiles yet. Import a upn:// configuration above, or add one manually.");
+            empty.setText("No profiles yet. Import a upn://v2 configuration above.");
             empty.setTextColor(color(R.color.text_muted));
             empty.setTextSize(13);
             empty.setPadding(0, dp(12), 0, 0);
@@ -1174,9 +1062,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         if (profile.isV2()) {
             card.addView(smallMonoText("WebRTC Direct (upn://v2) • MTU " + profile.mtu));
         } else {
-            card.addView(smallMonoText(profile.hasClientId()
-                    ? "Client ID: " + shortId(profile.clientId)
-                    : "Client ID: missing"));
+            card.addView(smallMonoText("Old upn://v1 profile — reissue a upn://v2 profile from the server"));
         }
         if (!profile.shortFingerprint().isEmpty()) {
             card.addView(smallMonoText("Fingerprint: " + profile.shortFingerprint()));
@@ -1256,16 +1142,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             button.setTypeface(null, Typeface.BOLD);
         }
         return button;
-    }
-
-    private static String shortId(String id) {
-        if (id == null) {
-            return "";
-        }
-        if (id.length() <= 13) {
-            return id;
-        }
-        return id.substring(0, 8) + "…" + id.substring(id.length() - 4);
     }
 
     private static String formatRate(long bytesPerSecond) {

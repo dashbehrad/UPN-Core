@@ -238,15 +238,18 @@ ensure_service_identity_and_paths() {
 }
 
 # upnd runs as user/group upn and reads server.json and clients.json, and
-# writes its TLS key, certificate and pin into /etc/upn/certs. Files created by
-# the root-run wizard must therefore belong to root:upn, not root:root.
+# persists its WebRTC identity and DTLS certificate/pin in /etc/upn/certs
+# (UPN is WebRTC-only since 1.0: no legacy TLS certificate or server.pin is
+# generated). Files created by the root-run wizard must therefore belong to
+# root:upn, not root:root.
 apply_upn_permissions() {
   [[ -d /etc/upn ]] || return 0
   chown -R root:upn /etc/upn
   find /etc/upn -type d -exec chmod 0750 {} +
   find /etc/upn -type f -exec chmod 0640 {} +
-  # upnd runs as the upn user and persists its generated TLS key, certificate
-  # and server pin in /etc/upn/certs, so the group needs write access there.
+  # upnd runs as the upn user and persists its generated WebRTC DTLS
+  # certificate, identity key and pin in /etc/upn/certs, so the group needs
+  # write access there.
   chmod 0770 /etc/upn/certs
 }
 
@@ -362,8 +365,8 @@ if [[ -t 0 ]]; then
   if ! "${INSTALL_BIN_DIR}/upn" server install; then
     echo "Warning: server setup wizard did not complete. Binaries remain installed; rerun 'sudo upn server install'." >&2
   else
-    # The wizard writes server.json, clients.json and the pin as root; make
-    # sure the service account can read them even if a write was interrupted.
+    # The wizard writes server.json and clients.json as root; make sure the
+    # service account can read them even if a write was interrupted.
     apply_upn_permissions
   fi
 else

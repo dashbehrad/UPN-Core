@@ -39,10 +39,17 @@ var (
 	// ErrSignatureInvalid means the Ed25519 signature over the v2 payload does
 	// not verify with the embedded server identity key.
 	ErrSignatureInvalid = errors.New("configuration signature is invalid")
-	// ErrReimportV2 is the message for a v1 profile handed to the WebRTC
-	// transport (v1 profiles keep working on the legacy transports until M8).
-	ErrReimportV2 = errors.New("this profile is v1 and has no WebRTC endpoints; re-import a upn://v2 profile from the server")
+	// ErrReimportV2 is the message for a upn://v1 profile. The v1 profile
+	// format and its transports (UPN1 over TLS/WebSocket) were removed in M8:
+	// the only way forward is a new upn://v2 profile from the server.
+	ErrReimportV2 = errors.New(LegacyProfileMessage)
+	// ErrLegacyProfile is the same error under the name used by the v1
+	// rejection points (DecryptURI, ValidateProfile, controller Connect).
+	ErrLegacyProfile = ErrReimportV2
 )
+
+// LegacyProfileMessage is what a upn://v1 profile gets since M8.
+const LegacyProfileMessage = "this profile is an old upn://v1 profile, which is no longer supported; reissue a upn://v2 profile from the server (run `upnd -add-client <name>` on the server) and import it again"
 
 // WebRTCEndpoint is one server endpoint of a v2 profile.
 type WebRTCEndpoint struct {

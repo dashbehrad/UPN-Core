@@ -1,5 +1,7 @@
 # Performance Baseline (pre-WebRTC)
 
+> **Historical.** The WSS/TCP numbers below were measured before the migration and the legacy transports were removed in M8. Current WebRTC numbers are in [WEBRTC_IMPLEMENTATION_PLAN.md](WEBRTC_IMPLEMENTATION_PLAN.md) §15–§22 and the M8 note at the end of this file.
+
 This document replaces the earlier historical baseline note (which recorded the state before the 1.0 TLS transport changes and is no longer a current transport specification). It records what was **measured on 2026-12-29** for the two transports that exist at `main` @ `b668b77` (WSS and TCP/TLS, see [WEBRTC_MIGRATION_AUDIT.md](WEBRTC_MIGRATION_AUDIT.md)), so that the WebRTC `ctrl`/`tun` channels can be compared against a real starting point. Everything here is a loopback measurement on one Linux sandbox; the numbers are **ceilings of the sandbox, not predictions for a real network**.
 
 ## 1. Environment
@@ -257,3 +259,8 @@ Real `upnd` built from `webrtc/migration` (default build, root, lab config `webr
 In-process (loopback, `endpoint_race_test.go`): a filtered primary plus a live alternate with a 250 ms stagger connects in 507 ms (slot 1); an open primary wins in 257 ms with the alternate never dialled; two filtered endpoints fail with `all 2 endpoint(s) failed` after the 1.5 s attempt timeout (903 ms: the auth timeout fired first).
 
 These are single runs on a 2 vCPU sandbox with a loopback-class path; the 18.4 MiB/s row is noise (the next run on the same path measured 43.7 MiB/s). Real-network failover (ISP filtering, RTT) is Pending.
+
+## 9. M8 note — legacy transports removed
+
+M8 deleted the WSS/TCP/TLS listeners and client transports whose numbers are recorded above, so the tables in this document are a historical baseline, not a description of the current product. Current WebRTC numbers (loopback, impairment, real-daemon TUN and System Proxy lab runs) are in [WEBRTC_IMPLEMENTATION_PLAN.md](WEBRTC_IMPLEMENTATION_PLAN.md) §15–§22. In the M8 lab run against the WebRTC-only daemon: `TestLabDaemonWebRTC` (non-root, automatic fallback to System Proxy) reached `DataPlaneOperational` in 418.6 ms and fetched the 32 MiB blob over SOCKS5 at 44.6 MiB/s (sha-256 equal); `TestLabDaemonTUN` (real TUN adapter, `transport=webrtc_tun`) reached `DataPlaneOperational` in 368.5 ms and fetched the same blob through the TUN at 25.3 MiB/s (sha-256 equal), ICMP echo through TUN 426 µs. Windows, Android and real-network measurements remain Pending.
+

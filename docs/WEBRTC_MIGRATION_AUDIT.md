@@ -1,5 +1,7 @@
 # WebRTC Migration Audit
 
+> **Historical (Phase 0).** This audit describes `main` @ `b668b77` before the migration. Everything it lists as a legacy transport (WSS/TCP/TLS listeners, `wsconn`, `gorilla/websocket`, the v1 profile path, DPI transport controls) was removed in M8; see [WEBRTC_IMPLEMENTATION_PLAN.md](WEBRTC_IMPLEMENTATION_PLAN.md) §22 and [CHANGELOG.md](CHANGELOG.md) for the WebRTC-only state.
+
 Scope: what the code at `main` @ `b668b77` (product version `1.0`, `core/go/cmd/upnd/main.go:46`) actually does, as a basis for replacing the transport layer with WebRTC. Every statement below is taken from the source tree; file paths are relative to the repository root and line numbers refer to `b668b77`.
 
 Companion documents: [PERFORMANCE_BASELINE.md](PERFORMANCE_BASELINE.md) (measured numbers for the transports described here) and [WEBRTC_IMPLEMENTATION_PLAN.md](WEBRTC_IMPLEMENTATION_PLAN.md) (what replaces them).

@@ -16,21 +16,21 @@ import logo from '../assets/upn-logo.png'
 const features = [
   {
     icon: LockKeyhole,
-    title: 'Pinned TLS',
+    title: 'Pinned WebRTC',
     description:
-      'Clients verify your server’s public-key pin on every connection. Missing or mismatched pins fail closed.',
+      'Every profile pins your server’s DTLS certificate fingerprint and is signed by its Ed25519 identity. A mismatch fails the handshake.',
   },
   {
     icon: Waypoints,
-    title: 'WSS or TCP',
+    title: 'WebRTC over UDP',
     description:
-      'Choose WebSocket inside TLS or UPN1/UPN2 directly inside TLS. WSS is the default.',
+      'One UDP port (default 3478, alternates 8443 and 2053) carries the tunnel. No TCP or WebSocket fallback.',
   },
   {
     icon: Wifi,
-    title: 'Local proxy',
+    title: 'TUN or local proxy',
     description:
-      'Windows and Linux CLI/core clients offer a local SOCKS5/HTTP proxy for your applications.',
+      'Windows uses TUN mode by default and falls back to System Proxy when the adapter cannot start; Linux CLI/core offer a local SOCKS5/HTTP proxy.',
   },
   {
     icon: Smartphone,
@@ -112,15 +112,15 @@ export default function Home() {
               <div className="space-y-3 py-6">
                 <div className="flex items-center gap-3 rounded-xl border border-white/[0.07] bg-black/20 p-4">
                   <span className="flex size-8 items-center justify-center rounded-lg bg-cyan-300/10 text-cyan-200"><Check className="size-4" aria-hidden="true" /></span>
-                  <div><p className="text-sm text-white">Server pin verified</p><p className="mt-1 text-xs text-slate-500">TLS identity checked on connect</p></div>
+                  <div><p className="text-sm text-white">DTLS fingerprint pinned</p><p className="mt-1 text-xs text-slate-500">WebRTC identity checked on connect</p></div>
                 </div>
                 <div className="flex items-center gap-3 rounded-xl border border-white/[0.07] bg-black/20 p-4">
                   <span className="flex size-8 items-center justify-center rounded-lg bg-blue-400/10 text-blue-200"><Waypoints className="size-4" aria-hidden="true" /></span>
-                  <div><p className="text-sm text-white">Choose your path</p><p className="mt-1 text-xs text-slate-500">WSS or TCP, both inside TLS</p></div>
+                  <div><p className="text-sm text-white">Single UDP port</p><p className="mt-1 text-xs text-slate-500">WebRTC over UDP, default 3478</p></div>
                 </div>
               </div>
               <div className="flex items-center justify-between rounded-xl bg-cyan-300/[0.07] px-4 py-3 text-xs">
-                <span className="text-slate-300">Server endpoint</span><span className="font-mono text-cyan-200">your VPS · TLS</span>
+                <span className="text-slate-300">Server endpoint</span><span className="font-mono text-cyan-200">your VPS · UDP 3478</span>
               </div>
             </div>
           </div>
@@ -152,8 +152,8 @@ export default function Home() {
           <ol className="grid gap-3 sm:grid-cols-3">
             {[
               ['01', 'Run your server', 'Use the setup wizard on a supported Linux VPS.'],
-              ['02', 'Enroll a device', 'Create a client profile that includes the server pin.'],
-              ['03', 'Connect securely', 'The client verifies the pin before sending its auth token inside TLS.'],
+              ['02', 'Enroll a device', 'Create a upn://v2 profile that pins the server’s DTLS fingerprint.'],
+              ['03', 'Connect securely', 'The client checks the fingerprint and authenticates inside the encrypted session before any traffic is forwarded.'],
             ].map(([number, title, description]) => (
               <li key={number} className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
                 <span className="font-mono text-xs text-cyan-300">{number}</span>
@@ -168,7 +168,7 @@ export default function Home() {
           <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-200/10 text-amber-200"><Check className="size-4" aria-hidden="true" /></span>
           <div>
             <h2 className="font-medium text-amber-100">Know the boundaries</h2>
-            <p className="mt-2 text-sm leading-6 text-slate-300">Linux provides a local SOCKS5/HTTP proxy, not TUN or system-proxy integration. Profile DNS is applied on Android only. UPN supports WSS and TCP inside TLS—there is no QUIC/UDP transport. Client authentication uses a token inside pinned TLS; mutual client-key authentication is not implemented.</p>
+            <p className="mt-2 text-sm leading-6 text-slate-300">Linux provides a local SOCKS5/HTTP proxy, not TUN or system-proxy integration. Profile DNS is applied on Android only. UPN is WebRTC-only: there is no TCP or WebSocket fallback, and old upn://v1 profiles must be reissued as upn://v2 from the server. Client authentication uses a token inside the DTLS session; mutual client-key authentication is not implemented.</p>
           </div>
         </aside>
 

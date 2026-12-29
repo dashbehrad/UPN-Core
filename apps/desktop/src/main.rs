@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, container};
 use iced::{Element, Length, Task, Theme};
-use upn_shared::configuration::{import_from_uri, is_v2_uri};
+use upn_shared::configuration::{is_v2_uri, validate_v2_uri};
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
     ConnectionMode, Language, Localizer, MetricsSnapshot, ProfileSummary, StatsSnapshot,
@@ -576,20 +576,10 @@ impl UpnDesktopApp {
                         Message::ProfilesUpdated,
                     );
                 }
-                match import_from_uri(&self.uri_input, &self.password_input) {
-                    Ok(prof) => {
-                        let ipc = self.ipc.clone();
-                        self.uri_input.clear();
-                        self.password_input.clear();
-                        self.feedback = None;
-                        return Task::perform(
-                            async move {
-                                ipc.import_profile(&prof).await.map_err(|e| e.to_string())?;
-                                ipc.list_profiles().await.map_err(|e| e.to_string())
-                            },
-                            Message::ProfilesUpdated,
-                        );
-                    }
+                // Only upn://v2 profiles are supported. A upn://v1 link gets a
+                // clear "reissue from server" message instead of being imported.
+                match validate_v2_uri(&self.uri_input) {
+                    Ok(()) => {}
                     Err(e) => {
                         let loc = Localizer::new(self.lang);
                         self.feedback = Some(format!("{}: {}", loc.t(e.message_key()), e));

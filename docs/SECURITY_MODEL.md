@@ -1,56 +1,61 @@
 # UPN Security Model
 
-This document describes the 1.0 pinned-TLS behavior. It supersedes earlier audit-era transport descriptions in this repository.
+This document describes the 1.0 WebRTC-only behavior. It supersedes earlier pinned-TLS descriptions in this repository.
 
 ## Trust anchors and server identity
 
-At first server start, UPN generates a TLS certificate/key pair under `/etc/upn/certs` if no pair exists. It persists and reuses that pair; normal restarts do not generate a replacement. The corresponding pin is written to `/etc/upn/certs/server.pin` as base64-encoded SHA-256 of the certificate's DER SubjectPublicKeyInfo (SPKI).
+At first server start, `upnd` generates and persists, under `/etc/upn/certs` (mode 0770, owned by `root:upn`):
 
-An issued profile can carry the `server_pin` field. Current Go and Android clients require a pin to be present and verify it on every connection. A missing or mismatched pin fails closed. This prevents a network attacker from substituting a different server certificate/key without also replacing the trusted pin in the profile or client storage.
+- an Ed25519 identity key (`identity_ed25519.key`, mode 0600) whose public key signs every `upn://v2` profile;
+- a DTLS certificate/key (`webrtc_dtls_cert.pem`, `webrtc_dtls_key.pem`) whose SHA-256 fingerprint is pinned in each profile's `server_endpoints[].dtls_fingerprint`;
+- the pin file `webrtc.pin`, which the setup wizard reads to build profiles.
 
-Profiles and pins must be delivered to clients through a trusted channel. Pinning cannot compensate for a profile obtained from an attacker who can replace both the profile and its pin.
+Normal restarts reuse this material. No legacy TLS certificate or `/etc/upn/certs/server.pin` is generated anymore.
 
-## TLS-only listeners and client token
+An issued `upn://v2/...` profile is an Argon2id + XChaCha20-Poly1305 envelope (AAD prefix `upn-config-v2`) around a payload carrying the server endpoints (IPv4 literal, UDP port, DTLS fingerprint), the server's Ed25519 public key, the client's `client_id` and `auth_token`, the MTU, routing/DNS/VPN settings and an Ed25519 signature over the payload. Importers verify the signature against the embedded key and reject a profile whose endpoints, fingerprint or credentials were altered. Profiles and their passwords must be delivered through a trusted channel: whoever holds a profile can connect as that client until it is revoked.
 
-Both supported transports use TLS:
+## Session setup and authentication
 
-- `wss` is WebSocket inside TLS (the default, normally exposed on port 443).
-- `tcp` is the UPN1/UPN2 protocol directly inside TLS on the configured TCP TLS listener.
+The tunnel is a WebRTC peer connection (DTLS 1.2 over UDP, SCTP data channels). The client synthesizes the server's SDP from the profile and pins the server certificate through the `a=fingerprint` line, so a man-in-the-middle presenting another certificate fails the DTLS handshake before any channel exists.
 
-The server rejects plaintext tunnel connections. There is no unauthenticated TLS mode, and client records without `auth_token_sha256` are not accepted. After validating the pinned TLS server identity, clients send their bearer authentication token only within that TLS channel. The server stores/checks the token hash as part of client authorization.
+The client never sends its auth token. Both sides derive the four ICE credentials (server and client ufrag/password) from the token with HMAC-SHA256 over the current 60-second time window; the server accepts the current and previous window (±60 s clock skew, credentials valid at most 120 s). The server's UDP listener resolves the server ufrag from the first STUN binding request's `USERNAME` against the active, non-revoked client records and creates the PeerConnection only for a match; unmatched, revoked or rate-limited packets are dropped silently. The server's answer is never sent as SDP: its STUN response carries `MESSAGE-INTEGRITY` keyed by the derived password.
 
-The pin authenticates the server key to the client; the token authenticates the client to the server. These are distinct roles. UPN does not currently implement mutual client public-key authentication.
+After DTLS and SCTP are up, the client opens the `ctrl` channel and sends `AUTH` containing `client_id`, `session_id`, the SHA-256 fingerprint of the certificate it presented, the fingerprint it saw from the server, a timestamp and an HMAC over these fields keyed by `K = SHA-256("upn-cred-v2|" || auth_token)`. The server checks that the `client_id` matches the record the ufrag resolved to, the timestamp is within 60 s, the server fingerprint equals its own DTLS certificate's, the client fingerprint equals the certificate actually seen in the DTLS handshake, the MAC is valid, and the record is not revoked. Only then does it create the session and attach the client to the data plane (`AUTH_OK`); **no `tun` packet, `dns` query or `s-N` stream is accepted before `AUTH_OK`**, and an unauthenticated PeerConnection is closed after 10 s.
+
+The `ctrl` AUTH binds the client certificate to the session, which is why the server may skip pion's SDP fingerprint check for the synthetic remote description without weakening the session.
+
+## Revocation and rotation
+
+Revocation is immediate for new sessions: removing a record or setting `"revoked": true` in `clients.json` removes its ufrags from the listener map on the next reload, so new STUN requests are dropped; live sessions of a revoked client are closed by the same reload. A profile past `expires_at` is refused at `AUTH`.
+
+Client credential rotation: enroll a replacement with `add-client`, deliver the new profile securely, confirm it works, then revoke the old client. Server identity rotation changes the Ed25519 key and DTLS certificate and therefore the fingerprint in every profile; existing profiles fail closed after such a change, so create and distribute new profiles before rotating. A profile may carry several endpoints (primary port and alternates) with the same fingerprint.
 
 ## What this model does and does not protect
 
-When the profile pin is trustworthy, pin-verified TLS protects the client-server connection from passive network observation and in-transit modification and detects a substituted server key. It does not hide traffic from either endpoint, secure a compromised endpoint, or prevent an authorized client from using the service in ways allowed by server policy.
+When the profile is trustworthy, the pinned DTLS session protects the client-server connection from passive observation and in-transit modification and detects a substituted server certificate. The token-derived credentials bound replay and let the server refuse sessions for unknown or revoked clients without storing the token in the clear. Forward secrecy comes from DTLS (ECDHE), not from the pin.
 
-UPN does not add a separate forward-secrecy property beyond the TLS implementation, key exchange, and configuration in use. The pin is an identity check, not an encryption algorithm or a forward-secrecy guarantee. Review the TLS stack/configuration and its supported protocol versions independently.
+The model does not hide traffic from either endpoint, does not secure a compromised endpoint, does not hide traffic shape or sizes (no padding), and does not prevent an authorized client from using the service within server policy. DTLS ClientHello mimicry is an optional build (`-tags covertdtls -modfile=go.covert.mod`, `UPN_WEBRTC_DTLS_MIMICRY=1`); it changes only the client's ClientHello and does not mimic the server's flight or hide STUN. There is no TCP fallback: if UDP is blocked, the tunnel does not connect.
 
-## Pin distribution and rotation
+Client identity is a bearer token inside the DTLS session; mutual client public-key authentication is not implemented.
 
-Treat `/etc/upn/certs/server.pin` and issued profiles as security-sensitive. Distribute the pin/profile through an authenticated, trusted channel. Do not assume that obtaining a profile from an untrusted source is safe merely because it contains a pin.
+## Android profile storage
 
-Server key rotation changes the SPKI and therefore the pin. Existing profiles will fail closed after such a change; create and securely distribute profiles containing the new pin before clients reconnect. Client credential rotation is separate: issue a fresh client profile, validate it, and revoke the old client record.
-
-## Android pin storage
-
-Android verifies the pin from the imported profile on every connection and fails closed on missing or mismatched pins. The profile and its pin are held as app configuration; this mechanism is not a hardware-backed trust store or a remote pin-update channel. Protect device access and profile exports accordingly. Re-import a profile issued by the server when the pin changes.
+Android verifies the profile signature and pinned fingerprint on import through the gomobile-bound Go core and fails closed otherwise. The profile is held as app configuration; this is not a hardware-backed trust store or a remote update channel. Protect device access and profile exports accordingly, and re-import a profile issued by the server when the server identity changes.
 
 ## Server service account and file ownership
 
-`upn-server` runs as `User=upn Group=upn` under `DevicePolicy=closed`. The installer and the setup wizard give `/etc/upn` and everything in it to `root:upn`: directories are `0750`, files `0640`, and `/etc/upn/certs` is `0770` because upnd generates its TLS key, certificate and pin there as the `upn` user. Files left as `root:root` cannot be read by the service account, which leaves the tunnel listeners down.
+`upn-server` runs as `User=upn Group=upn` under `DevicePolicy=closed`. The installer and the setup wizard give `/etc/upn` and everything in it to `root:upn`: directories are `0750`, files `0640`, and `/etc/upn/certs` is `0770` because `upnd` generates its WebRTC identity, DTLS key/certificate and pin there as the `upn` user. Files left as `root:root` cannot be read by the service account, which leaves the tunnel listener down.
 
 The unit allows the TUN device by path and major:minor (`DeviceAllow=/dev/net/tun rw` and `DeviceAllow=/dev/char/10:200 rw`) and loads the `tun` module through `modprobe@tun.service`. Device group names (`DeviceAllow=char-...`) are resolved against `/proc/devices`, which does not list misc devices such as tun, so such an entry is dropped and the open fails with EPERM.
 
 ## In-tunnel DNS
 
-`upnd` answers DNS inside the tunnel itself. The handshake reply advertises the tunnel gateway address (`10.88.0.1`, the first address of the tunnel subnet) as the DNS server instead of an external resolver, so the client sends its queries through the encrypted tunnel rather than relying on carrier or local DNS, which can be filtered or hijacked. The daemon validates that each packet is a DNS query to the gateway from the client's assigned address, answers IPv6 (`AAAA`) queries with an empty `NOERROR` response because the tunnel is IPv4-only, and forwards the rest to the public upstream resolvers configured on the server (`dns_resolvers` in `/etc/upn/server.json`; `1.1.1.1` and `9.9.9.9` are appended when fewer than two usable resolvers are configured). Each upstream is tried over UDP, then TCP if the answer is truncated or UDP fails, and finally over DNS-over-HTTPS (Cloudflare and Google) when the server's own resolver is unreachable. Replies are capped at the client's EDNS buffer size (at most 1232 bytes) and truncated answers are returned with the TC bit set. DNS interception applies only to UDP port 53 addressed to the gateway address; TCP port 53 to the gateway is dropped so it cannot leak to the host. Every other packet, including traffic to private, loopback or link-local destinations, is still subject to the egress policy and is dropped.
+`upnd` answers DNS inside the tunnel itself. The handshake reply advertises the tunnel gateway address (`10.88.0.1`, the first address of the tunnel subnet) as the DNS server instead of an external resolver, so the client sends its queries through the encrypted tunnel rather than relying on carrier or local DNS, which can be filtered or hijacked. The daemon validates that each packet is a DNS query to the gateway from the client's assigned address, answers IPv6 (`AAAA`) queries with an empty `NOERROR` response because the tunnel is IPv4-only, and forwards the rest to the public upstream resolvers configured on the server (`dns_resolvers` in `/etc/upn/server.json`; `1.1.1.1` and `9.9.9.9` are appended when fewer than two usable resolvers are configured). Each upstream is tried over UDP, then TCP if the answer is truncated or UDP fails, and finally over DNS-over-HTTPS (Cloudflare and Google) when the server's own resolver is unreachable. Replies are capped at the client's EDNS buffer size (at most 1232 bytes) and truncated answers are returned with the TC bit set. DNS interception applies only to UDP port 53 addressed to the gateway address; TCP port 53 to the gateway is dropped so it cannot leak to the host. Every other packet, including traffic to private, loopback or link-local destinations, is still subject to the egress policy and is dropped. On the tunnel interface the server installs an IPv6 guard (drops IPv6 tunnel traffic) and clamps TCP MSS to the tunnel MTU.
 
 ## Operational requirements
 
 - Restrict access to `/etc/upn/certs`, client records, and profile exports.
-- Keep the persistent server key and pin backed up securely if continuity across server replacement is required.
-- Do not restore an old key without also ensuring clients trust its corresponding pin.
-- Keep the server, clients, and TLS dependencies updated; pinning does not patch endpoint vulnerabilities.
-- A profile without `server_pin` is obsolete for current clients and must be re-issued using `upn server add-client` or the server wizard.
+- Keep the persistent server identity and DTLS key backed up securely if continuity across server replacement is required.
+- Do not restore an old identity or certificate without distributing new profiles that pin it.
+- Keep the server, clients, and Go/Rust/WebRTC dependencies updated; pinning does not patch endpoint vulnerabilities.
+- Old `upn://v1/...` profiles are rejected and must be reissued as `upn://v2/...` using `upn server add-client` or the server wizard.

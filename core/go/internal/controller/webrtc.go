@@ -35,10 +35,9 @@ const defaultProbeTimeout = 5 * time.Second
 var reconnectBackoff = []time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second}
 
 // IsOperational reports whether state has an operational data plane:
-// Connected (legacy UPN1 transports) or DataPlaneOperational (WebRTC, only set
-// after a real in-tunnel probe).
+// DataPlaneOperational, which is only set after a real in-tunnel probe.
 func IsOperational(s ConnectionState) bool {
-	return s == StateConnected || s == StateDataPlaneOperational
+	return s == StateDataPlaneOperational
 }
 
 // isConnectingState reports whether a connect attempt is still in progress.
@@ -51,9 +50,9 @@ func isConnectingState(s ConnectionState) bool {
 }
 
 // isBusyState reports whether a data plane is active or being set up, so
-// Connect/SetTransport/SetMode must refuse to change things underneath it.
+// Connect/SetMode must refuse to change things underneath it.
 func isBusyState(s ConnectionState) bool {
-	return isConnectingState(s) || s == StateConnected || s == StateDataPlaneOperational || s == StateDisconnecting
+	return isConnectingState(s) || s == StateDataPlaneOperational || s == StateDisconnecting
 }
 
 // SetProbeTimeout overrides how long the in-tunnel probe may take before the
@@ -246,29 +245,39 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	usedSlot = info.Slot
 	var pump *tunPump
 	activeTransport := transportiface.TransportWebRTC
+	fallbackReason := ""
 	if mode == ModeTUN {
-		// TUN mode: bring up the OS adapter and feed it from the session's
-		// tun channel. No LocalProxy, no system proxy: every IP packet of the
-		// machine goes adapter -> tun channel -> server TUN (and back).
+		// TUN mode is the desktop default for upn://v2 profiles: bring up the
+		// OS adapter and feed it from the session's tun channel. No LocalProxy,
+		// no system proxy: every IP packet of the machine goes adapter -> tun
+		// channel -> server TUN (and back).
 		activeTransport = transportWebRCTTUN
 		pump, err = c.activateTUN(p, info)
 		if err != nil {
-			_ = sess.Close()
-			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to activate TUN adapter: %v", err))
-			return
-		}
-		if ctx.Err() != nil || !c.stillConnecting(gen) {
+			// The adapter needs the Wintun driver and an elevated process on
+			// Windows (root + /dev/net/tun on Linux). When it cannot be
+			// activated the session itself is healthy (the in-tunnel probe
+			// already answered), so fall back to System Proxy on the same
+			// session instead of failing the connection. The status carries
+			// the reason so the UI can say why TUN is not in use.
+			log.Printf("upn: TUN adapter could not be activated (%v); falling back to System Proxy mode", err)
+			fallbackReason = fmt.Sprintf("tun_unavailable: %v", err)
+			mode = ModeSystemProxy
+			activeTransport = transportiface.TransportWebRTC
+			pump = nil
+		} else if ctx.Err() != nil || !c.stillConnecting(gen) {
 			pump.Close()
 			_ = sess.Close()
 			return
+		} else {
+			pump.SetSession(sess)
+			pump.Start()
 		}
-		pump.SetSession(sess)
-		pump.Start()
-	} else {
+	}
+	if mode != ModeTUN {
 		// The probe answered: the tun data path works end to end. Install the
-		// session as the LocalProxy upstream (s-N streams) and bring up the
-		// proxy.
-		c.proxy.SetUpstream("", "", "", "", "")
+		// session as the LocalProxy stream source (s-N streams) and bring up
+		// the proxy.
 		c.proxy.SetSession(sess)
 		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
 		if err != nil {
@@ -324,6 +333,7 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	c.vpnIP = info.VPNIP
 	c.session = sess
 	c.tunPump = pump
+	c.fallbackReason = fallbackReason
 	c.resumeToken = info.ResumeToken
 	c.resumeSlot = uint8((usedSlot + 1) % webrtc.CredentialSlots)
 	c.sessionStartedAt = now
@@ -335,6 +345,9 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	c.mu.Unlock()
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
+	if fallbackReason != "" {
+		c.emit(Event{Type: "tun_fallback", Payload: fallbackReason})
+	}
 	go c.watchWebRTCSession(ctx, gen, sess, p)
 }
 
@@ -483,7 +496,7 @@ func (c *Controller) Stats() StatsSnapshot {
 	snap := StatsSnapshot{
 		State:            c.state,
 		Stage:            c.stage,
-		Transport:        c.transportOrDefault(),
+		Transport:        TransportWebRTC,
 		ActiveTransport:  c.activeTransport,
 		Endpoint:         c.endpoint,
 		VPNIP:            c.vpnIP,

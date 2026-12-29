@@ -1,198 +1,87 @@
 package config
 
 import (
-	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
 
-func sampleTestProfile() CanonicalProfile {
-	return CanonicalProfile{
-		AllowedTransports: []string{"quic", "tcp_tls"},
-		ClientCredentials: ClientCredentials{
-			ClientID:  "client-test-01",
-			PublicKey: "pk-test-01",
-			AuthToken: "tok-test-01",
+// The v1 (Argon2id + XChaCha20-Poly1305, upn://v1/...) profile format was
+// removed in M8. These tests pin the rejection behaviour: every v1 entry
+// point must return ErrLegacyProfile with the "reissue from server" message.
+func TestV1ProfileIsRejectedWithReissueMessage(t *testing.T) {
+	// A structurally valid v1 envelope: the client must not even try to
+	// decrypt it, so the password and contents are irrelevant.
+	env := EncryptedEnvelope{
+		Version: FormatVersion,
+		KDF:     "argon2id",
+		Argon2: Argon2Params{
+			MemoryKiB:   65536,
+			Iterations:  3,
+			Parallelism: 1,
+			SaltB64:     base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef")),
 		},
-		DNSDefaults: DNSDefaults{
-			Mode:        "custom",
-			PrimaryV4:   "1.1.1.1",
-			SecondaryV4: "9.9.9.9",
-			PrimaryV6:   "2606:4700:4700::1111",
-			SecondaryV6: "",
-		},
-		ExitNodeAllowed: true,
-		ExpiresAt:       0,
-		IssuedAt:        1735689600,
-		Metadata: ProfileMetadata{
-			Issuer: "upn-test-server",
-			Notes:  "cross-lang-vector",
-		},
-		MTU:             1380,
-		PeerIdentity:    "peer-gateway-01",
-		ProfileID:       "11111111-2222-3333-4444-555555555555",
-		ProfileName:     "Tehran Gateway",
-		ProtocolVersion: 1,
-		RelayEndpoints:  []string{"relay.upn.example:443"},
-		RoutingPolicy: RoutingPolicy{
-			FullTunnel:   true,
-			IncludeCIDRs: []string{"0.0.0.0/0"},
-			ExcludeCIDRs: []string{"192.168.0.0/16"},
-		},
-		ServerEndpoints: []string{"vpn.upn.example:8443"},
-		VPNAddresses: VPNAddresses{
-			IPv4CIDR: "10.88.0.2/24",
-			IPv6CIDR: "fd88::2/64",
-		},
+		AEAD:          "xchacha20-poly1305",
+		NonceB64:      base64.RawURLEncoding.EncodeToString(make([]byte, 24)),
+		CiphertextB64: base64.RawURLEncoding.EncodeToString(make([]byte, 64)),
 	}
-}
-
-func TestEncryptDecryptRoundTrip(t *testing.T) {
-	p := sampleTestProfile()
-	uri, err := EncryptProfile(p, "correct-horse-battery-staple")
-	if err != nil {
-		t.Fatalf("EncryptProfile failed: %v", err)
-	}
-	if !strings.HasPrefix(uri, URIPrefix) {
-		t.Fatalf("expected prefix %s, got %s", URIPrefix, uri)
-	}
-
-	got, err := DecryptURI(uri, "correct-horse-battery-staple")
-	if err != nil {
-		t.Fatalf("DecryptURI failed: %v", err)
-	}
-	if got.ProfileID != p.ProfileID || got.ProfileName != p.ProfileName {
-		t.Fatalf("profile mismatch: got %+v", got)
-	}
-	if len(got.Metadata.FingerprintSHA256) != 64 {
-		t.Fatalf("expected 64-char sha256 fingerprint, got %q", got.Metadata.FingerprintSHA256)
-	}
-}
-
-func TestRejectWrongPasswordAndTampering(t *testing.T) {
-	p := sampleTestProfile()
-	uri, err := EncryptProfile(p, "my-secret-pass")
-	if err != nil {
-		t.Fatalf("EncryptProfile failed: %v", err)
-	}
-
-	if _, err := DecryptURI(uri, "wrong-pass"); err == nil {
-		t.Fatal("expected error for wrong password")
-	}
-
-	// Tamper last character of URI
-	tampered := uri[:len(uri)-1]
-	if uri[len(uri)-1] == 'A' {
-		tampered += "B"
-	} else {
-		tampered += "A"
-	}
-	if _, err := DecryptURI(tampered, "my-secret-pass"); err == nil {
-		t.Fatal("expected error for tampered URI")
-	}
-
-	// Invalid prefix
-	if _, err := DecryptURI("https://example.com", "my-secret-pass"); err == nil {
-		t.Fatal("expected error for non-upn URI")
-	}
-}
-
-func TestFixedVectorFingerprintDeterminism(t *testing.T) {
-	p := sampleTestProfile()
-	salt := []byte("0123456789abcdef")
-	nonce := []byte("0123456789abcdefghijklmn")
-	uri, err := EncryptProfileWithParams(p, "vector-pass", 16384, 1, 1, salt, nonce)
-	if err != nil {
-		t.Fatalf("EncryptProfileWithParams failed: %v", err)
-	}
-	got, err := DecryptURI(uri, "vector-pass")
-	if err != nil {
-		t.Fatalf("DecryptURI failed: %v", err)
-	}
-	fp1, _ := ComputeFingerprint(p)
-	fp2, _ := ComputeFingerprint(*got)
-	if fp1 != fp2 {
-		t.Fatalf("fingerprint not deterministic: %s != %s", fp1, fp2)
-	}
-	t.Logf("VECTOR_FINGERPRINT=%s", fp1)
-	t.Logf("VECTOR_URI=%s", uri)
-}
-
-func TestCanonicalBytesDoesNotHTMLEscape(t *testing.T) {
-	p := sampleTestProfile()
-	p.Metadata.Notes = `a <b> & "c" </b>`
-	raw, err := CanonicalBytes(p)
-	if err != nil {
-		t.Fatalf("CanonicalBytes: %v", err)
-	}
-	if !strings.Contains(string(raw), `a <b> & \"c\" </b>`) {
-		t.Fatalf("canonical bytes HTML-escaped the payload: %s", raw)
-	}
-	if strings.Contains(string(raw), `\u003c`) || strings.Contains(string(raw), `\u0026`) {
-		t.Fatalf("canonical bytes contain HTML escapes: %s", raw)
-	}
-	// The encrypted roundtrip must keep the same bytes and fingerprint.
-	uri, err := EncryptProfile(p, "html-pass")
-	if err != nil {
-		t.Fatalf("EncryptProfile: %v", err)
-	}
-	got, err := DecryptURI(uri, "html-pass")
-	if err != nil {
-		t.Fatalf("DecryptURI: %v", err)
-	}
-	fp1, _ := ComputeFingerprint(p)
-	fp2, _ := ComputeFingerprint(*got)
-	if fp1 != fp2 {
-		t.Fatalf("fingerprint changed after roundtrip: %s != %s", fp1, fp2)
-	}
-	if got.Metadata.Notes != p.Metadata.Notes {
-		t.Fatalf("notes = %q, want %q", got.Metadata.Notes, p.Metadata.Notes)
-	}
-}
-
-func TestServerPinValidationAndRoundTrip(t *testing.T) {
-	pin := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAB}, 32))
-	p := sampleTestProfile()
-	p.ServerPin = pin
-	uri, err := EncryptProfile(p, "pin-pass")
-	if err != nil {
-		t.Fatalf("EncryptProfile: %v", err)
-	}
-	got, err := DecryptURI(uri, "pin-pass")
-	if err != nil {
-		t.Fatalf("DecryptURI: %v", err)
-	}
-	if got.ServerPin != pin {
-		t.Fatalf("server_pin = %q, want %q", got.ServerPin, pin)
-	}
-	raw, err := CanonicalBytes(p)
+	envBytes, err := json.Marshal(env)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"server_pin":"`+pin+`"`) {
-		t.Fatalf("canonical bytes missing server_pin: %s", raw)
-	}
-	// A profile without a pin must not serialise the field at all.
-	withoutPin := sampleTestProfile()
-	rawWithout, err := CanonicalBytes(withoutPin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(rawWithout), "server_pin") {
-		t.Fatalf("empty server_pin must be omitted: %s", rawWithout)
-	}
+	uri := URIPrefix + base64.RawURLEncoding.EncodeToString(envBytes)
 
-	bad := []string{
-		"not-base64!!",
-		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 16)),
-		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 31)),
+	_, err = DecryptURI(uri, "whatever")
+	if !errors.Is(err, ErrLegacyProfile) {
+		t.Fatalf("DecryptURI(v1) error = %v, want ErrLegacyProfile", err)
 	}
-	for _, badPin := range bad {
-		q := sampleTestProfile()
-		q.ServerPin = badPin
-		if err := ValidateProfile(&q); err == nil {
-			t.Fatalf("ValidateProfile accepted malformed pin %q", badPin)
+	if !errors.Is(err, ErrReimportV2) {
+		t.Fatalf("ErrLegacyProfile must alias ErrReimportV2: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"upn://v1", "no longer supported", "reissue", "upn://v2", "server"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("v1 rejection message %q missing %q", msg, want)
 		}
+	}
+
+	// A bare prefix and a truncated payload are v1 too: same message.
+	for _, short := range []string{"upn://v1/", "upn://v1/notbase64!!"} {
+		if _, err := DecryptURI(short, "whatever"); !errors.Is(err, ErrLegacyProfile) {
+			t.Fatalf("DecryptURI(%q) error = %v, want ErrLegacyProfile", short, err)
+		}
+	}
+
+	// Non-upn input stays an invalid-URI error, not a v1 migration message.
+	if _, err := DecryptURI("https://example.com", "whatever"); !errors.Is(err, ErrInvalidURI) {
+		t.Fatalf("DecryptURI(https) error = %v, want ErrInvalidURI", err)
+	}
+}
+
+func TestValidateProfileRejectsV1Profile(t *testing.T) {
+	// A v1 profile has no webrtc block, server identity or signature.
+	p := CanonicalProfile{
+		AllowedTransports: []string{"tcp_tls"},
+		ClientCredentials: ClientCredentials{ClientID: "client-test-01", AuthToken: "tok"},
+		MTU:               1380,
+		ProfileID:         "11111111-2222-3333-4444-555555555555",
+		ProfileName:       "Old Gateway",
+		ProtocolVersion:   ProtocolVersion,
+		ServerEndpoints:   []string{"vpn.upn.example:8443"},
+	}
+	err := ValidateProfile(&p)
+	if !errors.Is(err, ErrLegacyProfile) {
+		t.Fatalf("ValidateProfile(v1) error = %v, want ErrLegacyProfile", err)
+	}
+	if !strings.Contains(err.Error(), "reissue") {
+		t.Fatalf("message %q should tell the user to reissue the profile", err.Error())
+	}
+
+	// CanonicalBytes of a v1 profile fails for the same reason (no signed v2
+	// payload to derive an identity from).
+	if _, err := CanonicalBytes(p); err == nil {
+		t.Fatal("CanonicalBytes(v1) succeeded, want an error")
 	}
 }

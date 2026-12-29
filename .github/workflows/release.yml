@@ -26,7 +26,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.23"
+          go-version-file: core/go/go.mod
           cache-dependency-path: core/go/go.sum
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -40,6 +40,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path "packaging/windows/dist" | Out-Null
           python -m pip install --quiet pillow
           python -c "from PIL import Image; img = Image.open('assets/upn-logo.png'); sizes = [(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)]; img.save('assets/upn-logo.ico', format='ICO', sizes=sizes); img.save('packaging/windows/dist/upn-logo.ico', format='ICO', sizes=sizes)"
+      # WebRTC-only daemon (M8): no legacy WSS/TCP listeners and no TLS cert or
+      # server.pin are generated. The release binary uses standard pion DTLS;
+      # the optional covert-dtls ClientHello mimicry is an opt-in build
+      # (`go build -tags covertdtls -modfile=go.covert.mod ./cmd/upnd`) and is
+      # intentionally not shipped in the default installer.
       - name: Build Go Core Daemon (upnd.exe)
         working-directory: core/go
         shell: pwsh
@@ -103,7 +108,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.23"
+          go-version-file: core/go/go.mod
           cache-dependency-path: core/go/go.sum
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -118,6 +123,10 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxi-dev \
             libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
             libwayland-dev libudev-dev
+      # WebRTC-only daemon (M8): the only tunnel transport is WebRTC over UDP
+      # (webrtc_port in server.json, default 3478, alternates 8443/2053). The
+      # release binary uses standard pion DTLS; covert-dtls is opt-in and built
+      # separately with `-tags covertdtls -modfile=go.covert.mod`.
       - name: Build upnd (Go Core)
         working-directory: core/go
         run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -ldflags="-s -w" -o "../../upnd-linux-${{ matrix.arch }}" ./cmd/upnd
@@ -168,7 +177,28 @@ jobs:
             export PATH="$(dirname "${sdkmanager_bin}"):${PATH}"
           fi
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          # The NDK is needed by the gomobile bind step below: the Android app
+          # talks to the Go core through app/libs/mobile.aar (built here, not
+          # checked in).
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: core/go/go.mod
+          cache-dependency-path: core/go/go.sum
+      # gomobile bind builds the Go core (core/go/mobile) into mobile.aar. The
+      # Go core is the only implementation of the WebRTC transport on Android
+      # (upn://v2 profiles); there is no legacy Java TCP/WSS client anymore.
+      - name: Build mobile.aar with gomobile
+        working-directory: core/go
+        run: |
+          set -euo pipefail
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261210021432-8278c22f72ca
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          export ANDROID_NDK_HOME="$(ls -d "${ANDROID_HOME}"/ndk/* | sort | tail -n 1)"
+          gomobile bind -target=android/arm64 -androidapi=26 -javapkg= \
+            -o ../../apps/android/app/libs/mobile.aar ./mobile
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@16bf8bc8fe830fa669c3c9f914d3eb147c629707 # v4.0.1
         with:

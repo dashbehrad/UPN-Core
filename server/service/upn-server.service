@@ -1,5 +1,8 @@
 [Unit]
 Description=UPN Secure VPN Core Daemon
+# WebRTC-only: the tunnel is served over one UDP port from server.json
+# (webrtc_port, default 3478, alternates 8443/2053); there are no TCP/WSS
+# listeners and no legacy TLS certificate or server.pin.
 After=network-online.target
 Wants=network-online.target
 # Load the tun module before upnd opens /dev/net/tun.

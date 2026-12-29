@@ -92,7 +92,10 @@ func TestStoreImportsV2ProfileAndPinsServerIdentity(t *testing.T) {
 	}
 }
 
-func TestStoreKeepsV1ProfilesUnchanged(t *testing.T) {
+// TestStoreRejectsV1Profiles: the v1 profile path was removed in M8. Import
+// refuses a v1 profile with ErrLegacyProfile (the "reissue from the server"
+// message) and stores nothing.
+func TestStoreRejectsV1Profiles(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	s := NewStore()
@@ -109,21 +112,13 @@ func TestStoreKeepsV1ProfilesUnchanged(t *testing.T) {
 		ServerEndpoints:   []string{"203.0.113.7:443"},
 		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.0/24"},
 	}
-	sum, err := s.Import(v1)
-	if err != nil {
-		t.Fatalf("Import v1: %v", err)
+	if _, err := s.Import(v1); !errors.Is(err, config.ErrLegacyProfile) {
+		t.Fatalf("Import v1: err = %v, want ErrLegacyProfile", err)
 	}
-	if sum.ProfileFormat != 0 {
-		t.Fatalf("v1 summary profile_format = %d, want 0", sum.ProfileFormat)
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("store not empty after v1 rejection: %+v", got)
 	}
-	got, ok := s.GetActive()
-	if !ok || got.IsV2() || got.WebRTC != nil {
-		t.Fatalf("v1 profile gained v2 data: %+v", got)
-	}
-	// v1 has no pinned Ed25519 identity: re-importing with the same id is
-	// allowed as before.
-	v1.ProfileName = "Legacy renamed"
-	if _, err := s.Import(v1); err != nil {
-		t.Fatalf("re-import v1: %v", err)
+	if _, ok := s.GetActive(); ok {
+		t.Fatal("GetActive returned a profile after v1 rejection")
 	}
 }

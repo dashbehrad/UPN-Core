@@ -26,9 +26,8 @@ type Hardening struct {
 }
 
 // RawCounters is a snapshot of the RawServer's per-hop counters. They answer
-// the audit's "which hop is zero" question for the raw tunnel, and the same
-// walk now covers both the legacy UPN2 transport and the WebRTC tun channel
-// (which reaches RawServer through InjectClientPacket / AttachClientKeepLease).
+// the audit's "which hop is zero" question for the raw tunnel. The WebRTC tun
+// channel reaches RawServer through InjectClientPacket / AttachClientKeepLease.
 type RawCounters struct {
 	// client -> server
 	RxFrames      uint64 `json:"rx_frames"`       // packets handed to handleClientPacket for an attached client

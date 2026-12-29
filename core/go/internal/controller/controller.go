@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"runtime"
 	"sync"
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
-	"github.com/upn-network/upn/core/go/internal/dpi"
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/splittunnel"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
@@ -27,10 +25,14 @@ type ConnectionState string
 const (
 	StateDisconnected  ConnectionState = "Disconnected"
 	StateConnecting    ConnectionState = "Connecting"
-	StateConnected     ConnectionState = "Connected"
 	StateReconnecting  ConnectionState = "Reconnecting"
 	StateDisconnecting ConnectionState = "Disconnecting"
 	StateError         ConnectionState = "Error"
+
+	// StateConnected is the pre-WebRTC "connected" state. The legacy UPN1
+	// transports that reported it were removed in M8; the constant is kept so
+	// stored snapshots and UI models that name it still parse.
+	StateConnected ConnectionState = "Connected"
 
 	// WebRTC session states (plan §8). They are passed through in order:
 	// EndpointReachable (profile valid, UDP socket bound) ->
@@ -50,24 +52,14 @@ const (
 	ModeTUN         ConnectionMode = "tun"
 )
 
-// transportUPN1TCP is the transport actually used by the working data plane:
-// the local proxy speaks UPN1 over a plain TCP connection to the server.
-const transportUPN1TCP = "upn1_tcp"
-const transportUPN1WSS = "upn1_wss"
-
 // transportWebRCTTUN is ActiveTransport while TUN mode runs on the WebRTC
 // tun channel (plan §8: System Proxy mode reports "webrtc", TUN mode reports
 // "webrtc_tun").
 const transportWebRCTTUN = "webrtc_tun"
 
-// Transport preferences select whether the local proxy reaches the server
-// over plain TCP (UPN1) or over TLS WebSocket (UPN1 inside a wss:// stream).
-const (
-	TransportTCP = "tcp"
-	TransportWSS = "wss"
-	// TransportWebRTC selects the upn://v2 WebRTC Direct data plane.
-	TransportWebRTC = "webrtc"
-)
+// TransportWebRTC is the only transport since M8: the upn://v2 WebRTC Direct
+// data plane. The legacy "tcp"/"wss" UPN1 transports were removed.
+const TransportWebRTC = "webrtc"
 
 type StatusSnapshot struct {
 	State            ConnectionState `json:"state"`
@@ -75,7 +67,6 @@ type StatusSnapshot struct {
 	ActiveProfileID  string          `json:"active_profile_id"`
 	Mode             ConnectionMode  `json:"mode"`
 	Transport        string          `json:"transport"`
-	DPIVector        string          `json:"dpi_vector"`
 	SplitMode        string          `json:"split_mode"`
 	SplitSelected    []string        `json:"split_selected,omitempty"`
 	ActiveTransport  string          `json:"active_transport"`
@@ -87,6 +78,10 @@ type StatusSnapshot struct {
 	// Endpoint is the server endpoint of the active WebRTC session
 	// ("addr:port"), for display in the UI.
 	Endpoint string `json:"endpoint,omitempty"`
+	// FallbackReason is set when TUN mode was requested (it is the default)
+	// but the TUN adapter could not be activated and the session came up in
+	// System Proxy mode instead.
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 type MetricsSnapshot struct {
@@ -116,8 +111,6 @@ type Controller struct {
 	mu               sync.RWMutex
 	state            ConnectionState
 	mode             ConnectionMode
-	transport        string
-	dpiVector        string
 	splitMode        string
 	splitSelected    []string
 	activeTransport  string
@@ -132,14 +125,15 @@ type Controller struct {
 	lastSampleTime   time.Time
 
 	// WebRTC session state (plan §8).
-	stage        string
-	session      transportiface.Session
-	resumeToken  string
-	resumeSlot   uint8
-	reconnects   uint64
-	endpoint     string
-	vpnIP        string
-	probeTimeout time.Duration
+	stage          string
+	session        transportiface.Session
+	resumeToken    string
+	resumeSlot     uint8
+	reconnects     uint64
+	endpoint       string
+	vpnIP          string
+	fallbackReason string
+	probeTimeout   time.Duration
 	// slotPicker chooses the credential slot of a fresh connect (nil: random
 	// per connect, see pickInitialSlot). Tests pin it to make the slot
 	// deterministic.
@@ -173,9 +167,7 @@ func NewController() *Controller {
 	}
 	return &Controller{
 		state:     StateDisconnected,
-		mode:      ModeSystemProxy,
-		transport: TransportWSS,
-		dpiVector: "auto",
+		mode:      ModeTUN, // desktop default for upn://v2 profiles; System Proxy is the fallback
 		splitMode: splittunnel.ModeAll,
 		profiles:  profile.NewStore(),
 		dns:       dns.NewManager(),
@@ -225,9 +217,8 @@ func (c *Controller) Status() StatusSnapshot {
 		State:            c.state,
 		Stage:            c.stage,
 		ActiveProfileID:  activeID,
-		Mode:             c.mode,
-		Transport:        c.transportOrDefault(),
-		DPIVector:        c.dpiVectorOrDefault(),
+		Mode:             c.effectiveModeLocked(),
+		Transport:        TransportWebRTC,
 		SplitMode:        c.splitModeOrDefault(),
 		SplitSelected:    append([]string(nil), c.splitSelected...),
 		ActiveTransport:  c.activeTransport,
@@ -237,6 +228,7 @@ func (c *Controller) Status() StatusSnapshot {
 		LastError:        c.lastError,
 		SessionVerified:  c.sessionVerified,
 		Endpoint:         c.endpoint,
+		FallbackReason:   c.fallbackReason,
 	}
 }
 
@@ -271,6 +263,7 @@ func (c *Controller) Connect(profileID string) error {
 	c.exitNode = ""
 	c.endpoint = ""
 	c.vpnIP = ""
+	c.fallbackReason = ""
 	stale := c.session
 	c.session = nil
 	c.resumeToken = ""
@@ -279,8 +272,6 @@ func (c *Controller) Connect(profileID string) error {
 	stalePump := c.tunPump
 	c.tunPump = nil
 	mode := c.mode
-	preferredTransport := c.transportOrDefault()
-	preferredVector := c.dpiVectorOrDefault()
 	splitMode, splitSelected := c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
 	c.mu.Unlock()
 	if stalePump != nil {
@@ -290,12 +281,11 @@ func (c *Controller) Connect(profileID string) error {
 		c.proxy.SetSession(nil)
 		_ = stale.Close()
 	}
-	c.proxy.SetDPIVector(preferredVector)
 	c.proxy.SetSplit(splitMode, splitSelected)
 
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 
-	go c.performConnect(ctx, gen, done, activeProfile, mode, preferredTransport)
+	go c.performConnect(ctx, gen, done, activeProfile, mode)
 	return nil
 }
 
@@ -326,75 +316,19 @@ func (c *Controller) SetSplit(mode string, selected []string) error {
 	return nil
 }
 
-func (c *Controller) dpiVectorOrDefault() string {
-	if c.dpiVector == "" {
-		return "auto"
-	}
-	return c.dpiVector
-}
-
-// DPIVector returns the configured DPI-evasion vector name.
-func (c *Controller) DPIVector() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.dpiVectorOrDefault()
-}
-
-// SetDPIVector selects the DPI-evasion vector applied to new tunneled
-// connections.
-func (c *Controller) SetDPIVector(name string) error {
-	normalized := dpi.Normalize(name)
-	c.mu.Lock()
-	c.dpiVector = normalized
-	c.mu.Unlock()
-	c.proxy.SetDPIVector(normalized)
-	c.emit(Event{Type: "state_changed", Payload: c.Status()})
-	return nil
-}
-
-func (c *Controller) transportOrDefault() string {
-	if c.transport == TransportWSS || c.transport == "ws" {
-		return TransportWSS
-	}
-	if c.transport == TransportTCP {
-		return TransportTCP
-	}
-	if c.transport == TransportWebRTC {
-		return TransportWebRTC
-	}
-	return TransportWSS
-}
-
-// Transport returns the configured upstream transport ("tcp", "wss" or
-// "webrtc").
+// Transport returns the transport of the next connection. Since M8 the only
+// transport is "webrtc" (WebRTC Direct, upn://v2 profiles).
 func (c *Controller) Transport() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.transportOrDefault()
+	return TransportWebRTC
 }
 
-// SetTransport selects the transport used for the next connection. Switching
-// while connected requires a disconnect first so the active data plane is
-// torn down cleanly.
+// SetTransport accepts only "webrtc". The legacy "tcp"/"wss" transports were
+// removed in M8; asking for them returns an error naming the replacement.
 func (c *Controller) SetTransport(mode string) error {
-	if mode == "ws" {
-		mode = TransportWSS
+	if mode == TransportWebRTC {
+		return nil
 	}
-	if mode != TransportTCP && mode != TransportWSS && mode != TransportWebRTC {
-		return fmt.Errorf("invalid transport %q", mode)
-	}
-	c.mu.Lock()
-	if isBusyState(c.state) {
-		c.mu.Unlock()
-		return fmt.Errorf("cannot change transport while %s; disconnect first", c.state)
-	}
-	changed := c.transport != mode
-	c.transport = mode
-	c.mu.Unlock()
-	if changed {
-		c.emit(Event{Type: "state_changed", Payload: c.Status()})
-	}
-	return nil
+	return fmt.Errorf("transport %q was removed: UPN now uses WebRTC only (upn://v2 profiles); reissue your profile from the server", mode)
 }
 
 // stillConnecting reports whether gen is still the live connection attempt.
@@ -404,170 +338,20 @@ func (c *Controller) stillConnecting(gen uint64) bool {
 	return c.connectGen == gen && isConnectingState(c.state)
 }
 
-// orderEndpointsForTransport prefers the HTTPS port (443) for WSS so
-// TLS WebSocket works in networks where the QUIC port is blocked.
-func orderEndpointsForTransport(endpoints []string, transport string) []string {
-	ordered := append([]string(nil), endpoints...)
-	if transport != TransportWSS && transport != "ws" {
-		return ordered
-	}
-	preferred := make([]string, 0, len(ordered))
-	rest := make([]string, 0, len(ordered))
-	for _, ep := range ordered {
-		if _, port, err := net.SplitHostPort(ep); err == nil && port == "443" {
-			preferred = append(preferred, ep)
-		} else {
-			rest = append(rest, ep)
-		}
-	}
-	return append(preferred, rest...)
-}
-
-func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode, preferredTransport string) {
+func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan struct{}, p config.CanonicalProfile, mode ConnectionMode) {
 	defer close(done)
 
 	if ctx.Err() != nil || !c.stillConnecting(gen) {
 		return
 	}
-
-	// WebRTC Direct (upn://v2) profiles carry their own endpoints, server
-	// identity and signature: they never use the legacy UPN1 probes.
-	if p.WebRTC != nil {
-		c.performConnectWebRTC(ctx, gen, p, mode)
+	// Only WebRTC Direct (upn://v2) profiles exist since M8. A v1 profile has
+	// no WebRTC endpoints, server identity or signature: refuse it with the
+	// migration message instead of pretending to connect.
+	if p.WebRTC == nil {
+		c.failConnect(gen, StageEndpointUnreachable, config.LegacyProfileMessage)
 		return
 	}
-	if preferredTransport == TransportWebRTC {
-		c.failConnect(gen, StageEndpointUnreachable, "profile is not a upn://v2 WebRTC profile; re-import it from an updated server")
-		return
-	}
-
-	// 1. Endpoint reachability (separate from session authentication).
-	var chosenEndpoint string
-	var rtt time.Duration
-	var probeErr error
-	for _, ep := range orderEndpointsForTransport(p.ServerEndpoints, preferredTransport) {
-		if ctx.Err() != nil || !c.stillConnecting(gen) {
-			return
-		}
-		d, err := transport.ProbeEndpoint(ctx, ep)
-		if err == nil {
-			chosenEndpoint = ep
-			rtt = d
-			probeErr = nil
-			break
-		}
-		probeErr = err
-	}
-	if chosenEndpoint == "" {
-		msg := "server unreachable"
-		if probeErr != nil {
-			msg = fmt.Sprintf("server unreachable: %v", probeErr)
-		}
-		c.failConnect(gen, StageEndpointUnreachable, msg)
-		return
-	}
-	if ctx.Err() != nil || !c.stillConnecting(gen) {
-		return
-	}
-
-	// 2. Activate the data plane for the chosen mode.
-	verified := false
-	if mode == ModeTUN {
-		// TUN mode is implemented only on top of the WebRTC tun channel
-		// (upn://v2 profiles). The legacy UPN1 transports have no packet
-		// channel to feed a TUN adapter, so refuse clearly instead of
-		// reporting a data plane that cannot carry traffic.
-		c.failConnect(gen, StageDataPlaneFailed, "TUN mode requires a upn://v2 WebRTC profile; re-import the profile from an updated server")
-		return
-	} else {
-		c.proxy.SetTransportMode(preferredTransport)
-		c.proxy.SetUpstream(chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, p.ServerPin)
-		proxyAddr, err := c.proxy.Start("127.0.0.1:0")
-		if err != nil {
-			c.failConnect(gen, StageDataPlaneFailed, err.Error())
-			return
-		}
-		if ctx.Err() != nil || !c.stillConnecting(gen) {
-			return
-		}
-
-		// 3. Authenticate the tunnel session. This is independent from the
-		// endpoint probe: an open port is not an authenticated peer.
-		sessionRTT, verifyErr := transport.VerifySession(ctx, chosenEndpoint, p.PeerIdentity, p.ClientCredentials.ClientID, p.ClientCredentials.AuthToken, preferredTransport, p.ServerPin)
-		switch {
-		case verifyErr == nil:
-			verified = true
-			rtt = sessionRTT
-		case ctx.Err() != nil || !c.stillConnecting(gen):
-			return
-		case errors.Is(verifyErr, transport.ErrHandshakeRejected):
-			c.failConnect(gen, StageAuthFailed, "server rejected client credentials")
-			return
-		case errors.Is(verifyErr, transport.ErrServerPinMissing):
-			c.failConnect(gen, StageAuthFailed, "profile has no server key pin; re-import the profile from an updated server")
-			return
-		case errors.Is(verifyErr, transport.ErrServerPinMismatch):
-			c.failConnect(gen, StageAuthFailed, "server key pin mismatch: the server's TLS key does not match the profile")
-			return
-		default:
-			c.failConnect(gen, StageSessionFailed, verifyErr.Error())
-			return
-		}
-		if ctx.Err() != nil || !c.stillConnecting(gen) {
-			return
-		}
-		if err := sysproxy.Enable(proxyAddr); err != nil {
-			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
-			return
-		}
-	}
-
-	if ctx.Err() != nil || !c.stillConnecting(gen) {
-		return
-	}
-
-	// 4. Apply DNS safely.
-	c.dns.ApplyForSession(dns.Config{
-		Mode:        p.DNSDefaults.Mode,
-		PrimaryV4:   p.DNSDefaults.PrimaryV4,
-		SecondaryV4: p.DNSDefaults.SecondaryV4,
-		PrimaryV6:   p.DNSDefaults.PrimaryV6,
-		SecondaryV6: p.DNSDefaults.SecondaryV6,
-	})
-
-	// 5. Transition to Connected only after the data plane is operational.
-	now := time.Now().Unix()
-	rttMs := rtt.Milliseconds()
-	c.profiles.MarkConnected(p.ProfileID, now)
-
-	c.mu.Lock()
-	if c.connectGen != gen || c.state != StateConnecting {
-		c.mu.Unlock()
-		return
-	}
-	c.state = StateConnected
-	c.stage = transportiface.StageDataPlaneOperational
-	if mode == ModeTUN {
-		c.activeTransport = "tun"
-	} else if preferredTransport == TransportWSS || preferredTransport == "ws" {
-		c.activeTransport = transportUPN1WSS
-	} else {
-		c.activeTransport = transportUPN1TCP
-	}
-	if p.ExitNodeAllowed {
-		c.exitNode = chosenEndpoint
-	} else {
-		c.exitNode = ""
-	}
-	c.sessionStartedAt = now
-	c.lastRTTMs = &rttMs
-	c.sessionVerified = verified
-	c.lastSampleTime = time.Now()
-	c.connectCancel = nil
-	c.connectDone = nil
-	c.mu.Unlock()
-
-	c.emit(Event{Type: "state_changed", Payload: c.Status()})
+	c.performConnectWebRTC(ctx, gen, p, mode)
 }
 
 func (c *Controller) failConnect(gen uint64, stage, reason string) {
@@ -607,6 +391,7 @@ func (c *Controller) failConnect(gen uint64, stage, reason string) {
 	c.sessionVerified = false
 	c.resumeToken = ""
 	c.vpnIP = ""
+	c.fallbackReason = ""
 	c.connectCancel = nil
 	c.connectDone = nil
 	c.mu.Unlock()
@@ -668,6 +453,7 @@ func (c *Controller) Disconnect() error {
 	c.exitNode = ""
 	c.endpoint = ""
 	c.vpnIP = ""
+	c.fallbackReason = ""
 	c.resumeToken = ""
 	c.resumeSlot = 0
 	c.sessionStartedAt = 0
@@ -760,6 +546,17 @@ func (c *Controller) TUN() *tunnel.Manager     { return c.tun }
 func (c *Controller) Mode() ConnectionMode {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.effectiveModeLocked()
+}
+
+// effectiveModeLocked is the mode the data plane is actually using: the
+// requested mode, except while a TUN session fell back to System Proxy
+// (fallbackReason set). The requested preference (c.mode) is kept so the next
+// connect tries TUN again.
+func (c *Controller) effectiveModeLocked() ConnectionMode {
+	if c.mode == ModeTUN && c.fallbackReason != "" {
+		return ModeSystemProxy
+	}
 	return c.mode
 }
 
@@ -792,42 +589,6 @@ func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 		Passed: tunSt.Active || (tunSt.WintunAvailable && tunSt.IsAdmin),
 		Detail: tunDetail,
 	})
-
-	if p, ok := c.profiles.GetActive(); ok && len(p.ServerEndpoints) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		d, err := transport.ProbeEndpoint(ctx, p.ServerEndpoints[0])
-		if err != nil {
-			checks = append(checks, DiagnosticCheck{
-				Name:   "endpoint_reachability",
-				Passed: false,
-				Detail: err.Error(),
-			})
-		} else {
-			checks = append(checks, DiagnosticCheck{
-				Name:    "endpoint_reachability",
-				Passed:  true,
-				Detail:  p.ServerEndpoints[0],
-				Latency: d.Milliseconds(),
-			})
-		}
-		mtuCtx, mtuCancel := context.WithTimeout(context.Background(), 4*time.Second)
-		mtu, mtuErr := transport.PathMTU(mtuCtx, p.ServerEndpoints[0])
-		mtuCancel()
-		if mtu > 0 {
-			checks = append(checks, DiagnosticCheck{
-				Name:   "path_mtu",
-				Passed: true,
-				Detail: fmt.Sprintf("path MTU %d bytes", mtu),
-			})
-		} else if mtuErr != nil {
-			checks = append(checks, DiagnosticCheck{
-				Name:   "path_mtu",
-				Passed: true,
-				Detail: "path MTU unavailable: " + mtuErr.Error(),
-			})
-		}
-	}
 
 	status := c.Status()
 	if IsOperational(status.State) && status.LocalProxyAddr != "" {

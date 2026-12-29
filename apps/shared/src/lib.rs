@@ -1,5 +1,4 @@
 pub mod configuration;
-pub mod cryptography;
 pub mod error;
 pub mod ipc;
 pub mod localization;

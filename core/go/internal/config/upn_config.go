@@ -2,21 +2,18 @@ package config
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
-
-	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
+	// URIPrefix is the retired upn://v1 profile prefix. It is kept only so the
+	// v1 rejection path can name it; v1 profiles are no longer decrypted.
 	URIPrefix       = "upn://v1/"
 	MaxURILength    = 1048576 // 1 MiB
 	FormatVersion   = 1
@@ -76,8 +73,9 @@ type VPNAddresses struct {
 	IPv6CIDR string `json:"ipv6_cidr"`
 }
 
-// CanonicalProfile uses alphabetical field ordering in JSON tags to guarantee
-// deterministic canonical serialization across Go and Rust.
+// CanonicalProfile is the in-memory form of a profile. Every supported profile
+// is a upn://v2 profile: the WebRTC field carries its signed body and is never
+// nil for a profile accepted by ValidateProfile.
 type CanonicalProfile struct {
 	AllowedTransports []string          `json:"allowed_transports"`
 	ClientCredentials ClientCredentials `json:"client_credentials"`
@@ -88,8 +86,8 @@ type CanonicalProfile struct {
 	Metadata          ProfileMetadata   `json:"metadata"`
 	MTU               uint16            `json:"mtu"`
 	PeerIdentity      string            `json:"peer_identity"`
-	// ProfileFormat is 2 for profiles decoded from upn://v2; empty/1 is the
-	// legacy v1 format. omitempty keeps the v1 canonical bytes unchanged.
+	// ProfileFormat is 2 for profiles decoded from upn://v2. The v1 format was
+	// removed in M8.
 	ProfileFormat   uint32        `json:"profile_format,omitempty"`
 	ProfileID       string        `json:"profile_id"`
 	ProfileName     string        `json:"profile_name"`
@@ -97,16 +95,9 @@ type CanonicalProfile struct {
 	RelayEndpoints  []string      `json:"relay_endpoints"`
 	RoutingPolicy   RoutingPolicy `json:"routing_policy"`
 	ServerEndpoints []string      `json:"server_endpoints"`
-	// ServerPin is the base64 (standard, padded) SHA-256 digest of the server
-	// certificate's DER SubjectPublicKeyInfo. Clients refuse to talk to a server
-	// whose certificate does not match this pin. It is optional in the schema so
-	// profiles issued before pinning existed still decode, but the transport
-	// fails closed when it is missing. Field order is alphabetical to match the
-	// Rust canonical serializer: server_endpoints < server_pin < vpn_addresses.
-	ServerPin    string       `json:"server_pin,omitempty"`
-	VPNAddresses VPNAddresses `json:"vpn_addresses"`
-	// WebRTC is present only for upn://v2 profiles (WebRTC Direct endpoints,
-	// server Ed25519 identity and signature). nil for v1 profiles.
+	VPNAddresses    VPNAddresses  `json:"vpn_addresses"`
+	// WebRTC carries the upn://v2 profile body: WebRTC Direct endpoints, server
+	// Ed25519 identity and signature. Every supported profile has it.
 	WebRTC *WebRTCProfile `json:"webrtc,omitempty"`
 }
 
@@ -162,19 +153,15 @@ func marshalCanonical(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// CanonicalBytes produces deterministic compact JSON with metadata.fingerprint_sha256 cleared.
+// CanonicalBytes produces the deterministic bytes a profile fingerprint is
+// computed over. Since M8 every profile is a upn://v2 profile, whose identity
+// is the signed payload itself (§3.1).
 func CanonicalBytes(p CanonicalProfile) ([]byte, error) {
-	if p.WebRTC != nil {
-		// A v2 profile's identity is the signed payload itself (§3.1).
-		payload, err := V2PayloadFromProfile(p)
-		if err != nil {
-			return nil, err
-		}
-		return V2SigningBytes(payload)
+	payload, err := V2PayloadFromProfile(p)
+	if err != nil {
+		return nil, err
 	}
-	ensureNonNilSlices(&p)
-	p.Metadata.FingerprintSHA256 = ""
-	return marshalCanonical(p)
+	return V2SigningBytes(payload)
 }
 
 // ComputeFingerprint returns the lowercase 64-char SHA-256 hex digest of CanonicalBytes(p).
@@ -190,6 +177,12 @@ func ComputeFingerprint(p CanonicalProfile) (string, error) {
 func ValidateProfile(p *CanonicalProfile) error {
 	if p == nil {
 		return ErrInvalidProfile
+	}
+	// Only upn://v2 (WebRTC Direct) profiles exist since M8. A v1 profile has
+	// no WebRTC endpoints, server identity or signature: reject it with the
+	// migration message.
+	if p.WebRTC == nil {
+		return ErrLegacyProfile
 	}
 	if p.ProtocolVersion != ProtocolVersion {
 		return fmt.Errorf("%w: protocol_version=%d", ErrUnsupportedVersion, p.ProtocolVersion)
@@ -209,103 +202,12 @@ func ValidateProfile(p *CanonicalProfile) error {
 	if p.ExpiresAt > 0 && p.ExpiresAt < time.Now().Unix() {
 		return fmt.Errorf("%w: profile expired", ErrInvalidProfile)
 	}
-	if p.ServerPin != "" {
-		decoded, err := base64.StdEncoding.DecodeString(p.ServerPin)
-		if err != nil || len(decoded) != sha256.Size {
-			return fmt.Errorf("%w: server_pin must be base64 of a 32-byte SHA-256 digest", ErrInvalidProfile)
-		}
-	}
-	if p.WebRTC != nil {
-		return validateWebRTCProfile(p)
-	}
-	return nil
+	return validateWebRTCProfile(p)
 }
 
-func buildAAD(env *EncryptedEnvelope) []byte {
-	s := fmt.Sprintf("upn-config-v1|%s|%d|%d|%d|%s|%s|%s",
-		env.KDF,
-		env.Argon2.MemoryKiB,
-		env.Argon2.Iterations,
-		env.Argon2.Parallelism,
-		env.Argon2.SaltB64,
-		env.AEAD,
-		env.NonceB64,
-	)
-	return []byte(s)
-}
-
-func EncryptProfile(p CanonicalProfile, password string) (string, error) {
-	if password == "" {
-		return "", errors.New("export password must not be empty")
-	}
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return "", err
-	}
-	nonce := make([]byte, chacha20poly1305.NonceSizeX)
-	if _, err := rand.Read(nonce); err != nil {
-		return "", err
-	}
-	return EncryptProfileWithParams(p, password, DefaultMemoryKiB, DefaultIterations, DefaultParallelism, salt, nonce)
-}
-
-// EncryptProfileWithParams allows deterministic test vectors while production uses EncryptProfile.
-func EncryptProfileWithParams(
-	p CanonicalProfile,
-	password string,
-	memoryKiB uint32,
-	iterations uint32,
-	parallelism uint8,
-	salt []byte,
-	nonce []byte,
-) (string, error) {
-	if err := ValidateProfile(&p); err != nil {
-		return "", err
-	}
-	fp, err := ComputeFingerprint(p)
-	if err != nil {
-		return "", err
-	}
-	ensureNonNilSlices(&p)
-	p.Metadata.FingerprintSHA256 = fp
-
-	plaintext, err := marshalCanonical(p)
-	if err != nil {
-		return "", err
-	}
-	defer zeroBytes(plaintext)
-
-	env := EncryptedEnvelope{
-		Version: FormatVersion,
-		KDF:     "argon2id",
-		Argon2: Argon2Params{
-			MemoryKiB:   memoryKiB,
-			Iterations:  iterations,
-			Parallelism: parallelism,
-			SaltB64:     base64.RawURLEncoding.EncodeToString(salt),
-		},
-		AEAD:     "xchacha20-poly1305",
-		NonceB64: base64.RawURLEncoding.EncodeToString(nonce),
-	}
-
-	key := argon2.IDKey([]byte(password), salt, iterations, memoryKiB, parallelism, chacha20poly1305.KeySize)
-	defer zeroBytes(key)
-
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return "", err
-	}
-	aad := buildAAD(&env)
-	ciphertext := aead.Seal(nil, nonce, plaintext, aad)
-	env.CiphertextB64 = base64.RawURLEncoding.EncodeToString(ciphertext)
-
-	envBytes, err := json.Marshal(env)
-	if err != nil {
-		return "", err
-	}
-	return URIPrefix + base64.RawURLEncoding.EncodeToString(envBytes), nil
-}
-
+// DecryptURI decodes a upn://v2 profile URI. A upn://v1 URI is rejected with
+// ErrLegacyProfile, whose text tells the user to reissue the profile from the
+// server.
 func DecryptURI(uri string, password string) (*CanonicalProfile, error) {
 	uri = strings.TrimSpace(uri)
 	if len(uri) > MaxURILength {
@@ -317,72 +219,8 @@ func DecryptURI(uri string, password string) (*CanonicalProfile, error) {
 	if strings.HasPrefix(uri, URIPrefixV2) {
 		return decryptURIV2(uri, password)
 	}
-	if !strings.HasPrefix(uri, URIPrefix) {
-		return nil, fmt.Errorf("%w: expected v1 URI", ErrUnsupportedVersion)
-	}
-	rawB64 := strings.TrimPrefix(uri, URIPrefix)
-	if rawB64 == "" {
-		return nil, fmt.Errorf("%w: empty payload", ErrInvalidURI)
-	}
-	envBytes, err := base64.RawURLEncoding.DecodeString(rawB64)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid base64url envelope", ErrInvalidURI)
-	}
-	var env EncryptedEnvelope
-	if err := json.Unmarshal(envBytes, &env); err != nil {
-		return nil, fmt.Errorf("%w: malformed envelope JSON", ErrInvalidEnvelope)
-	}
-	if env.Version != FormatVersion {
-		return nil, fmt.Errorf("%w: envelope version %d", ErrUnsupportedVersion, env.Version)
-	}
-	if env.KDF != "argon2id" || env.AEAD != "xchacha20-poly1305" {
-		return nil, fmt.Errorf("%w: unsupported kdf or aead", ErrInvalidEnvelope)
-	}
-	if env.Argon2.MemoryKiB < MinMemoryKiB || env.Argon2.MemoryKiB > MaxMemoryKiB ||
-		env.Argon2.Iterations < MinIterations || env.Argon2.Iterations > MaxIterations ||
-		env.Argon2.Parallelism < MinParallelism || env.Argon2.Parallelism > MaxParallelism {
-		return nil, fmt.Errorf("%w: argon2 parameters out of safe bounds", ErrInvalidEnvelope)
-	}
-	salt, err := base64.RawURLEncoding.DecodeString(env.Argon2.SaltB64)
-	if err != nil || len(salt) < MinSaltLen || len(salt) > MaxSaltLen {
-		return nil, fmt.Errorf("%w: invalid salt", ErrInvalidEnvelope)
-	}
-	nonce, err := base64.RawURLEncoding.DecodeString(env.NonceB64)
-	if err != nil || len(nonce) != chacha20poly1305.NonceSizeX {
-		return nil, fmt.Errorf("%w: invalid nonce", ErrInvalidEnvelope)
-	}
-	ciphertext, err := base64.RawURLEncoding.DecodeString(env.CiphertextB64)
-	if err != nil || len(ciphertext) < 16 {
-		return nil, fmt.Errorf("%w: invalid ciphertext", ErrInvalidEnvelope)
-	}
-
-	key := argon2.IDKey([]byte(password), salt, env.Argon2.Iterations, env.Argon2.MemoryKiB, env.Argon2.Parallelism, chacha20poly1305.KeySize)
-	defer zeroBytes(key)
-
-	aead, err := chacha20poly1305.NewX(key)
-	if err != nil {
-		return nil, ErrDecryptionFailed
-	}
-	plaintext, err := aead.Open(nil, nonce, ciphertext, buildAAD(&env))
-	if err != nil {
-		return nil, ErrDecryptionFailed
-	}
-	defer zeroBytes(plaintext)
-
-	var profile CanonicalProfile
-	if err := json.Unmarshal(plaintext, &profile); err != nil {
-		return nil, fmt.Errorf("%w: invalid plaintext profile JSON", ErrInvalidProfile)
-	}
-	if err := ValidateProfile(&profile); err != nil {
-		return nil, err
-	}
-	computedFP, err := ComputeFingerprint(profile)
-	if err != nil {
-		return nil, err
-	}
-	if profile.Metadata.FingerprintSHA256 != "" && profile.Metadata.FingerprintSHA256 != computedFP {
-		return nil, ErrFingerprintMismatch
-	}
-	profile.Metadata.FingerprintSHA256 = computedFP
-	return &profile, nil
+	// upn://v1 profiles are no longer decrypted: the v1 format and its
+	// transports (UPN1 over TLS/WebSocket) were removed in M8. Only a
+	// upn://v2 profile from the server is accepted.
+	return nil, ErrLegacyProfile
 }

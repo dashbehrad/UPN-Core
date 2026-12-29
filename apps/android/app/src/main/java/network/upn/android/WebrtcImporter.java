@@ -56,12 +56,8 @@ final class WebrtcImporter {
         p.mtu = WebrtcInterfacePolicy.clampMtu(o.optInt("mtu", 0));
         p.fingerprint = o.optString("fingerprint_sha256", "").trim();
         p.dnsMode = "auto";
-        p.clientId = "";
-        p.authToken = "";
-        p.peerId = "";
 
         JSONArray endpoints = o.optJSONArray("endpoints");
-        StringBuilder all = new StringBuilder();
         String first = "";
         if (endpoints != null) {
             for (int i = 0; i < endpoints.length(); i++) {
@@ -74,13 +70,8 @@ final class WebrtcImporter {
                 if (address.isEmpty() || port <= 0 || port > 65535) {
                     continue;
                 }
-                String entry = address + ":" + port;
-                if (all.length() > 0) {
-                    all.append(',');
-                }
-                all.append(entry);
                 if (first.isEmpty()) {
-                    first = entry;
+                    first = address + ":" + port;
                 }
             }
         }
@@ -88,7 +79,6 @@ final class WebrtcImporter {
             throw new ProfileImporter.ImportException("The configuration has no server endpoint.");
         }
         p.endpoint = first;
-        p.endpoints = all.toString();
         p.createdAt = System.currentTimeMillis();
         return p;
     }

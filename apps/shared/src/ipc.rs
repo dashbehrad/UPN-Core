@@ -8,8 +8,8 @@ use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
 use crate::models::{
-    CanonicalProfile, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
-    MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot, TransportMode,
+    ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState, MetricsSnapshot,
+    ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -237,14 +237,9 @@ impl IpcClient {
         self.call("list_profiles", json!({})).await
     }
 
-    pub async fn import_profile(&self, profile: &CanonicalProfile) -> Result<ProfileSummary> {
-        self.call("import_profile", json!({ "profile": profile }))
-            .await
-    }
-
-    /// Import a `upn://` URI (v1 or v2). The Go core decodes v2 URIs and
-    /// verifies their Ed25519 signature, so the Rust side never needs the v2
-    /// signing primitives.
+    /// Import a `upn://v2/` URI. The Go core decrypts it and verifies the
+    /// Ed25519 signature, so the Rust side never needs any profile crypto. A
+    /// `upn://v1` URI is refused by the core with the reissue message.
     pub async fn import_profile_uri(&self, uri: &str, password: &str) -> Result<ProfileSummary> {
         self.call(
             "import_profile",
@@ -280,11 +275,6 @@ impl IpcClient {
 
     pub async fn set_mode(&self, mode: ConnectionMode) -> Result<StatusSnapshot> {
         self.call("set_mode", json!({ "mode": mode })).await
-    }
-
-    pub async fn set_transport(&self, transport: TransportMode) -> Result<StatusSnapshot> {
-        self.call("set_transport", json!({ "transport": transport }))
-            .await
     }
 
     /// Per-hop session counters (`get_stats`), used by the settings/status UI.

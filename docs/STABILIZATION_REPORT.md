@@ -1,4 +1,4 @@
-# Historical report — superseded by the pinned-TLS 1.0 behavior; the test results below are not current verification, and the earlier `clippy` pass claim was not confirmed.
+# Historical report — superseded by the WebRTC-only 1.0 behavior (the legacy transports were removed in M8); the test results below are not current verification, and the earlier `clippy` pass claim was not confirmed.
 
 # UPN-Core Stabilization Report
 

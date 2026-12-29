@@ -36,13 +36,11 @@ public class WebrtcImportTest {
         assertEquals("Phone", p.name);
         assertEquals(1120, p.mtu);
         assertEquals("203.0.113.5:3478", p.endpoint);
-        assertEquals("203.0.113.5:3478,203.0.113.5:8443", p.endpoints);
         assertEquals(FUTURE, p.expiresAt);
         assertTrue(p.fingerprint.startsWith("ab12cd34"));
         assertTrue(p.isV2());
         // A v2 profile needs no legacy Client ID: the credentials live in the signed profile JSON.
         assertTrue(p.hasCredentials());
-        assertFalse(p.hasClientId());
         assertTrue(p.webrtcProfileJson.contains("\"profile_id\""));
         assertTrue(p.createdAt > 0);
     }
@@ -108,21 +106,18 @@ public class WebrtcImportTest {
         assertEquals(v2.fingerprint, back.fingerprint);
         assertTrue(back.hasCredentials());
 
-        // Legacy profiles written by older versions have no v2 fields.
+        // Legacy v1 profiles written by older versions still load, but are not
+        // connectable: isV2() and hasCredentials() are both false.
         JSONObject legacyJson = new JSONObject();
         legacyJson.put("id", "old");
         legacyJson.put("name", "Old");
         legacyJson.put("client_id", "cid");
+        legacyJson.put("server_pin", "pin");
         Profile legacy = Profile.fromJson(legacyJson);
         assertFalse(legacy.isV2());
-        assertTrue(legacy.hasCredentials());
+        assertFalse(legacy.hasCredentials());
         assertEquals("", legacy.webrtcProfileJson);
         assertEquals(0L, legacy.expiresAt);
-
-        JSONObject legacyNoCreds = new JSONObject();
-        legacyNoCreds.put("id", "old2");
-        Profile noCreds = Profile.fromJson(legacyNoCreds);
-        assertFalse(noCreds.hasCredentials());
     }
 
     @Test
@@ -134,10 +129,16 @@ public class WebrtcImportTest {
             assertTrue(e.getMessage(), e.getMessage().contains("password"));
         }
         try {
+            ProfileImporter.importUri("upn://v1/AAAA", "pw");
+            fail("v1 URI accepted");
+        } catch (ProfileImporter.ImportException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("reissue a upn://v2 profile"));
+        }
+        try {
             ProfileImporter.importUri("upn://v3/AAAA", "pw");
             fail("unknown version accepted");
         } catch (ProfileImporter.ImportException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("Unsupported configuration version"));
+            assertTrue(e.getMessage(), e.getMessage().contains("reissue a upn://v2 profile"));
         }
         try {
             ProfileImporter.importUri("   ", "pw");
@@ -154,11 +155,15 @@ public class WebrtcImportTest {
     }
 
     @Test
-    public void profileJsonContainsNoLegacyCredentialsForV2() throws Exception {
+    public void storedProfileJsonCarriesNoLegacyCredentials() throws Exception {
         Profile p = WebrtcImporter.fromSummary(summary(1100, FUTURE));
         assertNotNull(p.webrtcProfileJson);
-        assertEquals("", p.clientId);
-        assertEquals("", p.authToken);
-        assertEquals("", p.peerId);
+        JSONObject stored = p.toJson();
+        assertFalse(stored.has("client_id"));
+        assertFalse(stored.has("auth_token"));
+        assertFalse(stored.has("peer_id"));
+        assertFalse(stored.has("server_pin"));
+        assertFalse(stored.has("endpoints"));
+        assertEquals("{\"protocol_version\":\"2\",\"profile_id\":\"prof-123\"}", p.webrtcProfileJson);
     }
 }

@@ -28,7 +28,7 @@ pub struct SettingsView<'a> {
     pub current_mode: ConnectionMode,
     pub status: &'a StatusSnapshot,
     pub stats: &'a StatsSnapshot,
-    /// Pinned DTLS fingerprint of the active `upn://v2` profile (empty for v1).
+    /// Pinned DTLS fingerprint of the active `upn://v2` profile (empty when disconnected).
     pub dtls_fingerprint: &'a str,
     pub split_mode: &'a str,
     pub split_selected_input: &'a str,
@@ -84,6 +84,12 @@ fn session_rows<'a, Message: 'a>(
         transport = format!("{transport} → {}", status.active_transport);
     }
     rows.push(kv_row(loc.t("settings.session_transport"), transport));
+    if !status.fallback_reason.is_empty() {
+        rows.push(kv_row(
+            loc.t("settings.session_fallback"),
+            status.fallback_reason.clone(),
+        ));
+    }
     if !status.endpoint.is_empty() {
         rows.push(kv_row(
             loc.t("settings.session_endpoint"),

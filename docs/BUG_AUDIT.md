@@ -1,4 +1,4 @@
-# Historical snapshot — superseded by the pinned-TLS 1.0 behavior documented in `SECURITY_MODEL.md` and `CHANGELOG.md`; findings below describe the earlier audited state.
+# Historical snapshot — superseded by the WebRTC-only 1.0 behavior documented in `SECURITY_MODEL.md` and `CHANGELOG.md`; findings below describe the earlier audited state (the legacy WSS/TCP transports and DPI code it mentions were removed in M8).
 
 # UPN-Core Repository Audit
 

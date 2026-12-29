@@ -31,6 +31,15 @@ jobs:
       - name: Test with race detector
         working-directory: core/go
         run: go test -race ./...
+      # WebRTC-only release builds use standard pion DTLS. The optional
+      # covert-dtls ClientHello mimicry is compiled behind the covertdtls tag
+      # with its own module file (go.covert.mod); the default go.mod/go.sum do
+      # not depend on it. Keep both variants building and tested.
+      - name: Build and test the covert-dtls variant
+        working-directory: core/go
+        run: |
+          go build -tags covertdtls -modfile=go.covert.mod ./cmd/upnd
+          go test -tags covertdtls -modfile=go.covert.mod ./internal/webrtc -count=1
 
   rust:
     name: Rust checks

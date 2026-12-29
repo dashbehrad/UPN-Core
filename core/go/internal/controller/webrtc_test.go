@@ -6,11 +6,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -763,32 +767,66 @@ func TestWebRTCProbeFailureNeverOperational(t *testing.T) {
 	}
 }
 
-// TestWebRTCTransportRejectsV1Profile: a v1 profile has no WebRTC endpoints;
-// selecting the WebRTC transport with one fails cleanly and tells the user to
-// re-import a upn://v2 profile.
+// TestWebRTCTransportRejectsV1Profile: the v1 profile path was removed in
+// M8. Importing a v1 profile is refused with the reissue message, and a v1
+// profile already sitting in profiles.json (written by an older build) fails
+// Connect with the same message, stage endpoint_unreachable and no server
+// contact.
 func TestWebRTCTransportRejectsV1Profile(t *testing.T) {
-	srv := startFakeUpn1(t, ctrlTestToken)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	v1 := config.CanonicalProfile{
+		AllowedTransports: []string{"wss", "tcp_tls"},
+		ClientCredentials: config.ClientCredentials{ClientID: "old-client", AuthToken: strings.Repeat("ab", 24)},
+		MTU:               1380,
+		ProfileID:         "v1-profile",
+		ProfileName:       "Old Gateway",
+		ProtocolVersion:   1,
+		ServerEndpoints:   []string{"203.0.113.9:8443"},
+		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.2/24"},
+	}
+	storeFile := filepath.Join(dir, "upn", "profiles.json")
+	if err := os.MkdirAll(filepath.Dir(storeFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"active_id": v1.ProfileID,
+		"entries":   []map[string]any{{"profile": v1, "last_connected_at": 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(storeFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	c := NewController()
 	if err := c.SetTransport(TransportWebRTC); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Profiles().Import(testProfile(srv.ln.Addr().String(), ctrlTestToken, srv.pin)); err != nil {
-		t.Fatalf("import v1 profile: %v", err)
+	// Re-importing the v1 profile through the API is refused.
+	if _, err := c.Profiles().Import(v1); !errors.Is(err, config.ErrLegacyProfile) {
+		t.Fatalf("Import(v1) error = %v, want ErrLegacyProfile", err)
 	}
+	// The stored v1 profile loads (old profiles.json) but cannot connect.
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	st := waitStateWithin(t, c, StateError, 5*time.Second)
-	if !strings.Contains(st.LastError, "upn://v2") {
-		t.Fatalf("last_error = %q, want a re-import hint", st.LastError)
+	for _, want := range []string{"upn://v1", "no longer supported", "reissue", "upn://v2"} {
+		if !strings.Contains(st.LastError, want) {
+			t.Fatalf("last_error = %q, want a reissue hint containing %q", st.LastError, want)
+		}
 	}
 	if st.Stage != StageEndpointUnreachable {
 		t.Fatalf("stage = %q", st.Stage)
 	}
-	if srv.sessionCount() != 0 {
-		t.Fatal("v1 server was contacted over the legacy transport")
+	if st.LocalProxyAddr != "" {
+		t.Fatalf("proxy exposed for a v1 profile: %s", st.LocalProxyAddr)
+	}
+	if c.Transport() != TransportWebRTC {
+		t.Fatalf("Transport() = %q", c.Transport())
 	}
 }
 
@@ -816,26 +854,44 @@ func TestWebRTCConnectCancelDuringProbe(t *testing.T) {
 	}
 }
 
-// TestWebRTCSetTransportAndStatsShape checks the new transport name and the
-// get_stats JSON shape (field names the IPC clients rely on).
+// TestWebRTCSetTransportAndStatsShape: WebRTC is the only transport since
+// M8. "webrtc" is accepted, the removed names are refused with a message that
+// says so, and Transport() always reports "webrtc".
 func TestWebRTCSetTransportAndStatsShape(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	c := NewController()
+	if got := c.Transport(); got != TransportWebRTC {
+		t.Fatalf("default Transport() = %q, want webrtc", got)
+	}
 	if err := c.SetTransport("webrtc"); err != nil {
 		t.Fatalf("SetTransport(webrtc): %v", err)
 	}
 	if got := c.Transport(); got != TransportWebRTC {
 		t.Fatalf("Transport() = %q", got)
 	}
-	if err := c.SetTransport("bogus"); err == nil {
-		t.Fatal("bogus transport accepted")
+	for _, removed := range []string{"tcp", "wss", "bogus"} {
+		err := c.SetTransport(removed)
+		if err == nil {
+			t.Fatalf("SetTransport(%q) succeeded, want error", removed)
+		}
+		if !strings.Contains(err.Error(), "WebRTC only") {
+			t.Fatalf("SetTransport(%q) error = %v, want a WebRTC-only explanation", removed, err)
+		}
 	}
-	// Legacy transports are still selectable until M8.
-	if err := c.SetTransport(TransportTCP); err != nil {
-		t.Fatalf("SetTransport(tcp): %v", err)
+	if got := c.Transport(); got != TransportWebRTC {
+		t.Fatalf("Transport() after rejected changes = %q", got)
 	}
-	if err := c.SetTransport(TransportWSS); err != nil {
-		t.Fatalf("SetTransport(wss): %v", err)
+	// get_stats shape: the removed DPI vector field is gone and fallback_reason
+	// is present (empty unless TUN fell back to System Proxy).
+	raw, err := json.Marshal(c.Stats())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "dpi_vector") || strings.Contains(string(raw), "transport_tcp") {
+		t.Fatalf("stats still expose removed fields: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"transport":"webrtc"`) {
+		t.Fatalf("stats missing transport=webrtc: %s", raw)
 	}
 }

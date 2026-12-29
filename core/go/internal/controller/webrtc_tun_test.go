@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -403,10 +404,13 @@ func TestTUNLeaseChangeReconfiguresAdapter(t *testing.T) {
 	}
 }
 
-// TestTUNModeActivationFailureFailsConnect: when the adapter cannot be
-// created (not elevated, driver missing) the attempt ends in Error with stage
-// data_plane_failed and no session is left open.
-func TestTUNModeActivationFailureFailsConnect(t *testing.T) {
+// TestTUNModeActivationFailureFallsBackToSystemProxy: TUN is the default mode
+// for upn://v2 profiles. When the adapter cannot be created (not elevated,
+// driver missing) the same session falls back to System Proxy: the connection
+// reaches DataPlaneOperational with active_transport "webrtc", a LocalProxy
+// address, the TUN adapter left inactive, status.fallback_reason explaining
+// why, and a tun_fallback event for the UI.
+func TestTUNModeActivationFailureFallsBackToSystemProxy(t *testing.T) {
 	dp := newPongDataPlane(true)
 	l := startWebRTCListener(t, dp)
 	c, _ := newWebRTCController(t, l)
@@ -416,26 +420,112 @@ func TestTUNModeActivationFailureFailsConnect(t *testing.T) {
 	if err := c.SetMode(ModeTUN); err != nil {
 		t.Fatal(err)
 	}
+	events := make(chan Event, 32)
+	sub := c.Subscribe()
+	go func() {
+		for ev := range sub {
+			select {
+			case events <- ev:
+			default:
+			}
+		}
+	}()
 	if err := c.Connect(""); err != nil {
 		t.Fatal(err)
 	}
-	st := waitStateWithin(t, c, StateError, 15*time.Second)
-	if st.Stage != StageDataPlaneFailed {
-		t.Fatalf("stage = %q, want %q", st.Stage, StageDataPlaneFailed)
+	st := waitStateWithin(t, c, StateDataPlaneOperational, 15*time.Second)
+	if st.Mode != ModeSystemProxy {
+		t.Fatalf("mode = %q, want %q after TUN fallback", st.Mode, ModeSystemProxy)
 	}
-	if st.SessionVerified || st.ActiveTransport != "" {
-		t.Fatalf("failed TUN activation left state: %+v", st)
+	if st.ActiveTransport != transportiface.TransportWebRTC {
+		t.Fatalf("active_transport = %q, want %q", st.ActiveTransport, transportiface.TransportWebRTC)
+	}
+	if !st.SessionVerified {
+		t.Fatal("session not verified after fallback")
+	}
+	for _, want := range []string{"tun_unavailable", "privileges"} {
+		if !strings.Contains(st.FallbackReason, want) {
+			t.Fatalf("fallback_reason = %q, want it to mention %q", st.FallbackReason, want)
+		}
+	}
+	if st.LastError != "" {
+		t.Fatalf("last_error = %q, want empty (fallback is not an error)", st.LastError)
+	}
+	if st.LocalProxyAddr == "" {
+		t.Fatal("fallback exposed no LocalProxy address")
 	}
 	if c.TUN().Status().Active {
 		t.Fatal("tunnel manager active after failed activation")
 	}
-	// The session that was opened for the probe must be closed on the server.
-	deadline := time.Now().Add(3 * time.Second)
+	// The fallback event reaches subscribers.
+	sawFallback := false
+	deadline := time.After(2 * time.Second)
+	for !sawFallback {
+		select {
+		case ev := <-events:
+			if ev.Type == "tun_fallback" {
+				if p, _ := ev.Payload.(string); !strings.Contains(p, "tun_unavailable") {
+					t.Fatalf("tun_fallback payload = %v", ev.Payload)
+				}
+				sawFallback = true
+			}
+		case <-deadline:
+			t.Fatal("no tun_fallback event emitted")
+		}
+	}
+	// The LocalProxy on the fallback session carries real traffic (s-N stream).
+	echo := rawTCPServer(t, func(conn net.Conn) {
+		_, _ = io.Copy(conn, conn)
+		_ = conn.Close()
+	})
+	conn := socks5Connect(t, st.LocalProxyAddr, echo)
+	if _, err := conn.Write([]byte("fallback-data")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len("fallback-data"))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "fallback-data" {
+		t.Fatalf("echo through fallback proxy: %q, %v", buf, err)
+	}
+	_ = conn.Close()
+
+	if err := c.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	after := c.Status()
+	if after.State != StateDisconnected || after.FallbackReason != "" || after.LocalProxyAddr != "" {
+		t.Fatalf("after disconnect: %+v", after)
+	}
+	// The session is closed on the server after disconnect.
+	deadline2 := time.Now().Add(3 * time.Second)
 	for len(l.Sessions()) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("server sessions still open after failed TUN activation: %d", len(l.Sessions()))
+		if time.Now().After(deadline2) {
+			t.Fatalf("server sessions still open after disconnect: %d", len(l.Sessions()))
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestDefaultModeIsTUN: a fresh controller defaults to TUN mode (the primary
+// desktop transport for upn://v2 profiles since M8) and still offers System
+// Proxy as the secondary mode.
+func TestDefaultModeIsTUN(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	c := NewController()
+	if got := c.Mode(); got != ModeTUN {
+		t.Fatalf("default Mode() = %q, want %q", got, ModeTUN)
+	}
+	if got := c.Status().Mode; got != ModeTUN {
+		t.Fatalf("Status().Mode = %q, want %q", got, ModeTUN)
+	}
+	if err := c.SetMode(ModeSystemProxy); err != nil {
+		t.Fatalf("SetMode(system_proxy): %v", err)
+	}
+	if got := c.Mode(); got != ModeSystemProxy {
+		t.Fatalf("Mode() = %q after switch", got)
+	}
+	if err := c.SetMode(ModeTUN); err != nil {
+		t.Fatalf("SetMode(tun): %v", err)
 	}
 }
 

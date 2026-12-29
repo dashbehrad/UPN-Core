@@ -403,8 +403,8 @@ func TestImportProfileV2(t *testing.T) {
 	if _, err := ImportProfile(uri, "wrong password"); err == nil || !strings.Contains(err.Error(), "decrypt") {
 		t.Fatalf("wrong password error = %v", err)
 	}
-	if _, err := ImportProfile("upn://v1/AAAA", "x"); err == nil || !strings.Contains(err.Error(), "v2") {
-		t.Fatalf("v1 URI error = %v", err)
+	if _, err := ImportProfile("upn://v1/AAAA", "x"); err == nil || !strings.Contains(err.Error(), "reissue") || !strings.Contains(err.Error(), "upn://v2") {
+		t.Fatalf("v1 URI error = %v, want a reissue hint", err)
 	}
 	if _, err := ImportProfile("not-a-uri", "x"); err == nil {
 		t.Fatal("expected error for a non-URI")
@@ -749,8 +749,8 @@ func TestConnectRejectsNonV2Profile(t *testing.T) {
 		ServerEndpoints:   []string{"127.0.0.1:9443"},
 	}
 	b, _ := json.Marshal(v1)
-	if _, err := Connect(string(b), &Config{}); err == nil {
-		t.Fatal("Connect must refuse a v1 profile")
+	if _, err := Connect(string(b), &Config{}); err == nil || !strings.Contains(err.Error(), "reissue") {
+		t.Fatalf("Connect(v1) error = %v, want a reissue hint", err)
 	}
 	if _, err := Connect("{not json", &Config{}); err == nil {
 		t.Fatal("Connect must refuse malformed JSON")

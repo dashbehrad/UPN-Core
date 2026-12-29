@@ -147,15 +147,6 @@ func TestAttachClientKeepLease(t *testing.T) {
 	if reservedAfter {
 		t.Fatal("Release did not free the lease")
 	}
-	// AttachClient (the legacy path) still releases on detach.
-	ip2, _ := srv.Reserve()
-	srv.AttachClient(ip2, func([]byte) {})()
-	srv.mu.Lock()
-	_, reserved2 := srv.reserved[ip2]
-	srv.mu.Unlock()
-	if reserved2 {
-		t.Fatal("AttachClient detach no longer releases the lease")
-	}
 }
 
 // TestTxQueueDropped: a full client channel drops the packet and counts it.

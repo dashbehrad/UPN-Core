@@ -14,7 +14,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use upn_shared::configuration::{import_from_file, import_from_uri, is_upn_uri, is_v2_uri};
+use upn_shared::configuration::{is_upn_uri, is_v2_uri, validate_v2_uri};
 use upn_shared::ipc::IpcClient;
 
 use crate::app::{InputMode, TuiApp, TuiTab};
@@ -49,7 +49,7 @@ enum Commands {
     Disconnect,
     /// List available configurations
     Profiles,
-    /// Import a UPN configuration (upn://v1/..., upn://v2/... or .upn file)
+    /// Import a UPN configuration (upn://v2/... or a .upn file containing one)
     Import { configuration: String },
     /// Run network diagnostics
     Diagnose,
@@ -148,7 +148,7 @@ async fn main() {
             Ok(list) => {
                 for p in list {
                     let mark = if p.active { "*" } else { " " };
-                    let format = if p.is_webrtc() { "v2/webrtc" } else { "v1" };
+                    let format = "v2/webrtc";
                     println!(
                         "[{mark}] {} ({}) — {format} — sha256:{}",
                         p.profile_name, p.profile_id, p.fingerprint_sha256
@@ -161,6 +161,20 @@ async fn main() {
             }
         },
         Some(Commands::Import { configuration }) => {
+            // Only `upn://v2/` URIs exist since M8. The Go core decrypts the
+            // URI, checks the Ed25519 signature and stores the profile; the
+            // old local v1 importer (Argon2id + XChaCha20) was removed.
+            let candidate = if is_upn_uri(&configuration) {
+                configuration.trim().to_string()
+            } else {
+                std::fs::read_to_string(&configuration)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            if let Err(e) = validate_v2_uri(&candidate) {
+                eprintln!("Import failed: {e}");
+                std::process::exit(1);
+            }
             let password = match prompt_hidden_password("Configuration password") {
                 Ok(p) => p,
                 Err(e) => {
@@ -168,50 +182,13 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            // A `upn://v2/...` URI (pasted directly or read from a `.upn` file)
-            // is decrypted, signature-checked and stored by the Go core, which
-            // owns the Ed25519 profile verification keys, so it goes through
-            // IPC as-is instead of the local v1 importer.
-            let v2_uri = if is_upn_uri(&configuration) {
-                Some(configuration.clone())
-            } else {
-                std::fs::read_to_string(&configuration)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| is_upn_uri(s))
-            }
-            .filter(|u| is_v2_uri(u));
-            if let Some(uri) = v2_uri {
-                match ipc.import_profile_uri(&uri, &password).await {
-                    Ok(sum) => println!(
-                        "Imported '{}' (WebRTC v2, sha256: {})",
-                        sum.profile_name, sum.fingerprint_sha256
-                    ),
-                    Err(e) => {
-                        eprintln!("Core import failed: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            let prof_res = if is_upn_uri(&configuration) {
-                import_from_uri(&configuration, &password)
-            } else {
-                import_from_file(std::path::Path::new(&configuration), &password)
-            };
-            match prof_res {
-                Ok(prof) => match ipc.import_profile(&prof).await {
-                    Ok(sum) => println!(
-                        "Imported '{}' (sha256: {})",
-                        sum.profile_name, sum.fingerprint_sha256
-                    ),
-                    Err(e) => {
-                        eprintln!("Core import failed: {e}");
-                        std::process::exit(1);
-                    }
-                },
+            match ipc.import_profile_uri(&candidate, &password).await {
+                Ok(sum) => println!(
+                    "Imported '{}' (WebRTC v2, sha256: {})",
+                    sum.profile_name, sum.fingerprint_sha256
+                ),
                 Err(e) => {
-                    eprintln!("Import failed: {e}");
+                    eprintln!("Core import failed: {e}");
                     std::process::exit(1);
                 }
             }
@@ -258,11 +235,6 @@ fn handle_server_command(action: ServerCommands) {
         ServerCommands::Status => match std::fs::read_to_string(SERVER_CONFIG_PATH) {
             Ok(raw) => {
                 println!("{raw}");
-                if let Ok(pin) = std::fs::read_to_string(server_mgmt::SERVER_PIN_PATH) {
-                    if !pin.trim().is_empty() {
-                        println!("Server certificate pin: {}", pin.trim());
-                    }
-                }
                 if let Ok(pin) = std::fs::read_to_string(server_mgmt::WEBRTC_PIN_PATH) {
                     if !pin.trim().is_empty() {
                         println!("WebRTC DTLS fingerprint: {}", pin.trim());
@@ -407,16 +379,13 @@ async fn tui_loop(
                                     Err(e) => app.message = Some(e.to_string()),
                                 }
                             } else {
-                                match import_from_uri(&uri, &app.pass_buf) {
-                                    Ok(prof) => match ipc.import_profile(&prof).await {
-                                        Ok(sum) => {
-                                            app.message =
-                                                Some(format!("Imported {}", sum.profile_name))
-                                        }
-                                        Err(e) => app.message = Some(e.to_string()),
-                                    },
-                                    Err(e) => app.message = Some(e.to_string()),
-                                }
+                                // v1 profiles are gone: show the reissue hint.
+                                app.message = Some(
+                                    validate_v2_uri(&uri)
+                                        .err()
+                                        .map(|e| e.to_string())
+                                        .unwrap_or_default(),
+                                );
                             }
                             app.uri_buf.clear();
                             app.pass_buf.clear();

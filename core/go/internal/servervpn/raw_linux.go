@@ -3,11 +3,9 @@
 package servervpn
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -33,7 +31,8 @@ const (
 	ifFFlagNoPi   = 0x1000
 )
 
-// Config describes the server-side TUN device used by the UPN2 raw IPv4 tunnel.
+// Config describes the server-side TUN device shared by every WebRTC tunnel
+// session.
 type Config struct {
 	Interface string
 	Subnet    string
@@ -362,78 +361,16 @@ func (s *RawServer) Release(ip [4]byte) {
 	s.mu.Unlock()
 }
 
-// Handle relays framed IP packets between conn and the shared TUN device until
-// the connection closes.
-func (s *RawServer) Handle(conn net.Conn, br *bufio.Reader, ip [4]byte) {
-	c := &rawClient{
-		send: make(chan []byte, 512),
-		done: make(chan struct{}),
-	}
-	s.mu.Lock()
-	s.clients[ip] = c
-	s.mu.Unlock()
-	defer func() {
-		c.doneOnce.Do(func() { close(c.done) })
-		s.mu.Lock()
-		delete(s.clients, ip)
-		s.mu.Unlock()
-	}()
-
-	go func() {
-		for {
-			select {
-			case pkt := <-c.send:
-				frame := make([]byte, 2+len(pkt))
-				binary.BigEndian.PutUint16(frame[:2], uint16(len(pkt)))
-				copy(frame[2:], pkt)
-				if _, err := conn.Write(frame); err != nil {
-					s.stats.txWriteErr.Add(1)
-					_ = conn.Close()
-					return
-				}
-				s.stats.txWritten.Add(1)
-			case <-c.done:
-				return
-			}
-		}
-	}()
-
-	for {
-		var hdr [2]byte
-		if _, err := io.ReadFull(br, hdr[:]); err != nil {
-			return
-		}
-		plen := int(binary.BigEndian.Uint16(hdr[:]))
-		if plen < 20 {
-			return
-		}
-		pkt := make([]byte, plen)
-		if _, err := io.ReadFull(br, pkt); err != nil {
-			return
-		}
-		if err := s.handleClientPacket(c, ip, pkt); err != nil {
-			return
-		}
-	}
-}
-
-// AttachClient delivers TUN packets addressed to ip to deliver and returns a
-// cleanup function that removes the client and releases its address. It is
-// used by the UDP raw tunnel, where packets are delivered as datagrams instead
-// of over a TCP stream.
-func (s *RawServer) AttachClient(ip [4]byte, deliver func([]byte)) func() {
-	return s.attachClient(ip, deliver, false)
-}
-
-// AttachClientKeepLease is AttachClient for the WebRTC data plane: the
-// cleanup function detaches the deliver callback but leaves ip reserved, so a
-// session that resumes within the listener's resume grace can attach to the
-// same address. The lease is freed by Release once the grace expires.
+// AttachClientKeepLease delivers TUN packets addressed to ip to deliver and
+// returns a cleanup function that detaches the deliver callback but leaves ip
+// reserved, so a session that resumes within the listener's resume grace can
+// attach to the same address. The lease is freed by Release once the grace
+// expires.
 func (s *RawServer) AttachClientKeepLease(ip [4]byte, deliver func([]byte)) func() {
-	return s.attachClient(ip, deliver, true)
+	return s.attachClient(ip, deliver)
 }
 
-func (s *RawServer) attachClient(ip [4]byte, deliver func([]byte), keepLease bool) func() {
+func (s *RawServer) attachClient(ip [4]byte, deliver func([]byte)) func() {
 	c := &rawClient{
 		send: make(chan []byte, 512),
 		done: make(chan struct{}),
@@ -459,9 +396,6 @@ func (s *RawServer) attachClient(ip [4]byte, deliver func([]byte), keepLease boo
 			s.mu.Lock()
 			if cur, ok := s.clients[ip]; ok && cur == c {
 				delete(s.clients, ip)
-			}
-			if !keepLease {
-				delete(s.reserved, ip)
 			}
 			s.mu.Unlock()
 		})

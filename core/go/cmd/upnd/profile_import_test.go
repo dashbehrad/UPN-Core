@@ -77,3 +77,22 @@ func TestImportProfileURIV2(t *testing.T) {
 		t.Fatal("empty URI accepted")
 	}
 }
+
+// A upn://v1 URI gets the migration message and stores nothing.
+func TestImportProfileURIV1GetsReissueMessage(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	store := profile.NewStore()
+	_, err := importProfileURI(store, "upn://v1/eyJ2ZXJzaW9uIjoxfQ", "cli-pass")
+	if err == nil {
+		t.Fatal("v1 URI accepted")
+	}
+	for _, want := range []string{"upn://v1", "no longer supported", "reissue", "upn://v2", "server"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("v1 import error %q missing %q", err, want)
+		}
+	}
+	if len(store.List()) != 0 {
+		t.Fatalf("store not empty after v1 rejection: %+v", store.List())
+	}
+}

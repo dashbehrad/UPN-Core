@@ -3,7 +3,6 @@ module github.com/upn-network/upn/core/go
 go 1.26.0
 
 require (
-	github.com/gorilla/websocket v1.5.3
 	github.com/pion/ice/v4 v4.4.11
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/transport/v5 v5.1.7

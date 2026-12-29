@@ -4,7 +4,6 @@ go 1.26.0
 
 require (
 	github.com/Psiphon-Labs/covert-dtls v0.0.0-20260423180104-2d3b15cbc8be
-	github.com/gorilla/websocket v1.5.3
 	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/ice/v4 v4.4.11
 	github.com/pion/stun/v4 v4.0.1

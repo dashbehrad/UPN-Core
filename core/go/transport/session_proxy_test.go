@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -369,9 +370,10 @@ func TestLocalProxyStreamOpenFailureIsReported(t *testing.T) {
 	}
 }
 
-// TestLocalProxyWithoutSessionStillDirect: with no upstream and no session the
-// proxy keeps its legacy direct behaviour.
-func TestLocalProxyWithoutSessionStillDirect(t *testing.T) {
+// TestLocalProxyWithoutSessionRefuses: WebRTC is the only upstream since M8.
+// With no session installed the proxy must refuse the request with a SOCKS5
+// failure reply instead of silently dialing the target directly.
+func TestLocalProxyWithoutSessionRefuses(t *testing.T) {
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("direct"))
 	}))
@@ -383,7 +385,28 @@ func TestLocalProxyWithoutSessionStillDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Stop() })
-	if body := httpBody(t, socks5Dial(t, addr, target), target); body != "direct" {
-		t.Fatalf("body = %q", body)
+	c := dialProxy(t, addr)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	g := make([]byte, 2)
+	if _, err := io.ReadFull(c, g); err != nil {
+		t.Fatal(err)
+	}
+	host, portStr, _ := net.SplitHostPort(target)
+	port, _ := strconv.Atoi(portStr)
+	req := []byte{5, 1, 0, 1}
+	req = append(req, net.ParseIP(host).To4()...)
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := c.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(c, head); err != nil {
+		t.Fatalf("socks5 failure reply: %v", err)
+	}
+	if head[1] == 0 {
+		t.Fatalf("SOCKS5 succeeded without a session: %v", head)
 	}
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -155,8 +154,8 @@ func TestEnrollClientEmitsVerifiableV2Profile(t *testing.T) {
 	if len(prof2.ClientCredentials.AuthToken) != 48 {
 		t.Fatalf("token length %d", len(prof2.ClientCredentials.AuthToken))
 	}
-	if !validAuthToken(prof2.ClientCredentials.AuthToken) {
-		t.Fatalf("token %q is not accepted by the legacy token validator", prof2.ClientCredentials.AuthToken)
+	if _, err := hex.DecodeString(prof2.ClientCredentials.AuthToken); err != nil {
+		t.Fatalf("token %q is not hex: %v", prof2.ClientCredentials.AuthToken, err)
 	}
 
 	// clients.json: old record preserved verbatim, new records parseable by
@@ -185,9 +184,13 @@ func TestEnrollClientEmitsVerifiableV2Profile(t *testing.T) {
 	for i, prof := range []*config.CanonicalProfile{prof1, prof2} {
 		rec := recs[i+1]
 		tok := prof.ClientCredentials.AuthToken
-		sum := sha256.Sum256([]byte(tok))
-		if rec.ClientID != prof.ProfileID || rec.AuthTokenSHA256 != hex.EncodeToString(sum[:]) {
-			t.Fatalf("record %d: id/sha mismatch: %+v", i, rec)
+		if rec.ClientID != prof.ProfileID {
+			t.Fatalf("record %d: id mismatch: %+v", i, rec)
+		}
+		// auth_token_sha256 stays in the record for auditing, but the daemon
+		// itself only needs credential_key.
+		if generic[i+1]["auth_token_sha256"] == "" {
+			t.Fatalf("record %d: auth_token_sha256 missing", i)
 		}
 		if rec.CredentialKey != hex.EncodeToString(webrtc.CredentialKey(tok)) {
 			t.Fatalf("record %d: credential_key mismatch", i)

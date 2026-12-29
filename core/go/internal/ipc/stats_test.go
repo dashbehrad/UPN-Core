@@ -127,8 +127,8 @@ func v2URI(t *testing.T, password string) (string, string) {
 
 // TestIPCGetStatsAndV2Import covers the M3 IPC changes: get_stats exists and
 // reports the controller state and transport; import_profile accepts a
-// upn://v2 URI (password-protected); set_transport accepts "webrtc" while the
-// legacy transports keep working.
+// upn://v2 URI (password-protected); the removed set_transport/set_dpi_vector
+// operations are rejected as unknown.
 func TestIPCGetStatsAndV2Import(t *testing.T) {
 	c, _ := newIPCClient(t)
 
@@ -150,22 +150,22 @@ func TestIPCGetStatsAndV2Import(t *testing.T) {
 		}
 	}
 
-	// set_transport webrtc is accepted; legacy values stay valid.
+	// Transport selection is gone: WebRTC is the only transport. set_transport
+	// and set_dpi_vector are unknown operations, and status always reports
+	// transport "webrtc".
 	var st controller.StatusSnapshot
-	c.doOK("set_transport", map[string]string{"transport": "webrtc"}, &st)
+	c.doOK("get_stats", nil, &st)
 	if st.Transport != "webrtc" {
-		t.Fatalf("transport after set_transport = %q", st.Transport)
+		t.Fatalf("transport = %q, want webrtc", st.Transport)
 	}
-	c.doOK("set_transport", map[string]string{"transport": "wss"}, &st)
-	if st.Transport != "wss" {
-		t.Fatalf("transport = %q", st.Transport)
+	if got := c.do("set_transport", map[string]string{"transport": "webrtc"}); got.Success ||
+		got.Error == nil || got.Error.Code != "InvalidRequest" || !strings.Contains(got.Error.Detail, "unknown operation") {
+		t.Fatalf("set_transport response: %+v", got)
 	}
-	c.doOK("set_transport", map[string]string{"transport": "tcp"}, &st)
-	c.doOK("set_transport", map[string]string{"transport": "webrtc"}, &st)
-	if bad := c.do("set_transport", map[string]string{"transport": "carrier-pigeon"}); bad.Success {
-		t.Fatal("bogus transport accepted")
+	if got := c.do("set_dpi_vector", map[string]string{"vector": "chrome"}); got.Success ||
+		got.Error == nil || got.Error.Code != "InvalidRequest" {
+		t.Fatalf("set_dpi_vector response: %+v", got)
 	}
-
 	// import_profile with a upn://v2 URI.
 	uri, id := v2URI(t, "ipc-pass")
 	var sum struct {

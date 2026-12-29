@@ -3,7 +3,6 @@
 package servervpn
 
 import (
-	"bufio"
 	"errors"
 	"net"
 
@@ -25,7 +24,7 @@ type RawServer struct {
 	stats rawStats
 }
 
-var errUnsupported = errors.New("UPN2 raw IP tunnel is supported on Linux servers only")
+var errUnsupported = errors.New("the raw IP tunnel is supported on Linux servers only")
 
 func New(Config) (*RawServer, error) {
 	return nil, errUnsupported
@@ -34,12 +33,6 @@ func New(Config) (*RawServer, error) {
 func (*RawServer) Reserve() ([4]byte, error) { return [4]byte{}, errUnsupported }
 
 func (*RawServer) Release([4]byte) {}
-
-func (*RawServer) Handle(net.Conn, *bufio.Reader, [4]byte) {}
-
-func (*RawServer) AttachClient([4]byte, func([]byte)) func() {
-	return func() {}
-}
 
 func (*RawServer) AttachClientKeepLease([4]byte, func([]byte)) func() {
 	return func() {}

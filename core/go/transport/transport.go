@@ -1,3 +1,11 @@
+// Package transport is the local loopback proxy used by System Proxy mode:
+// it accepts SOCKS5 and HTTP proxy connections from local applications and
+// carries each one as an s-N stream on the active WebRTC session
+// (transportiface.Session). Split-tunneling bypasses go out directly.
+//
+// The legacy UPN1-over-TLS/WebSocket upstreams, their connection pool, the
+// certificate pinning and the DPI-evasion vectors were removed in M8: the only
+// upstream is a WebRTC session.
 package transport
 
 import (
@@ -16,51 +24,21 @@ import (
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
-type Kind string
-
-const (
-	KindQUIC   Kind = "quic"
-	KindTCPTLS Kind = "tcp_tls"
-	KindWSTLS  Kind = "ws_tls"
-	KindRelay  Kind = "relay"
-)
-
+// LocalProxy is the loopback SOCKS5/HTTP proxy that carries proxied
+// connections over s-N streams of the active session.
 type LocalProxy struct {
-	mu               sync.Mutex
-	listener         net.Listener
-	addr             string
-	running          bool
-	upstreamEndpoint string
-	serverPeerID     string
-	clientID         string
-	authToken        string
-	serverPin        string
-	transportMode    string
-	dpiVectorName    string
-	splitMode        string
-	splitSelected    []string
-	pool             *warmPool
-	poolKey          string
+	mu            sync.Mutex
+	listener      net.Listener
+	addr          string
+	running       bool
+	splitMode     string
+	splitSelected []string
 	// session is the WebRTC (transportiface) session used as the upstream:
-	// when set, dialUpstream opens an s-N stream on it instead of the legacy
-	// UPN1 pool. The legacy path stays until M8.
+	// dialUpstream opens an s-N stream on it.
 	session transportiface.Session
 	rxBytes atomic.Uint64
 	txBytes atomic.Uint64
 	cancel  context.CancelFunc
-}
-
-// SetTransportMode selects the upstream transport: "tcp" or "wss" (TLS
-// WebSocket). "ws" is accepted as a legacy alias for "wss".
-func (p *LocalProxy) SetTransportMode(mode string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	switch mode {
-	case "wss", "ws":
-		p.transportMode = "wss"
-	default:
-		p.transportMode = "tcp"
-	}
 }
 
 func NewLocalProxy() *LocalProxy {
@@ -68,112 +46,33 @@ func NewLocalProxy() *LocalProxy {
 }
 
 // SetSession installs the tunnel session that carries new proxied
-// connections. nil clears it (the legacy UPN1 pool is used again when an
-// upstream endpoint is configured).
+// connections. nil clears it: proxied connections then fail (unless the
+// split-tunnel rules bypass them to a direct dial).
 func (p *LocalProxy) SetSession(s transportiface.Session) {
 	p.mu.Lock()
 	p.session = s
 	p.mu.Unlock()
 }
 
-func (p *LocalProxy) SetUpstream(endpoint, serverPeerID, clientID, authToken, serverPin string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.upstreamEndpoint = endpoint
-	p.serverPeerID = serverPeerID
-	p.clientID = clientID
-	p.authToken = authToken
-	p.serverPin = serverPin
-}
-
-// upn1Header builds the UPN1 control line. Newer clients append their
-// enrollment auth token so the server can bind the session to the credential.
-func upn1Header(peerID, clientID, target, authToken string) string {
-	if authToken != "" {
-		return fmt.Sprintf("UPN1 %s %s %s %s\n", peerID, clientID, target, authToken)
-	}
-	return fmt.Sprintf("UPN1 %s %s %s\n", peerID, clientID, target)
-}
-
-// handshakeUPN1 writes the UPN1 control line on conn and waits for the reply.
-func handshakeUPN1(ctx context.Context, conn net.Conn, peerID, clientID, target, authToken string) (net.Conn, string, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-	if _, err := conn.Write([]byte(upn1Header(peerID, clientID, target, authToken))); err != nil {
-		_ = conn.Close()
-		return nil, "", err
-	}
-	br := bufio.NewReaderSize(conn, 256)
-	raw, err := br.ReadSlice('\n')
-	if err != nil {
-		_ = conn.Close()
-		if errors.Is(err, bufio.ErrBufferFull) {
-			return nil, "", errors.New("upstream handshake response too long")
-		}
-		if errors.Is(err, io.EOF) {
-			return nil, "", errors.New("upstream closed before tunnel handshake")
-		}
-		return nil, "", err
-	}
-	line := string(raw)
-	_ = conn.SetDeadline(time.Time{})
-	resp := strings.TrimSpace(line)
-	if strings.HasPrefix(resp, "OK") {
-		if br.Buffered() > 0 {
-			return &bufferedConn{Conn: conn, reader: br}, resp, nil
-		}
-		return conn, resp, nil
-	}
-	_ = conn.Close()
-	return nil, resp, fmt.Errorf("upstream rejected tunnel: %s", resp)
-}
-
-// bufferedConn preserves bytes already read past the handshake line.
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
-}
-
 func (p *LocalProxy) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
-	p.mu.Lock()
-	endpoint := p.upstreamEndpoint
-	peerID := p.serverPeerID
-	clientID := p.clientID
-	authToken := p.authToken
-	serverPin := p.serverPin
-	transportMode := p.transportMode
-	session := p.session
-	p.mu.Unlock()
-
-	if endpoint == "" {
-		if session == nil {
-			dialer := &net.Dialer{Timeout: 8 * time.Second}
-			return dialer.DialContext(ctx, "tcp", target)
-		}
-	}
 	if p.shouldBypass(ctx, target) {
 		return p.dialDirect(ctx, target)
 	}
-	if session != nil {
-		st, err := session.OpenStream(ctx, target)
-		if err != nil {
-			return nil, err
-		}
-		return &streamConn{Stream: st}, nil
+	p.mu.Lock()
+	session := p.session
+	p.mu.Unlock()
+	if session == nil {
+		return nil, errors.New("no active tunnel session")
 	}
-	if transportMode == "wss" || transportMode == "ws" {
-		return p.dialWSPooled(ctx, endpoint, peerID, clientID, target, authToken, serverPin)
+	st, err := session.OpenStream(ctx, target)
+	if err != nil {
+		return nil, err
 	}
-	return p.dialTCPPooled(ctx, endpoint, peerID, clientID, target, authToken, serverPin)
+	return &streamConn{Stream: st}, nil
 }
 
 // streamConn adapts a transportiface.Stream (an s-N stream on a WebRTC
-// session) to net.Conn so the relay code is shared with the legacy upstreams.
+// session) to net.Conn so the relay code treats it like any other connection.
 // Deadlines are not supported by the stream (the session's own idle timeout
 // bounds it) and are accepted as no-ops.
 type streamConn struct {
@@ -217,12 +116,6 @@ func (p *LocalProxy) Start(bindAddr string) (string, error) {
 func (p *LocalProxy) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	pool := p.pool
-	p.pool = nil
-	p.poolKey = ""
-	if pool != nil {
-		pool.close()
-	}
 	if !p.running {
 		return nil
 	}
@@ -442,6 +335,15 @@ func (cw *countingWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// copyClientToUpstream relays the local client stream to the tunnel. The
+// upstream is always an s-N stream (SCTP inside DTLS): there is no TCP urgent
+// byte or segment to shape, and the legacy DPI-evasion vectors are gone, so
+// the bytes are relayed untouched.
+func (p *LocalProxy) copyClientToUpstream(upstream net.Conn, br *bufio.Reader) error {
+	_, err := io.Copy(&countingWriter{w: upstream, counter: &p.txBytes}, br)
+	return err
+}
+
 func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -473,63 +375,4 @@ func (p *LocalProxy) relay(client net.Conn, br *bufio.Reader, upstream net.Conn)
 		}
 	}()
 	wg.Wait()
-}
-
-// ProbeEndpoint performs a real TCP dial to measure RTT and verify reachability.
-func ProbeEndpoint(ctx context.Context, endpoint string) (time.Duration, error) {
-	start := time.Now()
-	d := net.Dialer{Timeout: 3 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", endpoint)
-	if err != nil {
-		return 0, err
-	}
-	_ = conn.Close()
-	return time.Since(start), nil
-}
-
-var (
-	// ErrHandshakeRejected means the server refused our identity or token.
-	ErrHandshakeRejected = errors.New("server rejected tunnel credentials")
-)
-
-// VerifySession performs the UPN1 control handshake with the reserved "-"
-// target: the server authenticates the peer and client token, then confirms
-// the path with OK without dialing anything. This separates "endpoint
-// reachable" from "authenticated tunnel session established".
-//
-// It dials through the same pin-verified TLS path as the data plane: the auth
-// token is never sent over a plaintext connection, and a server whose key does
-// not match pin is rejected before any credential leaves the client.
-func VerifySession(ctx context.Context, endpoint, peerID, clientID, authToken, transportMode, pin string) (time.Duration, error) {
-	start := time.Now()
-	plain := func(resp string, err error) (time.Duration, error) {
-		switch {
-		case err == nil:
-			return time.Since(start), nil
-		case strings.Contains(resp, "ERR unauthorized_client"), strings.Contains(resp, "ERR invalid_peer"):
-			return 0, fmt.Errorf("%w: %s", ErrHandshakeRejected, strings.TrimSpace(resp))
-		default:
-			return 0, fmt.Errorf("session handshake failed: %w", err)
-		}
-	}
-
-	var conn net.Conn
-	var err error
-	if transportMode == "wss" || transportMode == "ws" {
-		conn, err = dialWSClient(ctx, endpoint, pin)
-	} else {
-		conn, err = dialTLSClient(ctx, endpoint, pin)
-	}
-	if err != nil {
-		if errors.Is(err, ErrServerPinMismatch) || errors.Is(err, ErrServerPinMissing) {
-			return 0, err
-		}
-		return 0, fmt.Errorf("session dial failed: %w", err)
-	}
-	verified, resp, herr := handshakeUPN1(ctx, conn, peerID, clientID, "-", authToken)
-	if herr == nil {
-		_ = verified.Close()
-		return plain(resp, nil)
-	}
-	return plain(resp, herr)
 }

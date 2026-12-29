@@ -180,41 +180,11 @@ func TestV2EnvelopeVersionAndPrefix(t *testing.T) {
 		t.Fatalf("v2 prefix with version 1 envelope: err = %v", err)
 	}
 
-	// A v1 profile encrypted the v1 way still decrypts and is not v2.
-	v1 := CanonicalProfile{
-		AllowedTransports: []string{"tcp", "wss"},
-		ClientCredentials: ClientCredentials{ClientID: "alice", PublicKey: "pk", AuthToken: strings.Repeat("cd", 24)},
-		DNSDefaults:       DNSDefaults{Mode: "tunnel", PrimaryV4: "10.88.0.1"},
-		ExpiresAt:         time.Now().Add(time.Hour).Unix(),
-		IssuedAt:          time.Now().Add(-time.Hour).Unix(),
-		MTU:               1280,
-		PeerIdentity:      "peer-1",
-		ProfileID:         "v1-profile",
-		ProfileName:       "Legacy",
-		ProtocolVersion:   1,
-		RoutingPolicy:     RoutingPolicy{FullTunnel: true},
-		ServerEndpoints:   []string{"203.0.113.7:443"},
-		ServerPin:         base64.StdEncoding.EncodeToString(make([]byte, 32)),
-		VPNAddresses:      VPNAddresses{IPv4CIDR: "10.88.0.0/24"},
-	}
-	salt := make([]byte, 16)
-	nonce := make([]byte, 24)
-	uriV1, err := EncryptProfileWithParams(v1, "pw", 16384, 1, 1, salt, nonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(uriV1, "upn://") || strings.HasPrefix(uriV1, URIPrefixV2) {
-		t.Fatalf("v1 uri prefix wrong: %q", uriV1[:12])
-	}
-	dec, err := DecryptURI(uriV1, "pw")
-	if err != nil {
-		t.Fatalf("decrypt v1: %v", err)
-	}
-	if dec.IsV2() || dec.ProfileFormat != 0 {
-		t.Fatalf("v1 profile marked v2: %+v", dec.WebRTC)
-	}
-	if dec.ProfileID != "v1-profile" || dec.MTU != 1280 {
-		t.Fatalf("v1 round trip changed: %+v", dec)
+	// A upn://v1 URI is no longer decrypted at all (M8): it gets the reissue
+	// message regardless of its contents.
+	v1Env, _ := json.Marshal(EncryptedEnvelope{Version: FormatVersion, KDF: "argon2id", AEAD: "xchacha20-poly1305"})
+	if _, err := DecryptURI(URIPrefix+base64.RawURLEncoding.EncodeToString(v1Env), "pw"); !errors.Is(err, ErrLegacyProfile) {
+		t.Fatalf("v1 URI: err = %v, want ErrLegacyProfile", err)
 	}
 }
 
