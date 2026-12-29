@@ -64,6 +64,26 @@ type SessionConfig struct {
 	AuthTimeout time.Duration
 	// OnStage, when set, is called as the session progresses (Stage* values).
 	OnStage func(stage string)
+	// ProtectFD, when set, is called with the file descriptor of every outer
+	// socket the transport opens, before the first packet is sent. On Android
+	// it wraps VpnService.protect(fd) so the socket bypasses the tunnel; a
+	// non-nil error aborts the connect.
+	ProtectFD func(fd int) error
+	// LocalInterface, when set, pins the transport to one physical interface
+	// and address instead of enumerating the OS interface list. Android 11+
+	// blocks netlink for apps, so the app supplies the active network's
+	// interface (from ConnectivityManager) and the transport binds its outer
+	// socket to that address and serves pion a fixed interface list.
+	LocalInterface *LocalInterface
+}
+
+// LocalInterface is the physical interface a mobile client's outer socket must
+// use (see SessionConfig.LocalInterface).
+type LocalInterface struct {
+	Name  string // e.g. "wlan0", "rmnet_data0"
+	Index int    // interface index from the OS
+	MTU   int
+	IPv4  string // dotted-quad local address of that interface
 }
 
 // Transport establishes tunnel sessions. Name is "webrtc" today.

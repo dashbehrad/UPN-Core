@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/transportiface"
@@ -55,6 +56,23 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 	if attemptTimeout <= 0 {
 		attemptTimeout = authTimeout + 15*time.Second
 	}
+	// A pinned local interface (Android): the outer socket binds to the
+	// interface's IPv4 address and pion gets a fixed interface list instead of
+	// enumerating netlink (restricted on Android 11+).
+	var localIP net.IP
+	var fixedNet *FixedNet
+	if li := cfg.LocalInterface; li != nil {
+		ip := net.ParseIP(strings.TrimSpace(li.IPv4))
+		if ip == nil || ip.To4() == nil {
+			return nil, fmt.Errorf("webrtc: local interface %q has an invalid IPv4 address %q", li.Name, li.IPv4)
+		}
+		fn, err := NewFixedNet(li.Name, li.Index, li.MTU, ip)
+		if err != nil {
+			return nil, err
+		}
+		localIP = ip.To4()
+		fixedNet = fn
+	}
 	var lastErr error
 	for _, ep := range cfg.Endpoints {
 		if err := ctx.Err(); err != nil {
@@ -69,6 +87,11 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 		dcfg.Slot = cfg.Slot
 		dcfg.AuthTimeout = authTimeout
 		dcfg.OnStage = cfg.OnStage
+		dcfg.ProtectFD = cfg.ProtectFD
+		if localIP != nil {
+			dcfg.LocalIP = localIP
+			dcfg.Net = fixedNet
+		}
 		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		s, err := Dial(actx, dcfg)
 		cancel()

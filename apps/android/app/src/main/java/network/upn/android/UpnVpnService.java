@@ -8,6 +8,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -28,8 +34,10 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.Proxy;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -42,6 +50,7 @@ import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -131,6 +140,21 @@ public class UpnVpnService extends VpnService {
     private volatile Thread publicIpThread;
     private ParcelFileDescriptor tunPfd;
 
+    // WebRTC (upn://v2) tunnel state. When ipv4Only is true the active tunnel
+    // is a WebRTC session owned by WebrtcBridge: the TUN interface carries only
+    // IPv4, and packets flow TUN <-> bridge.sendTun / bridge TunSink.
+    static final String TRANSPORT_WEBRTC = "webrtc";
+    private volatile boolean ipv4Only = false;
+    private volatile WebrtcBridge bridge;
+    private volatile boolean webrtcEstablished = false;
+    private volatile String webrtcLocalIp = "";
+    private volatile String webrtcIfaceName = "";
+    private volatile int webrtcIfaceIndex = 0;
+    private volatile int webrtcIfaceMtu = 0;
+    private volatile long rttMs = -1;
+    private volatile long webrtcReconnects = 0;
+    private volatile ConnectivityManager.NetworkCallback networkCallback;
+
     private static final class Endpoint {
         final String host;
         final int port;
@@ -213,6 +237,15 @@ public class UpnVpnService extends VpnService {
         }
 
         final String selectedTransport = new TransportPrefs(this).get();
+        final boolean v2 = profile.isV2();
+        ipv4Only = v2;
+        webrtcEstablished = false;
+        webrtcLocalIp = "";
+        webrtcIfaceName = "";
+        webrtcIfaceIndex = 0;
+        webrtcIfaceMtu = 0;
+        rttMs = -1;
+        webrtcReconnects = 0;
         // Both transports now use TLS; urgent-byte DPI splitting must not alter TLS record framing.
         dpiVector = DpiOob.OFF;
         firstTxLogged = false;
@@ -228,7 +261,8 @@ public class UpnVpnService extends VpnService {
         TunnelState.update(s -> {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
-            s.transport = selectedTransport;
+            s.stage = "";
+            s.transport = v2 ? TRANSPORT_WEBRTC : selectedTransport;
             s.profileName = profile.name;
             s.vpnIp = "";
             s.publicIp = "";
@@ -362,6 +396,12 @@ public class UpnVpnService extends VpnService {
     }
 
     private void runConnect(Profile profile) {
+        if (profile.isV2()) {
+            // upn://v2 profiles use the WebRTC (gomobile) core; the legacy
+            // TCP/WSS path below stays untouched for upn://v1 profiles.
+            runConnectWebrtc(profile);
+            return;
+        }
         String configured = new TransportPrefs(this).get();
         final String selectedTransport = TransportPrefs.TCP.equals(configured) ? TransportPrefs.TCP : TransportPrefs.WSS;
         boolean wssMode = TransportPrefs.WSS.equals(selectedTransport);
@@ -619,6 +659,500 @@ public class UpnVpnService extends VpnService {
         }
     }
 
+    // ------------------------------------------------------------------
+    // WebRTC (upn://v2) data path
+    // ------------------------------------------------------------------
+
+    /** IPv4 address, interface name/index and MTU of the physical network under the VPN. */
+    private static final class UnderlyingNet {
+        String localIp = "";
+        String ifaceName = "";
+        int ifaceIndex = 0;
+        int ifaceMtu = 0;
+    }
+
+    /**
+     * Connects a upn://v2 profile through the gomobile Go core. The Go core
+     * opens the outer UDP socket (protected through {@link VpnService#protect}),
+     * runs the WebRTC Direct handshake, authenticates on ctrl and proves the
+     * data plane with an in-tunnel probe before this method returns.
+     */
+    private void runConnectWebrtc(final Profile profile) {
+        final long gen = generation;
+        ipv4Only = true;
+        final WebrtcBridge b = new WebrtcBridge(this, new WebrtcBridge.Listener() {
+            @Override
+            public void onWebrtcState(String state, String stage, String detail) {
+                onWebrtcStateEvent(gen, state, stage, detail);
+            }
+
+            @Override
+            public void onTunPacket(byte[] packet) {
+                onWebrtcTunPacket(gen, packet);
+            }
+        });
+        bridge = b;
+        ParcelFileDescriptor pfd = null;
+        try {
+            if (stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
+            UnderlyingNet net = currentUnderlyingNetwork();
+            if (net != null) {
+                webrtcLocalIp = net.localIp;
+                webrtcIfaceName = net.ifaceName;
+                webrtcIfaceIndex = net.ifaceIndex;
+                webrtcIfaceMtu = net.ifaceMtu;
+            } else {
+                Log.w(TAG, "No physical IPv4 network found; the OS will choose the outer socket address");
+            }
+            Log.i(TAG, "WebRTC connect: core=" + WebrtcBridge.coreVersion() + " local=" + webrtcLocalIp
+                    + " iface=" + webrtcIfaceName + " index=" + webrtcIfaceIndex + " ifaceMtu=" + webrtcIfaceMtu);
+            b.connect(profile.webrtcProfileJson, webrtcLocalIp, webrtcIfaceName, webrtcIfaceIndex, webrtcIfaceMtu, 0);
+
+            WebrtcStats.Info info = b.info();
+            String vpnIp = info.vpnIp == null ? "" : info.vpnIp.trim();
+            if (!DnsConfig.isValidIpv4(vpnIp)) {
+                throw new IOException("The WebRTC session did not receive an IPv4 tunnel address.");
+            }
+            int mtu = WebrtcInterfacePolicy.clampMtu(info.mtu > 0 ? info.mtu : profile.mtu);
+            String serverDns = FALLBACK_DNS;
+            if (DnsConfig.isValidIpv4(info.dns)) {
+                serverDns = info.dns.trim();
+            } else if (DnsConfig.isValidIpv4(info.gateway)) {
+                serverDns = info.gateway.trim();
+            }
+            DnsPrefs dnsPrefs = new DnsPrefs(this);
+            final DnsConfig.Effective effective;
+            try {
+                effective = DnsConfig.resolveEffective(
+                        dnsPrefs.getAppConfig(),
+                        dnsPrefs.getProfileOverride(profile.id),
+                        serverDns,
+                        FALLBACK_DNS);
+            } catch (IllegalArgumentException e) {
+                throw new IOException(e.getMessage());
+            }
+            if (effective.interfaceServers.isEmpty()) {
+                throw new IOException("No IPv4 DNS server is available for the VPN interface.");
+            }
+            pfd = establishInterface(vpnIp, mtu, effective.interfaceServers);
+            if (pfd == null) {
+                throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
+            }
+            final long myIfaceGen;
+            synchronized (lock) {
+                if (stopping || !active) {
+                    throw new IOException("Connection cancelled.");
+                }
+                tunPfd = pfd;
+                currentTunFd = pfd.getFileDescriptor();
+                ifaceGen++;
+                myIfaceGen = ifaceGen;
+            }
+            activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
+            activeDnsSource = effective.source;
+            activeVpnIp = vpnIp;
+            activeMtu = mtu;
+            activeServerDns = serverDns;
+            activeProfileId = profile.id;
+            webrtcEstablished = true;
+
+            WebrtcStats stats = b.stats();
+            final long probeRttMs = stats.lastProbeRttMs > 0 ? Math.round(stats.lastProbeRttMs) : -1L;
+            rttMs = probeRttMs;
+            webrtcReconnects = stats.reconnects;
+            final String activeDns = effective.serversDisplay();
+            final String activeSource = effective.source;
+            final long connectedAt = System.currentTimeMillis();
+            TunnelState.update(s -> {
+                s.status = TunnelState.Status.DATA_PLANE_OPERATIONAL;
+                s.message = WebrtcState.statusMessage(WebrtcState.STATE_DATA_PLANE_OPERATIONAL);
+                s.stage = "";
+                s.profileName = profile.name;
+                s.vpnIp = vpnIp;
+                s.publicIp = "";
+                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
+                s.mtu = mtu;
+                s.dns = activeDns;
+                s.dnsSource = activeSource;
+                s.dnsError = "";
+                s.rttMs = probeRttMs;
+                s.rxBytes = 0;
+                s.txBytes = 0;
+                s.tunPacketsRead = 0;
+                s.socketBytesWritten = 0;
+                s.socketBytesRead = 0;
+                s.tunPacketsWritten = 0;
+                s.rxSpeed = 0;
+                s.txSpeed = 0;
+                s.connectedAt = connectedAt;
+            });
+            updateNotification(profile.name + " • " + vpnIp);
+            Log.i(TAG, "WebRTC session operational: ip=" + vpnIp + " mtu=" + mtu + " dns=" + activeDns
+                    + " endpoint=" + info.endpoint + " dnsSource=" + activeSource);
+            registerNetworkCallback();
+            startTunReader(gen, myIfaceGen);
+            startSampler(gen);
+            startPublicIpLookup(gen);
+        } catch (Throwable t) {
+            closeQuietly(pfd);
+            if (!stopping) {
+                String message;
+                if (t instanceof Exception) {
+                    message = safeMessage((Exception) t);
+                } else {
+                    Log.e(TAG, "WebRTC connect failed with " + t, t);
+                    message = "Connection failed: " + t;
+                }
+                failTunnel(message);
+            }
+        }
+    }
+
+    /** Handles a state event from the Go core. Runs on a Go goroutine, never the main thread. */
+    private void onWebrtcStateEvent(long gen, String state, String stage, String detail) {
+        if (stopping || gen != generation || !active) {
+            return;
+        }
+        TunnelState.Status status = WebrtcState.statusFor(state);
+        if (status == null) {
+            return;
+        }
+        switch (status) {
+            case ENDPOINT_REACHABLE:
+            case SESSION_ESTABLISHING:
+            case AUTHENTICATED: {
+                TunnelState.Snapshot snap = TunnelState.get();
+                if (TunnelState.isConnecting(snap.status) || snap.status == TunnelState.Status.RECONNECTING) {
+                    final String message = WebrtcState.statusMessage(state);
+                    TunnelState.update(s -> {
+                        s.status = status;
+                        s.stage = "";
+                        s.message = message;
+                    });
+                    updateNotification(message);
+                }
+                break;
+            }
+            case RECONNECTING: {
+                final String message = WebrtcState.statusMessage(state);
+                final String reconnectStage = stage == null ? "" : stage;
+                TunnelState.update(s -> {
+                    s.status = TunnelState.Status.RECONNECTING;
+                    s.stage = reconnectStage;
+                    s.message = message;
+                    s.dataPathState = TunnelState.DATA_PATH_CHECKING;
+                    s.publicIp = "";
+                    s.rxSpeed = 0;
+                    s.txSpeed = 0;
+                });
+                updateNotification(message);
+                break;
+            }
+            case DATA_PLANE_OPERATIONAL:
+                onWebrtcOperational(gen, WebrtcStats.OperationalDetail.parse(detail));
+                break;
+            case DISCONNECTED:
+                if (!stopping) {
+                    failTunnel("The WebRTC session ended unexpectedly.");
+                }
+                break;
+            case ERROR:
+                failTunnel(WebrtcState.errorMessage(stage, detail));
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * The Go core reports the data plane operational either for the initial
+     * connect (before {@code bridge.connect} returns; the interface is set up
+     * by {@link #runConnectWebrtc} right after) or after a reconnect on a new
+     * network with the same tunnel address (resumed=true).
+     */
+    private void onWebrtcOperational(long gen, WebrtcStats.OperationalDetail d) {
+        if (stopping || gen != generation || !active || !webrtcEstablished) {
+            return;
+        }
+        String newIp = d.vpnIp == null ? "" : d.vpnIp.trim();
+        if (newIp.isEmpty()) {
+            newIp = activeVpnIp;
+        }
+        int newMtu = WebrtcInterfacePolicy.clampMtu(d.mtu > 0 ? d.mtu : activeMtu);
+        if (!newIp.equals(activeVpnIp) || newMtu != activeMtu) {
+            // The server assigned a different address or MTU after the
+            // reconnect: re-establish the interface before declaring it up.
+            if (!reestablishWebrtcInterface(newIp, newMtu)) {
+                return;
+            }
+        }
+        final boolean resumed = d.resumed;
+        final String vpnIp = newIp;
+        final int mtu = newMtu;
+        final double rtt = d.rttMs;
+        TunnelState.update(s -> {
+            s.status = TunnelState.Status.DATA_PLANE_OPERATIONAL;
+            s.stage = "";
+            s.vpnIp = vpnIp;
+            s.mtu = mtu;
+            if (rtt > 0) {
+                s.rttMs = Math.round(rtt);
+            }
+            if (resumed) {
+                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
+                s.publicIp = "";
+                s.message = "Connected — session resumed after network change";
+            } else {
+                s.message = WebrtcState.statusMessage(WebrtcState.STATE_DATA_PLANE_OPERATIONAL);
+            }
+        });
+        updateNotification(TunnelState.get().profileName + " • " + vpnIp);
+        Log.i(TAG, "WebRTC session operational (resumed=" + resumed + "): ip=" + vpnIp + " mtu=" + mtu);
+        if (resumed) {
+            // The tunnel path changed: verify the data path again.
+            cancelPublicIpLookup();
+            startPublicIpLookup(gen);
+        }
+    }
+
+    /** Replaces the VPN interface with one carrying the given address and MTU (v2 only). */
+    private boolean reestablishWebrtcInterface(String vpnIp, int mtu) {
+        List<String> servers = new ArrayList<>(activeDnsServers);
+        if (servers.isEmpty()) {
+            servers.add(FALLBACK_DNS);
+        }
+        ParcelFileDescriptor newPfd;
+        try {
+            newPfd = establishInterface(vpnIp, mtu, servers);
+        } catch (Exception e) {
+            newPfd = null;
+        }
+        if (newPfd == null) {
+            Log.w(TAG, "Could not re-establish the VPN interface for " + vpnIp);
+            return false;
+        }
+        if (!swapInterface(newPfd, mtu)) {
+            closeQuietly(newPfd);
+            return false;
+        }
+        activeVpnIp = vpnIp;
+        activeMtu = mtu;
+        return true;
+    }
+
+    /** Writes one IPv4 packet received from the tun data channel to the TUN fd. */
+    private void onWebrtcTunPacket(long gen, byte[] packet) {
+        if (stopping || gen != generation || !active) {
+            return;
+        }
+        if (packet == null || packet.length < 20 || ((packet[0] >> 4) & 0x0f) != 4) {
+            return;
+        }
+        FileDescriptor fd = currentTunFd;
+        if (fd == null) {
+            return;
+        }
+        try {
+            writeTunPacket(fd, packet);
+        } catch (ErrnoException e) {
+            // The interface may be replaced during a live DNS update or reconnect.
+            if (e.errno == OsConstants.EBADF || e.errno == OsConstants.ENODEV || e.errno == OsConstants.EINVAL) {
+                return;
+            }
+            Log.w(TAG, "write to tun failed: " + safeMessage(e));
+            return;
+        } catch (Exception e) {
+            return;
+        }
+        tunPacketsWritten++;
+        if (!firstRxLogged) {
+            firstRxLogged = true;
+            Log.i(TAG, "First packet received from server (" + packet.length + " bytes)");
+        }
+        rxBytesAdd(packet.length);
+    }
+
+    /** Pulls the Go core's session counters into the fields the sampler reports. */
+    private void refreshWebrtcCounters() {
+        WebrtcBridge b = bridge;
+        if (b == null) {
+            return;
+        }
+        WebrtcStats st = b.stats();
+        if (!st.connected) {
+            return;
+        }
+        socketBytesWritten = st.tunTxBytes;
+        socketBytesRead = st.tunRxBytes;
+        if (st.lastProbeRttMs > 0) {
+            rttMs = Math.round(st.lastProbeRttMs);
+        }
+        webrtcReconnects = st.reconnects;
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return;
+            }
+            // NET_CAPABILITY_NOT_VPN restricts the callback to the physical
+            // network under our VPN: the default network of this app is the VPN
+            // itself once the TUN interface is up.
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    handleUnderlyingNetworkChanged(network);
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                    handleUnderlyingNetworkChanged(network);
+                }
+            };
+            cm.registerNetworkCallback(request, cb);
+            networkCallback = cb;
+        } catch (Throwable t) {
+            Log.w(TAG, "network callback registration failed: " + t.getMessage());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        ConnectivityManager.NetworkCallback cb = networkCallback;
+        networkCallback = null;
+        if (cb == null) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                cm.unregisterNetworkCallback(cb);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "network callback unregister failed: " + t.getMessage());
+        }
+    }
+
+    /**
+     * Wi-Fi <-> LTE handover: the physical address changes, so the outer UDP
+     * socket must be rebound. The Go core dials a fresh PeerConnection and
+     * resumes the same tunnel address with its resume token.
+     */
+    private void handleUnderlyingNetworkChanged(Network network) {
+        if (!ipv4Only || stopping || !active || !webrtcEstablished) {
+            return;
+        }
+        WebrtcBridge b = bridge;
+        if (b == null) {
+            return;
+        }
+        UnderlyingNet info = describeNetwork(network);
+        if (info == null) {
+            return;
+        }
+        if (info.localIp.equals(webrtcLocalIp) && info.ifaceIndex == webrtcIfaceIndex
+                && info.ifaceName.equals(webrtcIfaceName)) {
+            return;
+        }
+        webrtcLocalIp = info.localIp;
+        webrtcIfaceName = info.ifaceName;
+        webrtcIfaceIndex = info.ifaceIndex;
+        webrtcIfaceMtu = info.ifaceMtu;
+        Log.i(TAG, "Underlying network changed: local=" + info.localIp + " iface=" + info.ifaceName
+                + " index=" + info.ifaceIndex + " mtu=" + info.ifaceMtu + "; redialing WebRTC session");
+        try {
+            b.redial(info.localIp, info.ifaceName, info.ifaceIndex, info.ifaceMtu);
+        } catch (Exception e) {
+            Log.w(TAG, "WebRTC redial failed: " + safeMessage(e));
+        }
+    }
+
+    /** IPv4 address/interface/MTU of a physical network, or null when it has no IPv4 address. */
+    private UnderlyingNet describeNetwork(Network network) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return null;
+            }
+            LinkProperties lp = cm.getLinkProperties(network);
+            if (lp == null) {
+                return null;
+            }
+            String name = lp.getInterfaceName();
+            if (name == null || name.isEmpty()) {
+                return null;
+            }
+            InetAddress v4 = null;
+            for (LinkAddress la : lp.getLinkAddresses()) {
+                InetAddress a = la.getAddress();
+                if (a instanceof Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()) {
+                    v4 = a;
+                    break;
+                }
+            }
+            if (v4 == null) {
+                return null;
+            }
+            UnderlyingNet out = new UnderlyingNet();
+            out.localIp = v4.getHostAddress();
+            out.ifaceName = name;
+            out.ifaceMtu = lp.getMtu() > 0 ? lp.getMtu() : 1500;
+            try {
+                NetworkInterface ni = NetworkInterface.getByName(name);
+                if (ni != null) {
+                    out.ifaceIndex = ni.getIndex();
+                }
+            } catch (Exception ignored) {
+            }
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** The physical network that carries the outer WebRTC UDP socket. */
+    private UnderlyingNet currentUnderlyingNetwork() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return null;
+            }
+            UnderlyingNet best = null;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    continue;
+                }
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                UnderlyingNet info = describeNetwork(n);
+                if (info == null) {
+                    continue;
+                }
+                boolean preferred = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+                if (best == null || preferred) {
+                    best = info;
+                }
+                if (preferred) {
+                    break;
+                }
+            }
+            return best;
+        } catch (Throwable t) {
+            Log.w(TAG, "could not enumerate physical networks: " + t.getMessage());
+            return null;
+        }
+    }
+
     private static void addRouteCidr(Builder builder, String cidr) {
         try {
             int slash = cidr.indexOf('/');
@@ -630,12 +1164,33 @@ public class UpnVpnService extends VpnService {
 
     private ParcelFileDescriptor establishInterface(String vpnIp, int mtu, List<String> dnsServers) throws IOException {
         TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
+        boolean bypassLan = tunnelPrefs.isBypassLan();
+        if (ipv4Only) {
+            // WebRTC (upn://v2): IPv4-only interface. MTU stays in 1100..1150,
+            // there is no IPv6 address, no IPv6 route and no allowFamily(AF_INET6),
+            // so the kernel assigns no IPv6 address and apps use IPv4 through the
+            // tunnel. DNS servers go through the tunnel (server gateway / :53 proxy).
+            Builder builder = new Builder();
+            builder.setSession("UPN");
+            builder.setMtu(WebrtcInterfacePolicy.effectiveMtu(mtu, tunnelPrefs.getMtu()));
+            builder.addAddress(vpnIp, 32);
+            for (String cidr : WebrtcInterfacePolicy.routes(bypassLan, ROUTED_IPV4)) {
+                addRouteCidr(builder, cidr);
+            }
+            for (String server : WebrtcInterfacePolicy.dnsServers(dnsServers)) {
+                builder.addDnsServer(server);
+            }
+            applySplitTunnel(builder);
+            builder.setMetered(false);
+            builder.setBlocking(false);
+            builder.setConfigureIntent(configureIntent());
+            return builder.establish();
+        }
         int effectiveMtu = mtu;
         int overrideMtu = tunnelPrefs.getMtu();
         if (overrideMtu >= 1280 && overrideMtu <= 1500 && overrideMtu < effectiveMtu) {
             effectiveMtu = overrideMtu;
         }
-        boolean bypassLan = tunnelPrefs.isBypassLan();
         Builder builder = new Builder();
         builder.setSession("UPN");
         builder.setMtu(effectiveMtu);
@@ -833,6 +1388,10 @@ public class UpnVpnService extends VpnService {
                 if (stopping || gen != generation) {
                     return;
                 }
+                if (ipv4Only) {
+                    // WebRTC: socket counters come from the Go core's session stats.
+                    refreshWebrtcCounters();
+                }
                 final long rx = rxBytes;
                 final long tx = txBytes;
                 final long packetsRead = tunPacketsRead;
@@ -845,19 +1404,22 @@ public class UpnVpnService extends VpnService {
                 lastTx = tx;
                 TunnelState.Snapshot snap = TunnelState.get();
                 if (!noTrafficGuardDone
-                        && snap.status == TunnelState.Status.CONNECTED
+                        && TunnelState.isOperational(snap.status)
                         && snap.connectedAt > 0
                         && tx > 0
                         && rx == 0
                         && System.currentTimeMillis() - snap.connectedAt > 10_000L) {
                     noTrafficGuardDone = true;
                     Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; failing tunnel");
-                    failTunnel("Connected, but the server is not returning any traffic. "
+                    failTunnel(ipv4Only
+                            ? "Connected, but the server is not returning any traffic through the WebRTC tunnel. "
+                            + "Reconnect; if it persists the server may be dropping tun packets."
+                            : "Connected, but the server is not returning any traffic. "
                             + "Update the server daemon (upnd) to the latest release and restart upn-server, then reconnect.");
                     return;
                 }
                 TunnelState.update(s -> {
-                    if (s.status != TunnelState.Status.CONNECTED) {
+                    if (!TunnelState.isOperational(s.status)) {
                         return;
                     }
                     s.rxBytes = rx;
@@ -868,6 +1430,9 @@ public class UpnVpnService extends VpnService {
                     s.tunPacketsWritten = packetsWritten;
                     s.rxSpeed = rxSpeed;
                     s.txSpeed = txSpeed;
+                    if (ipv4Only) {
+                        s.rttMs = rttMs;
+                    }
                 });
                 if (System.currentTimeMillis() / 1000L % 5L == 0L) {
                     Log.i("upn-stats", "tun_packets_read=" + packetsRead
@@ -892,6 +1457,7 @@ public class UpnVpnService extends VpnService {
      * "data path not verified" even when the tunnel worked.
      */
     private void startPublicIpLookup(final long gen) {
+        final String prefix = ipv4Only ? "Connected" : "Handshake OK";
         Thread worker = new Thread(() -> {
             try {
                 // Let netd bind the freshly established VPN network to this UID
@@ -908,10 +1474,10 @@ public class UpnVpnService extends VpnService {
                         final String ip = result.ip;
                         if (isTunnelGenerationActive(gen)) {
                             TunnelState.update(s -> {
-                                if (s.status == TunnelState.Status.CONNECTED) {
+                                if (TunnelState.isOperational(s.status)) {
                                     s.publicIp = ip;
                                     s.dataPathState = TunnelState.DATA_PATH_VERIFIED;
-                                    s.message = "Handshake OK — data path verified";
+                                    s.message = prefix + " — data path verified";
                                 }
                             });
                         }
@@ -923,9 +1489,9 @@ public class UpnVpnService extends VpnService {
                     if (dataPathHasTraffic()) {
                         if (isTunnelGenerationActive(gen)) {
                             TunnelState.update(s -> {
-                                if (s.status == TunnelState.Status.CONNECTED) {
+                                if (TunnelState.isOperational(s.status)) {
                                     s.dataPathState = TunnelState.DATA_PATH_ACTIVE;
-                                    s.message = "Handshake OK — data path active (traffic flowing)";
+                                    s.message = prefix + " — data path active (traffic flowing)";
                                 }
                             });
                         }
@@ -937,11 +1503,11 @@ public class UpnVpnService extends VpnService {
                             final String reason = lastError;
                             if (isTunnelGenerationActive(gen)) {
                                 TunnelState.update(s -> {
-                                    if (s.status == TunnelState.Status.CONNECTED
+                                    if (TunnelState.isOperational(s.status)
                                             && s.dataPathState == TunnelState.DATA_PATH_CHECKING) {
                                         s.dataPathState = TunnelState.DATA_PATH_FAILED;
                                         s.publicIp = "";
-                                        s.message = "Handshake OK — data path not verified (" + reason + ")";
+                                        s.message = prefix + " — data path not verified (" + reason + ")";
                                     }
                                 });
                             }
@@ -1003,6 +1569,10 @@ public class UpnVpnService extends VpnService {
 
     /** Starts a reader for the given interface generation and packet tunnel generation. */
     private void startTunReader(final long tunnelGen, final long myIfaceGen) {
+        if (ipv4Only) {
+            startWebrtcTunReader(tunnelGen, myIfaceGen);
+            return;
+        }
         final FileDescriptor tunFd = currentTunFd;
         if (tunFd == null) {
             return;
@@ -1122,6 +1692,97 @@ public class UpnVpnService extends VpnService {
                 }
             }
         }, "upn-tun-rx");
+        tunRx.start();
+    }
+
+    /**
+     * WebRTC (v2) TUN reader: every IPv4 packet read from the TUN fd is handed
+     * to the Go core's tun data channel. IPv6 packets are dropped: the v2
+     * interface has no IPv6 address or route, so none should arrive.
+     */
+    private void startWebrtcTunReader(final long tunnelGen, final long myIfaceGen) {
+        final FileDescriptor tunFd = currentTunFd;
+        if (tunFd == null) {
+            return;
+        }
+        Thread tunRx = new Thread(() -> {
+            try {
+                byte[] buf = new byte[32768];
+                StructPollfd[] pollFds = new StructPollfd[]{new StructPollfd()};
+                pollFds[0].fd = tunFd;
+                pollFds[0].events = (short) OsConstants.POLLIN;
+                while (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    pollFds[0].revents = 0;
+                    int ready;
+                    try {
+                        ready = Os.poll(pollFds, 500);
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.EINTR) {
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (ready <= 0) {
+                        continue;
+                    }
+                    short revents = pollFds[0].revents;
+                    if ((revents & OsConstants.POLLIN) == 0) {
+                        if ((revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) {
+                            break;
+                        }
+                        continue;
+                    }
+                    int n;
+                    try {
+                        n = Os.read(tunFd, buf, 0, buf.length);
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) {
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (n <= 0) {
+                        continue;
+                    }
+                    int ipVersion = (buf[0] >> 4) & 0x0f;
+                    if (ipVersion != 4 || n < 20) {
+                        continue;
+                    }
+                    tunPacketsRead++;
+                    WebrtcBridge b = bridge;
+                    if (b == null) {
+                        continue;
+                    }
+                    byte[] packet = Arrays.copyOf(buf, n);
+                    try {
+                        b.sendTun(packet);
+                    } catch (Exception e) {
+                        if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                            Log.w(TAG, "sendTun failed: " + safeMessage(e));
+                        }
+                        continue;
+                    }
+                    socketBytesWritten += n;
+                    if (!firstTxLogged) {
+                        firstTxLogged = true;
+                        Log.i(TAG, "First IPv4 packet sent through WebRTC tunnel (" + n + " bytes)");
+                    }
+                    txBytesAdd(n);
+                }
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    failTunnel("The VPN interface closed unexpectedly.");
+                }
+            } catch (ErrnoException | IOException e) {
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    failTunnel("Tunnel connection lost while sending: " + safeMessage(e));
+                }
+            } catch (Throwable t) {
+                if (!stopping && tunnelGen == generation && myIfaceGen == ifaceGen) {
+                    Log.e(TAG, "tun reader crashed", t);
+                    failTunnel("Tunnel send loop failed: " + t);
+                }
+            }
+        }, "upn-tun-rx-webrtc");
         tunRx.start();
     }
 
@@ -1506,6 +2167,7 @@ public class UpnVpnService extends VpnService {
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.DISCONNECTED;
                 s.message = reason;
+                s.stage = "";
                 s.vpnIp = "";
                 s.publicIp = "";
                 s.dataPathState = TunnelState.DATA_PATH_CHECKING;
@@ -1546,6 +2208,7 @@ public class UpnVpnService extends VpnService {
         TunnelState.update(s -> {
             s.status = TunnelState.Status.ERROR;
             s.message = message;
+            s.stage = "";
             s.vpnIp = "";
             s.publicIp = "";
             s.dataPathState = TunnelState.DATA_PATH_CHECKING;
@@ -1578,6 +2241,21 @@ public class UpnVpnService extends VpnService {
             cancelPublicIpLookup();
         } catch (Throwable t) {
             Log.e(TAG, "failed to cancel data path probe", t);
+        }
+        try {
+            unregisterNetworkCallback();
+        } catch (Throwable t) {
+            Log.e(TAG, "failed to unregister network callback", t);
+        }
+        WebrtcBridge b = bridge;
+        bridge = null;
+        webrtcEstablished = false;
+        if (b != null) {
+            try {
+                b.close();
+            } catch (Throwable t) {
+                Log.e(TAG, "failed to close WebRTC session", t);
+            }
         }
         ParcelFileDescriptor pfd;
         Socket sock;
@@ -1647,8 +2325,9 @@ public class UpnVpnService extends VpnService {
                 // The OS tore down the VPN interface (process death or revocation):
                 // no DNS configuration remains active on the device.
                 TunnelState.update(s -> {
-                    if (s.status == TunnelState.Status.CONNECTED) {
+                    if (TunnelState.isOperational(s.status)) {
                         s.status = TunnelState.Status.DISCONNECTED;
+                        s.stage = "";
                         s.vpnIp = "";
                         s.publicIp = "";
                         s.dataPathState = TunnelState.DATA_PATH_CHECKING;

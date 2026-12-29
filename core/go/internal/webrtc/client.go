@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
 )
 
@@ -46,6 +47,19 @@ type DialConfig struct {
 	InterfaceFilter func(string) bool
 	AuthTimeout     time.Duration // default 15 s
 	TunOpenTimeout  time.Duration // default 5 s
+	// LocalIP, when non-nil, binds the client's UDP socket to that local IPv4
+	// address instead of 0.0.0.0. Android needs this: the socket must sit on
+	// the physical interface's address, and a bound socket also keeps pion's
+	// UDPMux from having to enumerate interfaces to find its listen address.
+	LocalIP net.IP
+	// Net, when non-nil, replaces the transport.Net pion uses for interface
+	// enumeration (see FixedNet).
+	Net transport.Net
+	// ProtectFD, when non-nil, is called with the file descriptor of the
+	// outer UDP socket right after it is created and before any packet is
+	// sent. On Android it calls VpnService.protect(fd); a non-nil error
+	// aborts the dial and closes the socket.
+	ProtectFD func(fd int) error
 
 	// ResumeToken is a previous session's AuthOK.SessionToken. When the
 	// server still holds the lease (live session or within its resume grace)
@@ -157,19 +171,38 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	// TestLossShimTun: 7 % silent loss at 2000 x 1 KiB back to back), and SCTP
 	// cannot tell that loss from network loss. A per-session UDPMux is how pion
 	// lets the caller supply the socket.
-	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	bindIP := net.IPv4zero
+	if cfg.LocalIP != nil {
+		v4 := cfg.LocalIP.To4()
+		if v4 == nil {
+			return nil, fmt.Errorf("webrtc: LocalIP %v is not an IPv4 address", cfg.LocalIP)
+		}
+		bindIP = v4
+	}
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP})
 	if err != nil {
 		return nil, fmt.Errorf("webrtc: client udp socket: %w", err)
 	}
+	// The outer UDP socket is the only socket this transport opens (ICE is
+	// UDP4 only, no TCP mux, no TURN/STUN servers, mDNS off). On Android it
+	// must be protected from the VPN before it sends anything, or its packets
+	// would be routed back into the tunnel.
+	if cfg.ProtectFD != nil {
+		if err := protectSocketFD(udpConn, cfg.ProtectFD); err != nil {
+			_ = udpConn.Close()
+			return nil, fmt.Errorf("webrtc: protect client udp socket: %w", err)
+		}
+	}
 	_ = udpConn.SetReadBuffer(socketReadBuffer)
 	_ = udpConn.SetWriteBuffer(socketWriteBuffer)
-	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: udpConn})
+	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: udpConn, Net: cfg.Net})
 	se := newSettingEngine(creds.ClientUfrag, creds.ClientPwd, EngineConfig{
 		MTU:             cfg.MTU,
 		Timeouts:        cfg.Timeouts,
 		IncludeLoopback: cfg.IncludeLoopback,
 		InterfaceFilter: cfg.InterfaceFilter,
 		UDPMux:          mux,
+		Net:             cfg.Net,
 	}, false)
 	api := pion.NewAPI(pion.WithSettingEngine(se))
 	pc, err := api.NewPeerConnection(pion.Configuration{

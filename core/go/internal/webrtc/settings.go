@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
 )
 
@@ -258,6 +259,10 @@ type EngineConfig struct {
 	IncludeLoopback bool // tests only
 	InterfaceFilter func(string) bool
 	UDPMux          ice.UDPMux // server only
+	// Net, when non-nil, replaces the transport.Net pion uses for interface
+	// enumeration (SettingEngine.SetNet). Android uses a FixedNet here
+	// because netlink is restricted there (see fixednet.go).
+	Net transport.Net
 }
 
 func (c EngineConfig) mtu() int {
@@ -293,6 +298,9 @@ func newSettingEngine(ufrag, pwd string, cfg EngineConfig, server bool) pion.Set
 	se.SetSCTPMaxReceiveBufferSize(4 << 20)
 	if cfg.UDPMux != nil {
 		se.SetICEUDPMux(cfg.UDPMux)
+	}
+	if cfg.Net != nil {
+		se.SetNet(cfg.Net)
 	}
 	if server {
 		se.DisableCertificateFingerprintVerification(true)

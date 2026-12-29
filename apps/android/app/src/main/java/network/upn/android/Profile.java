@@ -20,8 +20,25 @@ public final class Profile {
     public String fingerprint = "";
     public String serverPin = "";
     public long createdAt = 0L;
+    /**
+     * Signed upn://v2 profile JSON (plaintext payload) for WebRTC profiles. Empty for legacy
+     * upn://v1 profiles, which keep using clientId/authToken/peerId over TCP/WSS.
+     */
+    public String webrtcProfileJson = "";
+    /** Expiry of a v2 profile (unix seconds, 0 = never). */
+    public long expiresAt = 0L;
 
     public Profile() {
+    }
+
+    /** True for a WebRTC (upn://v2) profile. */
+    public boolean isV2() {
+        return webrtcProfileJson != null && !webrtcProfileJson.trim().isEmpty();
+    }
+
+    /** True when the profile carries the credentials its transport needs (v1 or v2). */
+    public boolean hasCredentials() {
+        return isV2() || hasClientId();
     }
 
     public boolean hasClientId() {
@@ -50,6 +67,8 @@ public final class Profile {
         o.put("fingerprint", fingerprint);
         o.put("server_pin", serverPin == null ? "" : serverPin);
         o.put("created_at", createdAt);
+        o.put("webrtc_profile_json", webrtcProfileJson == null ? "" : webrtcProfileJson);
+        o.put("expires_at", expiresAt);
         return o;
     }
 
@@ -76,6 +95,8 @@ public final class Profile {
         p.fingerprint = o.optString("fingerprint", "");
         p.serverPin = o.optString("server_pin", "");
         p.createdAt = o.optLong("created_at", 0L);
+        p.webrtcProfileJson = o.optString("webrtc_profile_json", "");
+        p.expiresAt = o.optLong("expires_at", 0L);
         return p;
     }
 

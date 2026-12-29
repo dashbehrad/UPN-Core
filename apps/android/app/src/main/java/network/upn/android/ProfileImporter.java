@@ -9,6 +9,7 @@ import java.util.UUID;
 
 final class ProfileImporter {
     private static final String URI_PREFIX = "upn://v1/";
+    private static final String URI_PREFIX_V2 = "upn://v2/";
     private static final int MAX_URI_LENGTH = 1048576;
 
     static final class ImportException extends Exception {
@@ -23,7 +24,7 @@ final class ProfileImporter {
     static Profile importUri(String uriInput, String password) throws ImportException {
         String uri = uriInput == null ? "" : uriInput.trim();
         if (uri.isEmpty()) {
-            throw new ImportException("Paste your upn://v1/... configuration URI first.");
+            throw new ImportException("Paste your upn://v1/... or upn://v2/... configuration URI first.");
         }
         if (uri.length() > MAX_URI_LENGTH) {
             throw new ImportException("Configuration URI is too long.");
@@ -31,8 +32,16 @@ final class ProfileImporter {
         if (!uri.startsWith("upn://")) {
             throw new ImportException("Configuration must start with upn://");
         }
+        if (uri.startsWith(URI_PREFIX_V2)) {
+            // WebRTC (v2) profiles: decryption, signature check and validation
+            // happen in the Go core; the legacy v1 path below is unchanged.
+            if (password == null || password.isEmpty()) {
+                throw new ImportException("Enter the export password you chose for this configuration.");
+            }
+            return WebrtcImporter.importV2(uri, password);
+        }
         if (!uri.startsWith(URI_PREFIX)) {
-            throw new ImportException("Unsupported configuration version. Expected a upn://v1/ URI.");
+            throw new ImportException("Unsupported configuration version. Expected a upn://v1/ or upn://v2/ URI.");
         }
         if (password == null || password.isEmpty()) {
             throw new ImportException("Enter the export password you chose for this configuration.");

@@ -263,7 +263,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             if (!mode.equals(splitPrefs.getMode())) {
                 splitPrefs.setMode(mode);
                 TunnelState.Status state = TunnelState.get().status;
-                if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+                if (TunnelState.isActive(state)) {
                     Toast.makeText(this, "Split tunneling saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
                 }
             }
@@ -292,7 +292,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             if (!mode.equals(transportPrefs.get())) {
                 transportPrefs.set(mode);
                 TunnelState.Status state = TunnelState.get().status;
-                if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+                if (TunnelState.isActive(state)) {
                     Toast.makeText(this, "Transport saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
                 }
             }
@@ -445,8 +445,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         heroEndpoint.setText(profile.endpoint);
         cardProfileName.setText(profile.name);
         rowEndpoint.setText(profile.endpoint);
-        rowPeer.setText(profile.peerId);
-        clientIdWarning.setVisibility(profile.hasClientId() ? View.GONE : View.VISIBLE);
+        rowPeer.setText(profile.isV2() ? "WebRTC Direct (upn://v2)" : profile.peerId);
+        clientIdWarning.setVisibility(profile.hasCredentials() ? View.GONE : View.VISIBLE);
     }
 
     @Override
@@ -456,13 +456,17 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
         int stateColor;
         String label;
-        boolean dataPathFailed = snapshot.status == TunnelState.Status.CONNECTED
+        boolean operational = TunnelState.isOperational(snapshot.status);
+        boolean connecting = TunnelState.isConnecting(snapshot.status);
+        boolean reconnecting = TunnelState.isReconnecting(snapshot.status);
+        boolean dataPathFailed = operational
                 && (snapshot.dataPathState == TunnelState.DATA_PATH_FAILED
-                || snapshot.message.startsWith("Handshake OK — data path not verified"));
+                || snapshot.message.contains("data path not verified"));
         switch (snapshot.status) {
             case CONNECTED:
+            case DATA_PLANE_OPERATIONAL:
                 if (dataPathFailed) {
-                    label = "Handshake only";
+                    label = snapshot.status == TunnelState.Status.CONNECTED ? "Handshake only" : "Connected (unverified)";
                     stateColor = color(R.color.status_warning);
                 } else if (snapshot.dataPathState == TunnelState.DATA_PATH_VERIFIED
                         || snapshot.dataPathState == TunnelState.DATA_PATH_ACTIVE) {
@@ -477,7 +481,14 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 }
                 break;
             case CONNECTING:
+            case ENDPOINT_REACHABLE:
+            case SESSION_ESTABLISHING:
+            case AUTHENTICATED:
                 label = "Connecting…";
+                stateColor = color(R.color.status_warning);
+                break;
+            case RECONNECTING:
+                label = "Reconnecting…";
                 stateColor = color(R.color.status_warning);
                 break;
             case ERROR:
@@ -498,7 +509,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         badgeBackground.setStroke(dp(1), withAlpha(stateColor, 0x80));
         statusBadge.setBackground(badgeBackground);
 
-        if (snapshot.status == TunnelState.Status.CONNECTED) {
+        if (operational) {
             connectButton.setText("Disconnect");
             connectButton.setBackgroundResource(R.drawable.bg_danger_button);
             connectButton.setTextColor(Color.WHITE);
@@ -506,12 +517,18 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             heroEndpoint.setText(snapshot.vpnIp.isEmpty() ? "Tunnel active" : "VPN IP " + snapshot.vpnIp);
             cardProfileName.setText(snapshot.profileName);
             headerState.setText(snapshot.vpnIp.isEmpty() ? "VPN TUNNEL" : "VPN " + snapshot.vpnIp);
-        } else if (snapshot.status == TunnelState.Status.CONNECTING) {
+        } else if (connecting || reconnecting) {
             connectButton.setText("Cancel");
             connectButton.setBackgroundResource(R.drawable.bg_secondary_button);
             connectButton.setTextColor(color(R.color.text_primary));
             heroProfileName.setText(snapshot.profileName.isEmpty() ? "UPN" : snapshot.profileName);
-            heroEndpoint.setText("Establishing tunnel…");
+            if (reconnecting) {
+                heroEndpoint.setText("Reconnecting after network change…");
+            } else if (!snapshot.message.isEmpty()) {
+                heroEndpoint.setText(snapshot.message);
+            } else {
+                heroEndpoint.setText("Establishing tunnel…");
+            }
             headerState.setText("VPN TUNNEL");
         } else {
             connectButton.setText("Connect");
@@ -533,7 +550,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         rowPublicIp.setText(snapshot.publicIp == null || snapshot.publicIp.isEmpty() ? "—" : snapshot.publicIp);
         rowDownload.setText(formatRate(snapshot.rxSpeed));
         rowUpload.setText(formatRate(snapshot.txSpeed));
-        long durationMs = snapshot.status == TunnelState.Status.CONNECTED && snapshot.connectedAt > 0
+        long durationMs = operational && snapshot.connectedAt > 0
                 ? Math.max(0, System.currentTimeMillis() - snapshot.connectedAt)
                 : 0L;
         rowDuration.setText(formatDuration(durationMs));
@@ -545,13 +562,20 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private void notifyTunnelSettingsChanged() {
         TunnelState.Status state = TunnelState.get().status;
-        if (state == TunnelState.Status.CONNECTED || state == TunnelState.Status.CONNECTING) {
+        if (TunnelState.isActive(state)) {
             Toast.makeText(this, "Tunnel settings saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
         }
     }
 
     private void updateRoutesDisplay(TunnelPrefs prefs) {
         if (routesValue == null) {
+            return;
+        }
+        Profile active = store.active();
+        if (active != null && active.isV2()) {
+            routesValue.setText(prefs.isBypassLan()
+                    ? "Public IPv4 ranges only (LAN bypassed); IPv4-only interface"
+                    : "0.0.0.0/0 via VPN; IPv4-only interface (no IPv6 route)");
             return;
         }
         routesValue.setText(prefs.isBypassLan()
@@ -646,10 +670,14 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             return;
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
+        Profile activeProfile = store.active();
+        if (activeProfile != null && activeProfile.isV2()) {
+            transportActive.setText("Tunnel transport: WebRTC (UDP)");
+            return;
+        }
         String selected = new TransportPrefs(this).get();
         String selectedLabel = TransportPrefs.WSS.equals(selected) ? "WSS (TLS)" : "TCP";
-        if (snapshot.status == TunnelState.Status.CONNECTED
-                || snapshot.status == TunnelState.Status.CONNECTING) {
+        if (TunnelState.isActive(snapshot.status)) {
             String active = TransportPrefs.WSS.equals(snapshot.transport) || "ws".equals(snapshot.transport) ? "WSS (TLS)" : "TCP";
             transportActive.setText("Tunnel transport: " + active);
         } else {
@@ -751,7 +779,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             showDnsFeedback("Select a profile before saving a per-profile DNS override.", false);
             return;
         }
-        if (TunnelState.get().status == TunnelState.Status.CONNECTED) {
+        if (TunnelState.isOperational(TunnelState.get().status)) {
             dnsPendingApply = true;
             dnsPendingRevision = TunnelState.get().dnsRevision;
             showDnsFeedback("Applying DNS to the VPN interface…", true);
@@ -774,7 +802,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         boolean profileScope = dnsProfileOverride.isChecked() && active != null;
         DnsConfig defaults = DnsConfig.automatic();
         loadDnsForm(defaults);
-        if (TunnelState.get().status == TunnelState.Status.CONNECTED) {
+        if (TunnelState.isOperational(TunnelState.get().status)) {
             dnsPendingApply = true;
             dnsPendingRevision = TunnelState.get().dnsRevision;
             showDnsFeedback("Restoring automatic DNS…", true);
@@ -832,7 +860,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             return;
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
-        if (snapshot.status == TunnelState.Status.CONNECTED && snapshot.dns != null && !snapshot.dns.isEmpty()) {
+        if (TunnelState.isOperational(snapshot.status) && snapshot.dns != null && !snapshot.dns.isEmpty()) {
             dnsActiveValue.setText(snapshot.dns + " (" + dnsSourceLabel(snapshot.dnsSource) + ")\napplied to VPN interface and verified");
             return;
         }
@@ -849,7 +877,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                     .append(" (")
                     .append(eff.sourceLabel())
                     .append(")\n");
-            if (snapshot.status == TunnelState.Status.CONNECTED) {
+            if (TunnelState.isOperational(snapshot.status)) {
                 text.append("applying…");
             } else {
                 text.append("not applied — VPN disconnected\nwill be applied on connect");
@@ -884,7 +912,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private void onConnectClicked() {
         TunnelState.Snapshot snapshot = TunnelState.get();
-        if (snapshot.status == TunnelState.Status.CONNECTED || snapshot.status == TunnelState.Status.CONNECTING) {
+        if (TunnelState.isActive(snapshot.status)) {
             startService(new Intent(this, UpnVpnService.class).setAction(UpnVpnService.ACTION_DISCONNECT));
             return;
         }
@@ -894,7 +922,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             setConfigFeedback("Import a upn:// configuration first, or add a profile manually.", false);
             return;
         }
-        if (!profile.hasClientId()) {
+        if (!profile.hasCredentials()) {
             selectTab(1);
             setConfigFeedback("This profile has no Client ID. Import your configuration URI with its password, or add a profile with a Client ID.", false);
             return;
@@ -1143,9 +1171,13 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         card.addView(titleRow);
 
         card.addView(smallMonoText("Endpoint: " + profile.endpoint));
-        card.addView(smallMonoText(profile.hasClientId()
-                ? "Client ID: " + shortId(profile.clientId)
-                : "Client ID: missing"));
+        if (profile.isV2()) {
+            card.addView(smallMonoText("WebRTC Direct (upn://v2) • MTU " + profile.mtu));
+        } else {
+            card.addView(smallMonoText(profile.hasClientId()
+                    ? "Client ID: " + shortId(profile.clientId)
+                    : "Client ID: missing"));
+        }
         if (!profile.shortFingerprint().isEmpty()) {
             card.addView(smallMonoText("Fingerprint: " + profile.shortFingerprint()));
         }

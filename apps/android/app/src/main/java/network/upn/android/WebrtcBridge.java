@@ -1,0 +1,224 @@
+package network.upn.android;
+
+import android.net.VpnService;
+import android.util.Log;
+
+import java.io.IOException;
+
+import mobile.Config;
+import mobile.Events;
+import mobile.Mobile;
+import mobile.Protector;
+import mobile.Session;
+import mobile.Stream;
+import mobile.TunSink;
+
+/**
+ * Thin Java wrapper around the gomobile-bound Go core ({@code mobile.aar},
+ * package {@code mobile}, built from core/go/mobile).
+ *
+ * <p>Every outer socket the Go core opens is passed to
+ * {@link VpnService#protect(int)} through the {@link Protector} callback, so
+ * the WebRTC UDP traffic never loops back into our own TUN interface.
+ *
+ * <p>No policy lives here: MTU bounds, state names and JSON parsing are in the
+ * pure-Java helpers ({@link WebrtcInterfacePolicy}, {@link WebrtcState},
+ * {@link WebrtcStats}, {@link WebrtcImporter}) so they can be unit tested
+ * without the native library.
+ */
+final class WebrtcBridge {
+    private static final String TAG = "WebrtcBridge";
+
+    /** Callbacks from the Go core. Invoked on Go goroutines, never the main thread. */
+    interface Listener {
+        /** One of the {@code WebrtcState.STATE_*} names with its stage and detail. */
+        void onWebrtcState(String state, String stage, String detail);
+
+        /** An IPv4 packet decapsulated from the tun channel, ready for the TUN fd. */
+        void onTunPacket(byte[] packet);
+    }
+
+    private final VpnService service;
+    private final Listener listener;
+    private volatile Session session;
+    private volatile boolean closed;
+
+    WebrtcBridge(VpnService service, Listener listener) {
+        this.service = service;
+        this.listener = listener;
+    }
+
+    /** Product core version reported by the Go library (expected "1.0"). */
+    static String coreVersion() {
+        try {
+            return Mobile.version();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * Imports a upn://v2 configuration through the Go core (signature check,
+     * decryption, validation) and returns the JSON import summary.
+     */
+    static String importProfileJson(String uri, String password) throws Exception {
+        return Mobile.importProfile(uri, password);
+    }
+
+    /**
+     * Opens a WebRTC session: dials the server, authenticates on ctrl, proves
+     * the data plane with an in-tunnel probe and returns once the session is
+     * operational. Progress is reported through the listener.
+     *
+     * @param localIP    IPv4 address of the physical interface the outer UDP socket must use
+     * @param ifaceName  name of that interface (e.g. "wlan0"); empty lets the OS choose
+     * @param ifaceIndex index of that interface (0 = unknown)
+     * @param ifaceMtu   MTU of that interface (0 = unknown)
+     * @param mtu        tunnel MTU override (0 = profile MTU, clamped to 1100..1150)
+     */
+    void connect(String profileJson, String localIP, String ifaceName, int ifaceIndex, int ifaceMtu, int mtu)
+            throws Exception {
+        Config cfg = new Config();
+        cfg.setProtector(new Protector() {
+            @Override
+            public boolean protect(long fd) {
+                return protectFd(fd);
+            }
+        });
+        cfg.setEvents(new Events() {
+            @Override
+            public void onState(String state, String stage, String detail) {
+                if (!closed) {
+                    try {
+                        listener.onWebrtcState(state, stage, detail);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "state listener failed", t);
+                    }
+                }
+            }
+        });
+        cfg.setTunSink(new TunSink() {
+            @Override
+            public void onTunPacket(byte[] packet) {
+                if (!closed) {
+                    try {
+                        listener.onTunPacket(packet);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "tun sink failed", t);
+                    }
+                }
+            }
+        });
+        cfg.setLocalIP(localIP == null ? "" : localIP);
+        cfg.setInterfaceName(ifaceName == null ? "" : ifaceName);
+        cfg.setInterfaceIndex(ifaceIndex);
+        cfg.setInterfaceMTU(ifaceMtu);
+        cfg.setMTU(mtu);
+        Session s = Mobile.connect(profileJson, cfg);
+        session = s;
+        if (closed) {
+            closeSession(s);
+            throw new IOException("WebRTC session closed while connecting.");
+        }
+    }
+
+    private boolean protectFd(long fd) {
+        if (fd < 0 || fd > Integer.MAX_VALUE) {
+            return false;
+        }
+        try {
+            return service.protect((int) fd);
+        } catch (Throwable t) {
+            Log.w(TAG, "VpnService.protect failed for fd " + fd + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    /** Session summary (vpn_ip, mtu, dns, gateway, endpoint); empty when not connected. */
+    WebrtcStats.Info info() {
+        Session s = session;
+        if (s == null) {
+            return new WebrtcStats.Info();
+        }
+        try {
+            return WebrtcStats.Info.parse(s.info());
+        } catch (Exception e) {
+            Log.w(TAG, "info failed: " + e.getMessage());
+            return new WebrtcStats.Info();
+        }
+    }
+
+    /** Session counters parsed from the Go core's stats JSON. */
+    WebrtcStats stats() {
+        Session s = session;
+        if (s == null) {
+            return WebrtcStats.parse("{}");
+        }
+        try {
+            return WebrtcStats.parse(s.stats());
+        } catch (Exception e) {
+            Log.w(TAG, "stats failed: " + e.getMessage());
+            return WebrtcStats.parse("{}");
+        }
+    }
+
+    /** Sends one IPv4 packet read from the TUN interface into the tun data channel. */
+    void sendTun(byte[] packet) throws Exception {
+        Session s = session;
+        if (s == null) {
+            throw new IOException("WebRTC session is not connected.");
+        }
+        s.sendTun(packet);
+    }
+
+    /**
+     * Tells the Go core that the device's active network changed: the outer
+     * socket is rebound to the new local address/interface and the session is
+     * resumed with the same tunnel address. Progress arrives through the
+     * listener (reconnecting → … → data_plane_operational with resumed=true).
+     */
+    void redial(String localIP, String ifaceName, int ifaceIndex, int ifaceMtu) throws Exception {
+        Session s = session;
+        if (s == null) {
+            return;
+        }
+        s.redial(localIP == null ? "" : localIP, ifaceName == null ? "" : ifaceName, ifaceIndex, ifaceMtu);
+    }
+
+    /** Resolves an IPv4 address through the tunnel's dns channel; returns the JSON array string. */
+    String resolve(String name) throws Exception {
+        Session s = session;
+        if (s == null) {
+            throw new IOException("WebRTC session is not connected.");
+        }
+        return s.resolve(name, 1);
+    }
+
+    /** Opens an s-N stream to target ("host:port"); used by the local proxy mode, not the TUN path. */
+    Stream openStream(String target) throws Exception {
+        Session s = session;
+        if (s == null) {
+            throw new IOException("WebRTC session is not connected.");
+        }
+        return s.openStream(target);
+    }
+
+    /** Closes the session and releases the Go core's sockets. Safe to call more than once. */
+    void close() {
+        closed = true;
+        Session s = session;
+        session = null;
+        closeSession(s);
+    }
+
+    private static void closeSession(Session s) {
+        if (s == null) {
+            return;
+        }
+        try {
+            s.close();
+        } catch (Throwable t) {
+            Log.w(TAG, "session close failed: " + t.getMessage());
+        }
+    }
+}

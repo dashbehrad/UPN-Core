@@ -68,10 +68,21 @@ gradle.taskGraph.whenReady { graph ->
     if (buildsReleaseArtifact && !hasReleaseSigningEnv) {
         throw new GradleException('Release builds require a signing keystore. Provide UPN_KEYSTORE_PATH, UPN_KEYSTORE_PASSWORD, UPN_KEY_ALIAS, and UPN_KEY_PASSWORD.')
     }
+    // The WebRTC client lives in the gomobile-bound Go core (app/libs/mobile.aar).
+    // Fail with instructions instead of a wall of "package mobile does not exist".
+    boolean compilesJava = graph.allTasks.any { task ->
+        task.name.startsWith('compile') && task.name.endsWith('JavaWithJavac')
+    }
+    if (compilesJava && !file('libs/mobile.aar').exists()) {
+        throw new GradleException('app/libs/mobile.aar is missing. Build the gomobile library first: see apps/android/app/libs/README.md.')
+    }
 }
 
 dependencies {
     implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+    // gomobile-bound Go core (WebRTC client, upn://v2 import); built from core/go/mobile,
+    // not checked in. See libs/README.md.
+    implementation files('libs/mobile.aar')
     testImplementation 'junit:junit:4.13.2'
     // Real org.json implementation for JVM unit tests (android.jar stubs it).
     testImplementation 'org.json:json:20240303'

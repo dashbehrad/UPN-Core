@@ -12,9 +12,44 @@ public final class TunnelState {
 
     public enum Status {
         DISCONNECTED,
+        /** Legacy (v1 TCP/WSS) connect in progress. */
         CONNECTING,
+        /** Legacy (v1) tunnel up. */
         CONNECTED,
+        /** WebRTC (v2): the server answered a STUN check on the derived ICE ufrag. */
+        ENDPOINT_REACHABLE,
+        /** WebRTC (v2): DTLS/SCTP is up and AUTH is in flight. */
+        SESSION_ESTABLISHING,
+        /** WebRTC (v2): ctrl AUTH_OK received, data channels opening. */
+        AUTHENTICATED,
+        /** WebRTC (v2): TUN interface established and the data plane is operational. */
+        DATA_PLANE_OPERATIONAL,
+        /** WebRTC (v2): a network change or ICE failure triggered a redial; the session resumes. */
+        RECONNECTING,
         ERROR
+    }
+
+    /** True while a connect attempt is still in progress (either transport). */
+    public static boolean isConnecting(Status s) {
+        return s == Status.CONNECTING
+                || s == Status.ENDPOINT_REACHABLE
+                || s == Status.SESSION_ESTABLISHING
+                || s == Status.AUTHENTICATED;
+    }
+
+    /** True when the tunnel is up (legacy CONNECTED or WebRTC DATA_PLANE_OPERATIONAL). */
+    public static boolean isOperational(Status s) {
+        return s == Status.CONNECTED || s == Status.DATA_PLANE_OPERATIONAL;
+    }
+
+    /** True when the WebRTC session is redialing after a network change. */
+    public static boolean isReconnecting(Status s) {
+        return s == Status.RECONNECTING;
+    }
+
+    /** True when the service holds a session: connecting, operational or reconnecting. */
+    public static boolean isActive(Status s) {
+        return isConnecting(s) || isOperational(s) || isReconnecting(s);
     }
 
     /** The data path check has not finished yet. */
@@ -29,6 +64,8 @@ public final class TunnelState {
     public static final class Snapshot {
         public Status status = Status.DISCONNECTED;
         public String message = "";
+        /** WebRTC stage of the last failure ("" unless status == ERROR from the WebRTC core). */
+        public String stage = "";
         public String profileName = "";
         public String vpnIp = "";
         public String publicIp = "";
@@ -54,6 +91,7 @@ public final class TunnelState {
             Snapshot s = new Snapshot();
             s.status = status;
             s.message = message;
+            s.stage = stage;
             s.profileName = profileName;
             s.vpnIp = vpnIp;
             s.publicIp = publicIp;
@@ -88,10 +126,28 @@ public final class TunnelState {
 
     private static final Object LOCK = new Object();
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static Snapshot current = new Snapshot();
 
     private TunnelState() {
+    }
+
+    /**
+     * The main-looper handler is created lazily so the state enum and helpers can be used
+     * from plain JVM unit tests, where no Android looper exists.
+     */
+    private static Handler main() {
+        Handler h = mainHandler;
+        if (h == null) {
+            synchronized (TunnelState.class) {
+                h = mainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    mainHandler = h;
+                }
+            }
+        }
+        return h;
     }
 
     public static Snapshot get() {
@@ -106,7 +162,7 @@ public final class TunnelState {
             mutator.apply(current);
             copy = current.copy();
         }
-        MAIN.post(() -> {
+        main().post(() -> {
             for (Listener listener : LISTENERS) {
                 try {
                     listener.onTunnelStateChanged(copy);
