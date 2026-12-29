@@ -19,7 +19,7 @@ pub fn view<'a, Message: Clone + 'a>(
     ];
 
     let version_badge = container(
-        text(format!("v{}", env!("CARGO_PKG_VERSION")))
+        text(format!("v{}", upn_shared::display_version()))
             .size(11)
             .color(ACCENT_CYAN),
     )

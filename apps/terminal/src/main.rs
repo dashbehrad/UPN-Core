@@ -26,7 +26,7 @@ use crate::server_mgmt::{
 #[derive(Parser)]
 #[command(
     name = "upn",
-    version,
+    version = upn_shared::display_version(),
     about = "UPN — Ultimate Private Network CLI & TUI"
 )]
 struct Cli {
@@ -207,7 +207,7 @@ async fn main() {
             }
         },
         Some(Commands::Version) => {
-            println!("upn CLI/TUI: {}", env!("CARGO_PKG_VERSION"));
+            println!("upn CLI/TUI: {}", upn_shared::display_version());
             match ipc.get_core_version().await {
                 Ok(v) => println!(
                     "upnd Core: {} (protocol v{}, {}, {}/{})",
