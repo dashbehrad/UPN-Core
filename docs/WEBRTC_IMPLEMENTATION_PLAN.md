@@ -320,7 +320,7 @@ Verified present in v4.2.32 (`settingengine.go`): `SetICECredentials` (l.446), `
 |---|---|
 | `UpnVpnService.java` | `runConnect`: replace socket/TLS/WSS + UPN2 with `WebrtcSession.connect(profile)` (gomobile); `establishInterface`: IPv4 only, no IPv6 sink address/route, MTU 1100–1150; `startIoThreads`: TUN reader → `session.sendTunPacket(pkt)` (unreliable channel), `session.onTunPacket` → TUN write; `writeTunPacket` drops IPv6 and oversize |
 | `TransportPrefs.java`, `WebSocketStream.java` | removed |
-| `DataPathProbe.java` | unchanged logic; probe target can be the deterministic in-tunnel target (§8) with public-IP services as fallback |
+| `DataPathProbe.java` | unchanged logic; probe target can be the deterministic in-tunnel target (§8) with the single public-IP endpoint (`https://api.ip.sb/geoip`, JSON `ip` field) as fallback |
 | `TunnelState.java` | states from §8 (`EndpointReachable` … `DataPlaneOperational`), `stage` for errors |
 | new `WebrtcBridge.java` | JNI/gomobile wrapper: `connect(profileJSON)`, `sendTun(byte[])`, `onTunPacket(callback)`, `openStream(target)`, `dns(name)`, `stats()`, `close()` |
 | `core/go/mobile/` (new, `gomobile bind`) | exported Go API for the bridge: `Connect(profile string, cfg Config) (*Session, error)`, `(*Session).SendTun([]byte) error`, `(*Session).SetTunCallback(func([]byte))`, `(*Session).OpenStream(string) (Stream, error)`, `(*Session).Stats() string`, `Close()`; build tags `android`; no `servervpn` import |

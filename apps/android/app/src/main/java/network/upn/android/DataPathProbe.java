@@ -13,17 +13,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * Verifies that traffic really leaves through the tunnel by asking a set of
- * independent "what is my IP" services which public address they see.
+ * Verifies that traffic really leaves through the tunnel by asking the
+ * public-IP service https://api.ip.sb/geoip which address it sees.
  *
  * <p>Design notes:
  * <ul>
- *   <li>Several independent endpoints are tried in order (ipwho.is and
- *       ipv8.net return JSON, the others plain text). One filtered or hijacked
- *       domain can no longer fail the whole check: the next endpoint is tried
- *       instead.</li>
- *   <li>Before connecting, a hostname is resolved and every resolved address is
- *       checked to be a global unicast address. Carriers in Iran answer
+ *   <li>There is one endpoint only, https://api.ip.sb/geoip. It answers with
+ *       JSON such as
+ *       {"ip":"89.93.94.83","country":"France","isp":"...","asn":5410,...}.
+ *       There is no success flag; the address is the "ip" field.</li>
+ *   <li>Before connecting, the hostname is resolved and every resolved address
+ *       is checked to be a global unicast address. Carriers in Iran answer
  *       filtered domains with private block-page addresses such as
  *       10.10.34.36; connecting to those through the tunnel can only time out
  *       because the server's egress policy drops private destinations.</li>
@@ -32,16 +32,8 @@ import java.util.Locale;
  * </ul>
  */
 public final class DataPathProbe {
-    /** One public-IP lookup service. */
-    public static final class Endpoint {
-        public final String url;
-        public final boolean json;
-
-        public Endpoint(String url, boolean json) {
-            this.url = url;
-            this.json = json;
-        }
-    }
+    /** The single public-IP endpoint used by the self-test. */
+    static final String ENDPOINT_URL = "https://api.ip.sb/geoip";
 
     /** Outcome of a lookup: either a public address or the last error. */
     public static final class Result {
@@ -60,20 +52,6 @@ public final class DataPathProbe {
         }
     }
 
-    /**
-     * Probe order. ipwho.is is the primary endpoint (JSON with a success flag);
-     * the plain-text services and ipv8.net are fallbacks for when one domain is
-     * filtered or blocked.
-     */
-    static final Endpoint[] ENDPOINTS = new Endpoint[]{
-            new Endpoint("https://ipwho.is/", true),
-            new Endpoint("https://api.ipify.org", false),
-            new Endpoint("https://ipv4.api.ipv8.net/get-ip", true),
-            new Endpoint("https://ifconfig.me/ip", false),
-            new Endpoint("https://ipv4.icanhazip.com", false),
-            new Endpoint("https://checkip.amazonaws.com", false),
-    };
-
     private static final int CONNECT_TIMEOUT_MS = 6000;
     private static final int READ_TIMEOUT_MS = 6000;
     private static final int MAX_BODY_BYTES = 8192;
@@ -82,39 +60,23 @@ public final class DataPathProbe {
     private DataPathProbe() {
     }
 
-    /** Tries every endpoint in order and returns the first valid public IP. */
+    /** Looks up the observed public egress IP at {@link #ENDPOINT_URL}. */
     public static Result lookup(String userAgent) {
-        return lookup(ENDPOINTS, userAgent);
-    }
-
-    static Result lookup(Endpoint[] endpoints, String userAgent) {
-        String lastError = "no probe endpoint configured";
-        int attempts = 0;
-        if (endpoints != null) {
-            for (Endpoint endpoint : endpoints) {
-                if (Thread.currentThread().isInterrupted()) {
-                    return new Result(null, "cancelled", attempts);
-                }
-                if (endpoint == null || endpoint.url == null || endpoint.url.isEmpty()) {
-                    continue;
-                }
-                attempts++;
-                Result result = probe(endpoint, userAgent);
-                if (result.ok()) {
-                    return new Result(result.ip, null, attempts);
-                }
-                lastError = endpointLabel(endpoint.url) + ": " + result.error;
-            }
+        if (Thread.currentThread().isInterrupted()) {
+            return new Result(null, "cancelled", 0);
         }
-        return new Result(null, lastError, attempts);
+        return probe(ENDPOINT_URL, userAgent);
     }
 
-    /** Probes a single endpoint. Never throws; failures are returned in {@link Result#error}. */
-    static Result probe(Endpoint endpoint, String userAgent) {
+    /** Probes one endpoint URL. Never throws; failures are returned in {@link Result#error}. */
+    static Result probe(String endpointUrl, String userAgent) {
         HttpURLConnection connection = null;
         InputStream in = null;
         try {
-            URL url = new URL(endpoint.url);
+            if (endpointUrl == null || endpointUrl.isEmpty()) {
+                return new Result(null, "no probe endpoint configured", 1);
+            }
+            URL url = new URL(endpointUrl);
             String host = url.getHost();
             if (host == null || host.isEmpty()) {
                 return new Result(null, "invalid endpoint URL", 1);
@@ -156,14 +118,14 @@ public final class DataPathProbe {
             connection.setInstanceFollowRedirects(true);
             String ua = userAgent == null || userAgent.isEmpty() ? DEFAULT_USER_AGENT : userAgent;
             connection.setRequestProperty("User-Agent", ua);
-            connection.setRequestProperty("Accept", endpoint.json ? "application/json" : "text/plain, */*;q=0.5");
+            connection.setRequestProperty("Accept", "application/json");
             int code = connection.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
                 return new Result(null, "HTTP " + code, 1);
             }
             in = connection.getInputStream();
             String body = readBody(in);
-            String ip = extractIp(body, endpoint.json);
+            String ip = extractIp(body);
             if (ip == null || ip.isEmpty()) {
                 return new Result(null, "unexpected response body", 1);
             }
@@ -205,12 +167,13 @@ public final class DataPathProbe {
     }
 
     /**
-     * Extracts the address from a probe response. JSON endpoints answer with
-     * {"ip": "..."} (ipwho.is adds {"success": true|false}); plain-text
-     * endpoints answer with the address on the first line. HTML block pages
-     * and error payloads yield null.
+     * Extracts the address from an api.ip.sb/geoip response, for example
+     * {"ip":"89.93.94.83","country":"France","isp":"...","asn":5410,...}.
+     * The service has no success flag; the address is the "ip" field and must
+     * be an IP literal. HTML block pages, error payloads and JSON without a
+     * valid "ip" yield null.
      */
-    static String extractIp(String body, boolean json) {
+    static String extractIp(String body) {
         if (body == null) {
             return null;
         }
@@ -218,21 +181,13 @@ public final class DataPathProbe {
         if (text.isEmpty()) {
             return null;
         }
-        if (json) {
-            try {
-                JSONObject obj = new JSONObject(text);
-                if (obj.has("success") && !obj.optBoolean("success", true)) {
-                    return null;
-                }
-                String ip = obj.optString("ip", "").trim();
-                return isIpLiteral(ip) ? ip : null;
-            } catch (Exception e) {
-                return null;
-            }
+        try {
+            JSONObject obj = new JSONObject(text);
+            String ip = obj.optString("ip", "").trim();
+            return isIpLiteral(ip) ? ip : null;
+        } catch (Exception e) {
+            return null;
         }
-        int nl = text.indexOf('\n');
-        String first = (nl >= 0 ? text.substring(0, nl) : text).trim();
-        return isIpLiteral(first) ? first : null;
     }
 
     /** True when value is a syntactically valid IPv4 or IPv6 literal. */
@@ -371,14 +326,6 @@ public final class DataPathProbe {
             return raw != null && raw.length == 16 ? raw : null;
         } catch (Exception e) {
             return null;
-        }
-    }
-
-    private static String endpointLabel(String url) {
-        try {
-            return new URL(url).getHost();
-        } catch (Exception e) {
-            return url;
         }
     }
 

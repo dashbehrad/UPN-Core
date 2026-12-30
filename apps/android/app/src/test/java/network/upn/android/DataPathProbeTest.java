@@ -22,27 +22,33 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class DataPathProbeTest {
 
+    /** Response shape of https://api.ip.sb/geoip: JSON with no success flag. */
+    private static final String GEOIP_OK =
+            "{\"ip\":\"89.93.94.83\",\"country\":\"France\",\"isp\":\"Free SAS\","
+                    + "\"asn\":5410,\"asn_organization\":\"Free SAS\",\"latitude\":48.85,"
+                    + "\"longitude\":2.35,\"continent_code\":\"EU\",\"timezone\":\"Europe/Paris\"}";
+
     @Test
-    public void extractsAddressFromJsonAndPlainResponses() {
-        // ipwho.is success payload
-        assertEquals("185.19.33.21", DataPathProbe.extractIp(
-                "{\"ip\":\"185.19.33.21\",\"success\":true,\"type\":\"IPv4\",\"country\":\"Netherlands\"}", true));
-        // ipwho.is error payload (success=false) must never be trusted
-        assertNull(DataPathProbe.extractIp(
-                "{\"ip\":\"10.10.34.36\",\"success\":false,\"message\":\"Reserved range\"}", true));
-        // ipv8.net payload has no success flag
-        assertEquals("88.175.204.78", DataPathProbe.extractIp(
-                "{\"ip\": \"88.175.204.78\", \"hostname\": \"88.175.204.78\"}", true));
-        // Plain-text services answer with the address on the first line
-        assertEquals("185.19.33.21", DataPathProbe.extractIp("185.19.33.21\n", false));
-        assertEquals("185.19.33.21", DataPathProbe.extractIp("  185.19.33.21 \r\n", false));
-        // HTML block pages, garbage and empty bodies yield null
-        assertNull(DataPathProbe.extractIp("<html><body>blocked</body></html>", false));
-        assertNull(DataPathProbe.extractIp("<html><body>blocked</body></html>", true));
-        assertNull(DataPathProbe.extractIp("{\"ip\":\"not-an-ip\"}", true));
-        assertNull(DataPathProbe.extractIp("not json at all", true));
-        assertNull(DataPathProbe.extractIp("", false));
-        assertNull(DataPathProbe.extractIp(null, false));
+    public void extractsAddressFromGeoipJsonResponse() {
+        assertEquals("89.93.94.83", DataPathProbe.extractIp(GEOIP_OK));
+        // The "ip" field is read even when it is the only field, and surrounding
+        // whitespace is tolerated.
+        assertEquals("185.19.33.21", DataPathProbe.extractIp("{\"ip\":\"185.19.33.21\"}"));
+        assertEquals("185.19.33.21", DataPathProbe.extractIp(" {\"ip\": \" 185.19.33.21 \"} "));
+        // IPv6 answers are accepted as well.
+        assertEquals("2606:4700:4700::1111",
+                DataPathProbe.extractIp("{\"ip\":\"2606:4700:4700::1111\",\"country\":\"US\"}"));
+        // HTML block pages, error payloads, JSON without a valid "ip" and
+        // empty bodies yield null. There is no success flag to rely on.
+        assertNull(DataPathProbe.extractIp("<html><body>blocked</body></html>"));
+        assertNull(DataPathProbe.extractIp("{\"error\":\"rate limited\"}"));
+        assertNull(DataPathProbe.extractIp("{\"ip\":\"not-an-ip\"}"));
+        assertNull(DataPathProbe.extractIp("{\"ip\":\"\"}"));
+        assertNull(DataPathProbe.extractIp("{\"ip\":null}"));
+        assertNull(DataPathProbe.extractIp("not json at all"));
+        assertNull(DataPathProbe.extractIp("89.93.94.83"));
+        assertNull(DataPathProbe.extractIp(""));
+        assertNull(DataPathProbe.extractIp(null));
     }
 
     @Test
@@ -67,67 +73,68 @@ public class DataPathProbeTest {
         for (String ip : publicIps) {
             assertTrue("should accept " + ip, DataPathProbe.isPublicIp(ip));
         }
-        // Surrounding whitespace from plain-text endpoints is tolerated.
+        // Surrounding whitespace is tolerated.
         assertTrue(DataPathProbe.isPublicIp(" 185.19.33.21 "));
     }
 
     @Test
-    public void endpointOrderStartsWithIpwhoisAndIncludesIpv8AndPlainFallbacks() {
-        DataPathProbe.Endpoint first = DataPathProbe.ENDPOINTS[0];
-        assertEquals("https://ipwho.is/", first.url);
-        assertTrue(first.json);
-        boolean hasIpv8 = false;
-        boolean hasIpify = false;
-        boolean hasIfconfig = false;
-        for (DataPathProbe.Endpoint endpoint : DataPathProbe.ENDPOINTS) {
-            assertTrue("probe endpoints must use HTTPS: " + endpoint.url, endpoint.url.startsWith("https://"));
-            if ("https://ipv4.api.ipv8.net/get-ip".equals(endpoint.url)) {
-                hasIpv8 = true;
-                assertTrue("ipv8.net returns JSON", endpoint.json);
-            }
-            if ("https://api.ipify.org".equals(endpoint.url)) {
-                hasIpify = true;
-            }
-            if ("https://ifconfig.me/ip".equals(endpoint.url)) {
-                hasIfconfig = true;
-            }
-        }
-        assertTrue("ipv8.net fallback missing", hasIpv8);
-        assertTrue("api.ipify.org fallback missing", hasIpify);
-        assertTrue("ifconfig.me fallback missing", hasIfconfig);
-        assertTrue("expected at least four probe endpoints", DataPathProbe.ENDPOINTS.length >= 4);
+    public void probeUsesOnlyApiIpSbGeoipOverHttps() {
+        assertEquals("https://api.ip.sb/geoip", DataPathProbe.ENDPOINT_URL);
+        assertTrue("the probe endpoint must use HTTPS", DataPathProbe.ENDPOINT_URL.startsWith("https://"));
     }
 
     @Test
-    public void lookupFallsBackAcrossEndpointsUntilValidPublicIp() throws Exception {
+    public void probeReturnsTheAddressFromGeoipJson() throws Exception {
         try (LocalHttpServer server = new LocalHttpServer()) {
-            server.route("/blocked", 200,
-                    "{\"ip\":\"10.10.34.36\",\"success\":false,\"message\":\"Reserved range\"}");
-            server.route("/hijack", 200, "10.10.34.36\n");
-            server.route("/error", 500, "internal error");
-            server.route("/ok", 200, "{\"ip\":\"185.19.33.21\",\"success\":true,\"type\":\"IPv4\"}");
+            server.route("/geoip", 200, GEOIP_OK);
             String base = "http://127.0.0.1:" + server.port();
-            DataPathProbe.Endpoint[] endpoints = new DataPathProbe.Endpoint[]{
-                    new DataPathProbe.Endpoint(base + "/blocked", true),
-                    new DataPathProbe.Endpoint(base + "/hijack", false),
-                    new DataPathProbe.Endpoint(base + "/error", false),
-                    new DataPathProbe.Endpoint(base + "/ok", true),
-            };
-            DataPathProbe.Result result = DataPathProbe.lookup(endpoints, "UPN-Android/1.0");
-            assertTrue("lookup should succeed through the last endpoint: " + result.error, result.ok());
-            assertEquals("185.19.33.21", result.ip);
-            assertEquals(4, result.attempts);
-            assertEquals(1, server.hits("/ok"));
+            DataPathProbe.Result result = DataPathProbe.probe(base + "/geoip", "UPN-Android/1.0");
+            assertTrue("probe should accept the geoip response: " + result.error, result.ok());
+            assertEquals("89.93.94.83", result.ip);
+            assertNull(result.error);
+            assertEquals(1, result.attempts);
+            assertEquals(1, server.hits("/geoip"));
         }
     }
 
     @Test
-    public void lookupRejectsHostnameResolvingToPrivateAddress() throws Exception {
+    public void probeRejectsNonPublicAddressFromGeoip() throws Exception {
         try (LocalHttpServer server = new LocalHttpServer()) {
-            server.route("/should-not-hit", 200, "{\"ip\":\"185.19.33.21\",\"success\":true}");
+            // A hijacked answer or block page can still be valid JSON with an
+            // "ip" field; it must be rejected because the address is private.
+            server.route("/hijack", 200, "{\"ip\":\"10.10.34.36\",\"country\":\"Iran\"}");
+            String base = "http://127.0.0.1:" + server.port();
+            DataPathProbe.Result result = DataPathProbe.probe(base + "/hijack", "UPN-Android/1.0");
+            assertFalse(result.ok());
+            assertNull(result.ip);
+            assertNotNull(result.error);
+            assertTrue("error should mention the hijacked address: " + result.error,
+                    result.error.contains("non-public address 10.10.34.36"));
+            assertEquals(1, result.attempts);
+        }
+    }
+
+    @Test
+    public void probeReportsHttpErrorsAndUnusableBodies() throws Exception {
+        try (LocalHttpServer server = new LocalHttpServer()) {
+            server.route("/error", 500, "internal error");
+            server.route("/html", 200, "<html><body>blocked</body></html>");
+            String base = "http://127.0.0.1:" + server.port();
+            DataPathProbe.Result httpError = DataPathProbe.probe(base + "/error", "UPN-Android/1.0");
+            assertFalse(httpError.ok());
+            assertEquals("HTTP 500", httpError.error);
+            DataPathProbe.Result html = DataPathProbe.probe(base + "/html", "UPN-Android/1.0");
+            assertFalse(html.ok());
+            assertEquals("unexpected response body", html.error);
+        }
+    }
+
+    @Test
+    public void probeRejectsHostnameResolvingToPrivateAddress() throws Exception {
+        try (LocalHttpServer server = new LocalHttpServer()) {
+            server.route("/should-not-hit", 200, GEOIP_OK);
             String url = "http://localhost:" + server.port() + "/should-not-hit";
-            DataPathProbe.Result result = DataPathProbe.lookup(
-                    new DataPathProbe.Endpoint[]{new DataPathProbe.Endpoint(url, true)}, "UPN-Android/1.0");
+            DataPathProbe.Result result = DataPathProbe.probe(url, "UPN-Android/1.0");
             assertFalse("a hostname resolving to 127.0.0.1 must be skipped as hijacked", result.ok());
             assertNotNull(result.error);
             assertTrue("error should explain the non-public DNS answer: " + result.error,
@@ -137,20 +144,15 @@ public class DataPathProbeTest {
     }
 
     @Test
-    public void lookupReportsNonPublicAddressWhenEveryEndpointIsHijacked() throws Exception {
-        try (LocalHttpServer server = new LocalHttpServer()) {
-            server.route("/hijack", 200, "10.10.34.36\n");
-            String base = "http://127.0.0.1:" + server.port();
-            DataPathProbe.Result result = DataPathProbe.lookup(new DataPathProbe.Endpoint[]{
-                    new DataPathProbe.Endpoint(base + "/hijack", false),
-                    new DataPathProbe.Endpoint(base + "/hijack", false),
-            }, "UPN-Android/1.0");
+    public void lookupStopsWhenTheThreadIsInterrupted() {
+        Thread.currentThread().interrupt();
+        try {
+            DataPathProbe.Result result = DataPathProbe.lookup("UPN-Android/1.0");
             assertFalse(result.ok());
-            assertNull(result.ip);
-            assertNotNull(result.error);
-            assertTrue("error should mention the hijacked address: " + result.error,
-                    result.error.contains("10.10.34.36"));
-            assertEquals(2, result.attempts);
+            assertEquals("cancelled", result.error);
+            assertEquals(0, result.attempts);
+        } finally {
+            Thread.interrupted();
         }
     }
 

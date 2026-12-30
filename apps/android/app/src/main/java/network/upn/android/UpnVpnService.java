@@ -1152,12 +1152,12 @@ public class UpnVpnService extends VpnService {
     }
 
     /**
-     * Verifies the data path after the handshake by asking independent
-     * public-IP services which address they see (ipwho.is, ipv8.net and
-     * plain-text fallbacks). Runs on its own thread; the previous version
-     * probed a single host (api.ipify.org) once with no delay, so a filtered
-     * domain or a carrier-hijacked DNS answer (10.10.34.36) was reported as
-     * "data path not verified" even when the tunnel worked.
+     * Verifies the data path after the handshake by asking
+     * https://api.ip.sb/geoip which address it sees (JSON "ip" field, no
+     * success flag). Runs on its own thread and retries with backoff, because
+     * the freshly established VPN network may not be bound to this UID yet and
+     * a carrier can answer DNS with a hijacked address (10.10.34.36), which
+     * the probe rejects as non-public.
      */
     private void startPublicIpLookup(final long gen) {
         final String prefix = "Connected";
@@ -1169,7 +1169,7 @@ public class UpnVpnService extends VpnService {
                 if (!sleepWhileActive(gen, DATA_PATH_INITIAL_DELAY_MS)) {
                     return;
                 }
-                String lastError = "no probe endpoint reachable";
+                String lastError = "public-IP service not reachable";
                 int attempt = 0;
                 while (isTunnelGenerationActive(gen)) {
                     DataPathProbe.Result result = DataPathProbe.lookup(USER_AGENT);
@@ -1187,7 +1187,7 @@ public class UpnVpnService extends VpnService {
                         return;
                     }
                     lastError = result.error == null || result.error.isEmpty() ? "probe failed" : result.error;
-                    // Return traffic proves the tunnel works even when every
+                    // Return traffic proves the tunnel works even when the
                     // public-IP service is unreachable or filtered.
                     if (dataPathHasTraffic()) {
                         if (isTunnelGenerationActive(gen)) {
