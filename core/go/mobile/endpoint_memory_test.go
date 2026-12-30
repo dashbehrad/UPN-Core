@@ -343,3 +343,73 @@ func TestRedialOnNetworkSwitchesBucket(t *testing.T) {
 		t.Fatal("redial channel closed")
 	}
 }
+
+// TestConfigClearsPersistedEndpointLock: an empty (or "auto") EndpointLock in
+// the Android config must clear a lock persisted by an earlier session, so the
+// user can always return to automatic endpoint ordering.
+func TestConfigClearsPersistedEndpointLock(t *testing.T) {
+	preferred := startListener(t, "alice", testToken)
+	other := startListener(t, "alice", testToken)
+	pj := endpointProfileJSON(t, []config.WebRTCEndpoint{listenerEndpointOf(other), listenerEndpointOf(preferred)})
+	memPath := filepath.Join(t.TempDir(), "endpoint-memory.json")
+	seed := netmemory.Open(memPath)
+	if err := seed.SetLock(strconv.Itoa(other.Endpoint().Port)); err != nil {
+		t.Fatalf("seed SetLock: %v", err)
+	}
+	seed.RecordSuccess("testnet", listenerKeyOf(preferred), 15*time.Millisecond)
+
+	cfg := memoryConfig(t, memPath)
+	cfg.EndpointLock = "" // the user cleared the "Endpoint lock" field
+	s, err := Connect(pj, cfg)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer s.Close()
+	if got := netmemory.Open(memPath).Summary("testnet").Lock; got != "" {
+		t.Fatalf("persisted lock after clearing on Android = %q, want empty", got)
+	}
+	if info := s.Info(); !strings.Contains(info, listenerKeyOf(preferred)) {
+		t.Fatalf("connected endpoint info = %s, want the learned preferred endpoint %s", info, listenerKeyOf(preferred))
+	}
+	// "auto" clears it the same way.
+	cfg2 := memoryConfig(t, memPath)
+	cfg2.EndpointLock = "auto"
+	s2, err := Connect(pj, cfg2)
+	if err != nil {
+		t.Fatalf("Connect(auto): %v", err)
+	}
+	defer s2.Close()
+	if got := netmemory.Open(memPath).Summary("testnet").Lock; got != "" {
+		t.Fatalf("persisted lock after auto on Android = %q, want empty", got)
+	}
+}
+
+// TestConfigLockedEndpointProbeFailureDoesNotFallBack: the locked endpoint
+// authenticates but never answers the in-tunnel probe; Connect must fail with
+// probe_failed instead of silently falling back to the other endpoint.
+func TestConfigLockedEndpointProbeFailureDoesNotFallBack(t *testing.T) {
+	good := startListener(t, "alice", testToken)
+	silent := startListenerWithPlane(t, "alice", testToken, &dropProbePlane{newEchoDataPlane()})
+	pj := endpointProfileJSON(t, []config.WebRTCEndpoint{listenerEndpointOf(good), listenerEndpointOf(silent)})
+	memPath := filepath.Join(t.TempDir(), "endpoint-memory.json")
+	cfg := memoryConfig(t, memPath)
+	cfg.EndpointLock = strconv.Itoa(silent.Endpoint().Port)
+	events := &eventRecorder{}
+	cfg.Events = events
+	if s, err := Connect(pj, cfg); err == nil {
+		_ = s.Close()
+		t.Fatal("Connect succeeded on the unlocked endpoint while the lock named the silent one")
+	}
+	if events.saw(StateDataPlaneOperational, "") {
+		t.Fatalf("data_plane_operational was reported while the lock named a silent endpoint: %+v", events.all())
+	}
+	sum := netmemory.Open(memPath).Summary("testnet")
+	if sum.Lock != strconv.Itoa(silent.Endpoint().Port) {
+		t.Fatalf("lock = %q, want it kept at the locked port %d", sum.Lock, silent.Endpoint().Port)
+	}
+	for _, cand := range sum.Candidates {
+		if cand.Candidate == listenerKeyOf(good) {
+			t.Fatalf("locked-away endpoint was tried: %+v", cand)
+		}
+	}
+}

@@ -928,7 +928,7 @@ func TestConnectRejectsExpiredProfile(t *testing.T) {
 		ProfileID:       "v2-expiring",
 		ProfileName:     "WebRTC expiring",
 		IssuedAt:        now.Add(-time.Hour).Unix(),
-		ExpiresAt:       now.Add(time.Second).Unix(),
+		ExpiresAt:       now.Add(3 * time.Second).Unix(),
 		ServerEndpoints: []config.WebRTCEndpoint{{
 			Transport:       config.V2TransportDirect,
 			Address:         ep.Addr,
@@ -952,7 +952,7 @@ func TestConnectRejectsExpiredProfile(t *testing.T) {
 	if _, err := c.Profiles().Import(*p); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(3500 * time.Millisecond)
 	if err := c.Connect(""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

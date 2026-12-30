@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
@@ -145,6 +146,28 @@ func (c *Controller) transportForDial() transportiface.Transport {
 		return &cp
 	}
 	return tr
+}
+
+// lockedEndpointIn reports whether a strict endpoint lock is active and
+// matches one of the profile's endpoints (a lock that matches nothing is
+// ignored by the transport and automatic ordering is used).
+func (c *Controller) lockedEndpointIn(p config.CanonicalProfile) bool {
+	c.mu.RLock()
+	lock := strings.TrimSpace(c.endpointLock)
+	mem := c.memory
+	c.mu.RUnlock()
+	if lock == "" && mem != nil {
+		lock = mem.Lock()
+	}
+	if lock == "" {
+		return false
+	}
+	for _, ep := range p.WebRTC.Endpoints {
+		if netmemory.MatchLock(lock, net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port))) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordProbeFailure records a failed in-tunnel probe against the endpoint
@@ -312,6 +335,9 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	// 60 s credential window that reuses that ufrag would talk to the dead
 	// session's ICE/DTLS state and time out. A different slot is a different
 	// ufrag, so the server creates a fresh session right away.
+	// A fresh connect always probes the current default route (the cache is
+	// only for the stats polling path).
+	netmemory.InvalidateNetworkCache()
 	startSlot := c.pickInitialSlot()
 	var sess transportiface.Session
 	var probe transportiface.ProbeResult
@@ -337,6 +363,13 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 			return
 		}
 		if failStage == StageProbeFailed {
+			// A strict endpoint lock never falls back to another endpoint:
+			// excluding the locked endpoint would leave the lock matching
+			// nothing and the next attempt would silently use automatic
+			// ordering. Report the probe failure instead.
+			if c.lockedEndpointIn(p) {
+				break
+			}
 			// The session came up but the data plane did not answer: skip this
 			// endpoint and try the next one. When every endpoint has failed
 			// the probe, report it (dialWebRTC names the count).

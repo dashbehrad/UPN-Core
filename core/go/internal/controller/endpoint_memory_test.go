@@ -291,3 +291,48 @@ func TestControllerEndpointLockIsStrict(t *testing.T) {
 		}
 	}
 }
+
+// TestControllerLockedEndpointProbeFailureDoesNotFallBack: when the locked
+// endpoint authenticates but fails the in-tunnel probe, the strict lock must
+// not be bypassed: the connect fails with probe_failed and the healthy
+// endpoint of the profile is never tried.
+func TestControllerLockedEndpointProbeFailureDoesNotFallBack(t *testing.T) {
+	good := startWebRTCListener(t, newPongDataPlane(true))
+	silent := startWebRTCListener(t, newPongDataPlane(false))
+	c, p := newMemoryController(t, []config.WebRTCEndpoint{listenerEndpoint(good), listenerEndpoint(silent)})
+	if err := c.SetEndpointLock(strconv.Itoa(silent.Endpoint().Port)); err != nil {
+		t.Fatalf("SetEndpointLock: %v", err)
+	}
+	if err := c.Connect(p.ProfileID); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	st := waitStateWithin(t, c, StateError, 20*time.Second)
+	if st.Stage != StageProbeFailed {
+		t.Fatalf("failure stage = %q, want %q (last_error=%q)", st.Stage, StageProbeFailed, st.LastError)
+	}
+	if strings.Contains(st.Endpoint, listenerEndpointKey(good)) {
+		t.Fatalf("connected to the unlocked endpoint %q", st.Endpoint)
+	}
+	s := c.EndpointMemory()
+	if cand := candidateByKey(t, s, listenerEndpointKey(silent)); cand.Fail < 1 {
+		t.Fatalf("locked endpoint = %+v, want a recorded probe failure", cand)
+	}
+	for _, cand := range s.Candidates {
+		if cand.Candidate == listenerEndpointKey(good) {
+			t.Fatalf("locked-away endpoint was tried: %+v", cand)
+		}
+	}
+	// Clearing the lock (as the UI does) returns to automatic ordering and
+	// the probe-failure learning now prefers the healthy endpoint.
+	if err := c.SetEndpointLock(""); err != nil {
+		t.Fatalf("SetEndpointLock(clear): %v", err)
+	}
+	if err := c.Connect(p.ProfileID); err != nil {
+		t.Fatalf("Connect after clearing lock: %v", err)
+	}
+	st2 := waitStateWithin(t, c, StateDataPlaneOperational, 20*time.Second)
+	if want := listenerEndpointKey(good); st2.Endpoint != want {
+		t.Fatalf("connected endpoint after clearing lock = %q, want %q", st2.Endpoint, want)
+	}
+	_ = c.Disconnect()
+}

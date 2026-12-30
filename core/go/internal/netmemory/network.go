@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // DefaultNetworkKey is the bucket used when the network cannot be named.
@@ -22,16 +24,55 @@ func CurrentNetwork() string {
 	if v := strings.TrimSpace(os.Getenv(NetworkKeyEnv)); v != "" {
 		return v
 	}
-	iface, gw := defaultRoute()
+	return cachedNetwork()
+}
+
+// NetworkCacheTTL is how long a probed default route is reused. On Windows
+// the probe spawns route.exe, and the UI polls stats several times a second
+// while idle; a short cache keeps that cheap while still noticing a network
+// change within a few seconds.
+const NetworkCacheTTL = 5 * time.Second
+
+var (
+	networkCacheMu   sync.Mutex
+	networkCacheVal  string
+	networkCacheTime time.Time
+	networkCacheFn   = defaultRoute
+	networkNow       = time.Now
+)
+
+// cachedNetwork returns the current network key, re-probing the default route
+// at most once per NetworkCacheTTL.
+func cachedNetwork() string {
+	networkCacheMu.Lock()
+	defer networkCacheMu.Unlock()
+	now := networkNow()
+	if networkCacheVal != "" && now.Sub(networkCacheTime) < NetworkCacheTTL {
+		return networkCacheVal
+	}
+	iface, gw := networkCacheFn()
+	key := DefaultNetworkKey
 	switch {
 	case iface != "" && gw != "":
-		return iface + ":" + gw
+		key = iface + ":" + gw
 	case iface != "":
-		return iface
+		key = iface
 	case gw != "":
-		return "gw:" + gw
+		key = "gw:" + gw
 	}
-	return DefaultNetworkKey
+	networkCacheVal = key
+	networkCacheTime = now
+	return key
+}
+
+// InvalidateNetworkCache drops the cached default route so the next
+// CurrentNetwork call probes again (tests, and callers that just saw the
+// network change).
+func InvalidateNetworkCache() {
+	networkCacheMu.Lock()
+	networkCacheVal = ""
+	networkCacheTime = time.Time{}
+	networkCacheMu.Unlock()
 }
 
 // MobileKey names the network for mobile clients, which cannot read a

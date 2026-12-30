@@ -173,9 +173,12 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 		s.transport.Memory = s.memory
 		s.transport.NetworkKey = s.networkKey
 	}
+	// The config's EndpointLock is authoritative on every connect: an empty
+	// value (or "auto"/"none") clears a lock persisted by an earlier session,
+	// so the user can always return to automatic endpoint ordering.
 	if lock, err := netmemory.NormalizeLock(cfg.EndpointLock); err != nil {
 		log.Printf("mobile: ignoring endpoint lock %q: %v", cfg.EndpointLock, err)
-	} else if lock != "" {
+	} else {
 		if s.memory != nil {
 			_ = s.memory.SetLock(lock)
 		}
@@ -196,6 +199,7 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 	// slots if the server never answers (same reasoning as the controller's
 	// pickInitialSlot: a dead session from a crashed process still holds its
 	// ufrag until ICE fails).
+	netmemory.InvalidateNetworkCache()
 	startSlot := randomSlot()
 	var sess transportiface.Session
 	var probe transportiface.ProbeResult
@@ -216,6 +220,13 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 			break
 		}
 		if stage == StageProbeFailed {
+			// A strict endpoint lock never falls back to another endpoint:
+			// excluding the locked endpoint would leave the lock matching
+			// nothing and the next attempt would silently use automatic
+			// ordering. Report the probe failure instead.
+			if s.lockedEndpointIn(p) {
+				break
+			}
 			if dialed != "" {
 				excluded[dialed] = true
 			}
@@ -340,6 +351,25 @@ func (s *Session) sessionConfig(resume string, slot int, onStage func(string), e
 	cfg.LocalInterface = s.localInterface
 	s.mu.Unlock()
 	return cfg
+}
+
+// lockedEndpointIn reports whether a strict endpoint lock is active and
+// matches one of the profile's endpoints (a lock that matches nothing is
+// ignored by the transport and automatic ordering is used).
+func (s *Session) lockedEndpointIn(p config.CanonicalProfile) bool {
+	lock := strings.TrimSpace(s.transport.EndpointLock)
+	if lock == "" && s.memory != nil {
+		lock = s.memory.Lock()
+	}
+	if lock == "" {
+		return false
+	}
+	for _, ep := range p.WebRTC.Endpoints {
+		if netmemory.MatchLock(lock, net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port))) {
+			return true
+		}
+	}
+	return false
 }
 
 // dial runs one transport connect plus the in-tunnel probe. It returns the

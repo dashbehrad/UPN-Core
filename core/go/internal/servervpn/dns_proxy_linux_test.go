@@ -514,3 +514,60 @@ func TestClientEDNSUDPSize(t *testing.T) {
 		t.Fatalf("EDNS UDP size = %d, want 1232", got)
 	}
 }
+
+// TestDNSProxyTruncatedUDPWithPoisonedTCPFallsBackToNextUpstream: the first
+// upstream truncates over UDP and its TCP answer is a block page; the proxy
+// must not hand the truncated reply back while the next upstream can answer.
+func TestDNSProxyTruncatedUDPWithPoisonedTCPFallsBackToNextUpstream(t *testing.T) {
+	query := buildTestDNSQuery(0x8888, "big.example.com", 16)
+	first := startUDPAndTCPUpstream(t,
+		func(q []byte) []byte { return buildTestTruncatedReply(q) },
+		func(q []byte) []byte { return buildTestDNSReply(q, net.IPv4(10, 10, 34, 36)) })
+	clean := startFakeUDPUpstream(t, func(q []byte) []byte {
+		return buildTestDNSReply(q, net.IPv4(1, 1, 1, 1))
+	})
+	srv, _, c, clientIP := newDNSTestServer(t, []string{first, clean})
+	pkt := buildUDPIPv4Packet(clientIP, srv.gateway, 40000, 53, query)
+	if err := srv.handleClientPacket(c, clientIP, pkt); err != nil {
+		t.Fatalf("handleClientPacket: %v", err)
+	}
+	select {
+	case got := <-c.send:
+		verifyIPv4UDP(t, got)
+		payload := got[28:]
+		if payload[2]&0x02 != 0 {
+			t.Fatal("client got a truncated reply although the next upstream had a clean answer")
+		}
+		if ip := net.IP(payload[len(payload)-4:]); !ip.Equal(net.IPv4(1, 1, 1, 1)) {
+			t.Fatalf("answer = %s, want 1.1.1.1 from the second upstream", ip)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the next-upstream DNS reply")
+	}
+}
+
+// TestDNSProxyTruncatedUDPNoCleanAnswerReturnsTruncated: when no upstream or
+// DoH yields a complete answer, the truncated UDP reply is still returned so
+// the client can retry over TCP itself.
+func TestDNSProxyTruncatedUDPNoCleanAnswerReturnsTruncated(t *testing.T) {
+	query := buildTestDNSQuery(0x9999, "big.example.com", 16)
+	only := startUDPAndTCPUpstream(t,
+		func(q []byte) []byte { return buildTestTruncatedReply(q) },
+		func(q []byte) []byte { return buildTestDNSReply(q, net.IPv4(10, 10, 34, 36)) })
+	srv, _, c, clientIP := newDNSTestServer(t, []string{only})
+	// No DoH answer may rescue this lookup: point DoH at a closed local port.
+	srv.dohEndpoints = []string{"http://127.0.0.1:1/dns-query"}
+	pkt := buildUDPIPv4Packet(clientIP, srv.gateway, 40000, 53, query)
+	if err := srv.handleClientPacket(c, clientIP, pkt); err != nil {
+		t.Fatalf("handleClientPacket: %v", err)
+	}
+	select {
+	case got := <-c.send:
+		verifyIPv4UDP(t, got)
+		if payload := got[28:]; payload[2]&0x02 == 0 {
+			t.Fatalf("reply should be the truncated UDP answer when nothing cleaner exists: %x", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the truncated DNS reply")
+	}
+}

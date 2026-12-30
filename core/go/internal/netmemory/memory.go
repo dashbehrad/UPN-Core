@@ -543,6 +543,17 @@ func (m *Memory) Forget(network string) {
 	m.saveLocked()
 }
 
+// Lock returns the persisted endpoint lock ("" when automatic ordering is in
+// effect).
+func (m *Memory) Lock() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lock
+}
+
 // SetLock sets (or clears, with "") the persisted endpoint lock.
 func (m *Memory) SetLock(lock string) error {
 	norm, err := NormalizeLock(lock)

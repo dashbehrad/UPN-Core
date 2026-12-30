@@ -1,6 +1,9 @@
 package netmemory
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestMobileKey(t *testing.T) {
 	cases := []struct {
@@ -67,5 +70,52 @@ Network Destination        Netmask          Gateway       Interface  Metric
 	}
 	if _, gw := parseWindowsRoutePrint("no routes here\n"); gw != "" {
 		t.Fatalf("parseWindowsRoutePrint on empty output = %q, want empty", gw)
+	}
+}
+
+func TestCurrentNetworkCachesProbeForTTL(t *testing.T) {
+	t.Setenv(NetworkKeyEnv, "")
+	InvalidateNetworkCache()
+	t.Cleanup(InvalidateNetworkCache)
+	calls := 0
+	networkCacheMu.Lock()
+	origFn, origNow := networkCacheFn, networkNow
+	now := time.Unix(1000, 0)
+	networkCacheFn = func() (string, string) {
+		calls++
+		return "eth0", "192.168.1.1"
+	}
+	networkNow = func() time.Time { return now }
+	networkCacheMu.Unlock()
+	t.Cleanup(func() {
+		networkCacheMu.Lock()
+		networkCacheFn, networkNow = origFn, origNow
+		networkCacheVal, networkCacheTime = "", time.Time{}
+		networkCacheMu.Unlock()
+	})
+
+	if got := CurrentNetwork(); got != "eth0:192.168.1.1" {
+		t.Fatalf("CurrentNetwork = %q, want eth0:192.168.1.1", got)
+	}
+	now = now.Add(NetworkCacheTTL - time.Second)
+	if got := CurrentNetwork(); got != "eth0:192.168.1.1" || calls != 1 {
+		t.Fatalf("cached CurrentNetwork = %q after %d probe(s), want 1 probe", got, calls)
+	}
+	// A network change is picked up once the TTL expires.
+	now = now.Add(2 * time.Second)
+	networkCacheMu.Lock()
+	networkCacheFn = func() (string, string) {
+		calls++
+		return "wlan0", "10.0.0.1"
+	}
+	networkCacheMu.Unlock()
+	if got := CurrentNetwork(); got != "wlan0:10.0.0.1" || calls != 2 {
+		t.Fatalf("CurrentNetwork after TTL = %q after %d probe(s), want wlan0:10.0.0.1 after 2", got, calls)
+	}
+	// Explicit invalidation forces a fresh probe.
+	InvalidateNetworkCache()
+	_ = CurrentNetwork()
+	if calls != 3 {
+		t.Fatalf("probes after InvalidateNetworkCache = %d, want 3", calls)
 	}
 }

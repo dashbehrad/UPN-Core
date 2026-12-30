@@ -4,6 +4,7 @@ package netmemory
 
 import (
 	"os/exec"
+	"syscall"
 )
 
 // defaultRoute reads the IPv4 default route from `route print -4`. The
@@ -11,7 +12,10 @@ import (
 // the gateway is reported: CurrentNetwork turns that into "gw:<gateway>",
 // which still separates one Wi-Fi network from another.
 func defaultRoute() (iface, gateway string) {
-	out, err := exec.Command("route", "print", "-4").Output()
+	cmd := exec.Command("route", "print", "-4")
+	// No console window may flash when a GUI process polls the route.
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
 	if err != nil {
 		return "", ""
 	}

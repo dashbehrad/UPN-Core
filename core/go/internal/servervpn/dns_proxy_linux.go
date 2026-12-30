@@ -246,7 +246,10 @@ func (s *RawServer) dnsMaxReplyBytesFor() int {
 // the real record) and UDP failures fall back to TCP on the same upstream; a
 // poisoned TCP answer is not forwarded either and the next upstream is tried.
 // If every upstream fails, DNS-over-HTTPS is tried last, and a poisoned DoH
-// answer is rejected like a poisoned plain-DNS answer.
+// answer is rejected like a poisoned plain-DNS answer. A truncated UDP answer
+// whose TCP retry fails or is poisoned is not handed to the client while any
+// other upstream or DoH can still answer; it is only returned as a last
+// resort (the client then retries over TCP itself).
 func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 	upstreams := s.dnsUpstreams
 	if len(upstreams) == 0 {
@@ -254,6 +257,9 @@ func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 	}
 	timeout := s.dnsUpstreamTimeout()
 	var lastErr error
+	// truncated keeps the first truncated UDP reply seen, returned only if no
+	// upstream or DoH yields a clean, complete answer.
+	var truncated []byte
 	for _, up := range upstreams {
 		reply, err := exchangeUDP(up, query, timeout)
 		if err == nil && len(reply) > 0 {
@@ -270,10 +276,17 @@ func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 			if !dnsTruncated(reply) {
 				return reply, nil
 			}
+			// A truncated UDP answer carries no usable records: ask the same
+			// upstream over TCP, and when that fails or is poisoned move on
+			// to the next upstream / DoH instead of returning it.
 			if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 && !dnsReplyPoisoned(tcpReply) {
 				return tcpReply, nil
 			}
-			return reply, nil
+			if truncated == nil {
+				truncated = reply
+			}
+			lastErr = fmt.Errorf("%s: truncated UDP reply with no clean TCP answer", up)
+			continue
 		}
 		if err == nil {
 			err = errors.New("empty reply")
@@ -298,6 +311,11 @@ func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 		} else {
 			lastErr = fmt.Errorf("doh: %w", err)
 		}
+	}
+	if truncated != nil {
+		// No clean complete answer anywhere: hand back the truncated reply so
+		// the client can retry over TCP itself.
+		return truncated, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no DNS upstream configured")
