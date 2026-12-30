@@ -15,9 +15,14 @@ public final class TunnelPrefs {
         prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    /**
+     * The user's MTU override, or 0 when none is set. Only values inside the
+     * WebRTC tunnel range (1100..1280) are accepted; older builds stored
+     * 1280..1500 overrides, which are ignored.
+     */
     public int getMtu() {
         int mtu = prefs.getInt(KEY_MTU, 0);
-        if (mtu < 1280 || mtu > 1500) {
+        if (mtu < WebrtcInterfacePolicy.MIN_MTU || mtu > WebrtcInterfacePolicy.MAX_MTU) {
             return 0;
         }
         return mtu;

@@ -20,7 +20,8 @@ public final class Profile {
     public String dnsSecondaryV4 = "";
     public String dnsPrimaryV6 = "";
     public String dnsSecondaryV6 = "";
-    public int mtu = 1380;
+    /** Tunnel MTU; v2 profiles carry their own (1100..1280, default 1280). */
+    public int mtu = 1280;
     public String fingerprint = "";
     public long createdAt = 0L;
     /** Signed upn://v2 profile JSON (plaintext payload) for WebRTC profiles. */
@@ -74,7 +75,7 @@ public final class Profile {
         p.dnsSecondaryV4 = o.optString("dns_secondary_v4", "");
         p.dnsPrimaryV6 = o.optString("dns_primary_v6", "");
         p.dnsSecondaryV6 = o.optString("dns_secondary_v6", "");
-        p.mtu = o.optInt("mtu", 1380);
+        p.mtu = o.optInt("mtu", 1280);
         p.fingerprint = o.optString("fingerprint", "");
         p.createdAt = o.optLong("created_at", 0L);
         p.webrtcProfileJson = o.optString("webrtc_profile_json", "");

@@ -8,12 +8,13 @@ import java.util.List;
  * Android and gomobile types so they can be unit tested on a plain JVM.
  *
  * <p>The v2 interface is IPv4 only: no IPv6 address, no IPv6 route and no
- * {@code allowFamily(AF_INET6)}. The MTU stays inside 1100..1150 (plan §6/§8).
+ * {@code allowFamily(AF_INET6)}. The MTU stays inside 1100..1280 (plan §6/§8);
+ * 1280, the IPv6 minimum link MTU, is the default the server issues.
  */
 final class WebrtcInterfacePolicy {
     static final int MIN_MTU = 1100;
-    static final int MAX_MTU = 1150;
-    static final int DEFAULT_MTU = 1100;
+    static final int MAX_MTU = 1280;
+    static final int DEFAULT_MTU = 1280;
 
     private WebrtcInterfacePolicy() {
     }

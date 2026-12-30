@@ -67,8 +67,7 @@ public class UpnVpnService extends VpnService {
 
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "upn_tunnel";
-    private static final int DEFAULT_MTU = 1380;
-    private static final int FALLBACK_MTU = 1400;
+    private static final int DEFAULT_MTU = WebrtcInterfacePolicy.DEFAULT_MTU;
     private static final String FALLBACK_DNS = "1.1.1.1";
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
     // IPv6 traffic is captured into the VPN with a black-hole route: UPN2 only
@@ -929,7 +928,8 @@ public class UpnVpnService extends VpnService {
         TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
         boolean bypassLan = tunnelPrefs.isBypassLan();
         if (ipv4Only) {
-            // WebRTC (upn://v2): IPv4-only interface. MTU stays in 1100..1150,
+            // WebRTC (upn://v2): IPv4-only interface. MTU stays in 1100..1280
+            // (1280 default),
             // there is no IPv6 address, no IPv6 route and no allowFamily(AF_INET6),
             // so the kernel assigns no IPv6 address and apps use IPv4 through the
             // tunnel. DNS servers go through the tunnel (server gateway / :53 proxy).
@@ -951,7 +951,8 @@ public class UpnVpnService extends VpnService {
         }
         int effectiveMtu = mtu;
         int overrideMtu = tunnelPrefs.getMtu();
-        if (overrideMtu >= 1280 && overrideMtu <= 1500 && overrideMtu < effectiveMtu) {
+        if (overrideMtu >= WebrtcInterfacePolicy.MIN_MTU && overrideMtu <= WebrtcInterfacePolicy.MAX_MTU
+                && overrideMtu < effectiveMtu) {
             effectiveMtu = overrideMtu;
         }
         Builder builder = new Builder();

@@ -203,7 +203,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 }
                 try {
                     int value = Integer.parseInt(raw);
-                    if (value >= 1280 && value <= 1500) {
+                    if (value >= WebrtcInterfacePolicy.MIN_MTU && value <= WebrtcInterfacePolicy.MAX_MTU) {
                         tunnelPrefs.setMtu(value);
                     }
                 } catch (NumberFormatException ignored) {
