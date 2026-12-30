@@ -55,6 +55,17 @@ type Server struct {
 	listener  net.Listener
 	mu        sync.Mutex
 	slots     chan struct{}
+	// portPath overrides where the Windows loopback IPC listener advertises
+	// its TCP port (default %LOCALAPPDATA%\UPN\ipc-port). UAC self-elevation
+	// passes the invoking user's path so the desktop app still finds the
+	// port when the elevated daemon runs as another administrator (M21).
+	portPath string
+}
+
+// SetLoopbackPortPath overrides the loopback IPC port file location. It must
+// be called before ListenAndServe.
+func (s *Server) SetLoopbackPortPath(p string) {
+	s.portPath = p
 }
 
 func NewServer(ctrl *controller.Controller, authToken string, coreVersion string) *Server {

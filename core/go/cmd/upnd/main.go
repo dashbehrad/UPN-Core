@@ -395,13 +395,14 @@ func main() {
 	profilePassword := flag.String("profile-password", "", "Password for -import-profile / -add-client (default: $UPN_PROFILE_PASSWORD)")
 	addClient := flag.String("add-client", "", "Server mode: add a client to clients.json and print its upn://v2 profile URI, then exit (requires -server-config and -profile-password)")
 	clientExpiresDays := flag.Int("client-expires-days", 0, "Server mode: with -add-client, expire the new client's credential and profile after N days (0 = never)")
+	ipcPortFile := flag.String("ipc-port-file", "", "Windows: path of the loopback IPC port file (default: %LOCALAPPDATA%\\UPN\\ipc-port); set by UAC self-elevation")
+	noElevate := flag.Bool("no-elevate", false, "Windows: do not relaunch through UAC; run unelevated (System Proxy mode only, TUN mode unavailable)")
 	flag.Parse()
 	if *profilePassword == "" {
 		*profilePassword = os.Getenv("UPN_PROFILE_PASSWORD")
 	}
 
 	setupLogging()
-	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
 
 	if *importProfile != "" {
 		sum, err := importProfileURI(profile.NewStore(), *importProfile, *profilePassword)
@@ -423,6 +424,21 @@ func main() {
 		return
 	}
 
+	// M21: Windows TUN mode needs administrator rights for the Wintun
+	// adapter, but the installer and the desktop app start upnd unelevated.
+	// The daemon relaunches itself through UAC once and this process exits;
+	// if the user declines, it keeps running unelevated so System Proxy mode
+	// still works (TUN activation then fails into the automatic fallback).
+	if *serverConfigPath == "" && maybeSelfElevate(elevateOptions{
+		SocketPath: *socketPath,
+		TokenPath:  *tokenPath,
+		PortFile:   *ipcPortFile,
+		NoElevate:  *noElevate,
+	}) {
+		return
+	}
+	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
+
 	tok, err := ipc.LoadOrCreateToken(*tokenPath)
 	if err != nil {
 		log.Fatalf("failed to initialize IPC token: %v", err)
@@ -434,6 +450,9 @@ func main() {
 
 	ctrl := controller.NewController()
 	srv := ipc.NewServer(ctrl, tok, CoreVersion)
+	if *ipcPortFile != "" {
+		srv.SetLoopbackPortPath(*ipcPortFile)
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

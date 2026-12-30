@@ -6,12 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +52,7 @@ type wintunAPI struct {
 	getReadWaitEvent *windows.Proc
 	receivePacket    *windows.Proc
 	releasePacket    *windows.Proc
+	allocateSend     *windows.Proc
 	sendPacket       *windows.Proc
 	driverVersion    *windows.Proc
 }
@@ -65,16 +63,15 @@ var (
 	wintunErr  error
 )
 
+// wintunCandidates returns the full paths wintun.dll may be loaded from.
+// wintunDLLPaths (wintun_paths.go) never includes the working directory or a
+// bare file name (M13).
 func wintunCandidates() []string {
-	var out []string
-	if exe, err := os.Executable(); err == nil {
-		out = append(out, filepath.Join(filepath.Dir(exe), "wintun.dll"))
+	exe, err := os.Executable()
+	if err != nil {
+		exe = ""
 	}
-	if wd, err := os.Getwd(); err == nil {
-		out = append(out, filepath.Join(wd, "wintun.dll"))
-	}
-	out = append(out, `C:\Program Files\UPN\wintun.dll`, "wintun.dll")
-	return out
+	return wintunDLLPaths(exe)
 }
 
 func loadWintun() (*wintunAPI, error) {
@@ -105,6 +102,7 @@ func loadWintun() (*wintunAPI, error) {
 			{"WintunGetReadWaitEvent", &api.getReadWaitEvent},
 			{"WintunReceivePacket", &api.receivePacket},
 			{"WintunReleaseReceivePacket", &api.releasePacket},
+			{"WintunAllocateSendPacket", &api.allocateSend},
 			{"WintunSendPacket", &api.sendPacket},
 			{"WintunGetRunningDriverVersion", &api.driverVersion},
 		}
@@ -176,14 +174,18 @@ func createAdapter(api *wintunAPI, name string) (uintptr, error) {
 }
 
 type windowsDevice struct {
-	api      *wintunAPI
-	name     string
-	adapter  uintptr
-	session  uintptr
-	readEv   windows.Handle
-	plan     WindowsPlan
-	bypass   []string
-	closed   atomic.Bool
+	api     *wintunAPI
+	name    string
+	adapter uintptr
+	session uintptr
+	readEv  windows.Handle
+	plan    WindowsPlan
+	bypass  []string
+	closed  atomic.Bool
+	// ioMu guards the Wintun session handle against Close: Read and Write
+	// hold the read lock while they use the session, Close takes the write
+	// lock before it ends the session (H13).
+	ioMu     sync.RWMutex
 	mu       sync.Mutex
 	once     sync.Once
 	closeErr error
@@ -202,10 +204,14 @@ func syscallPointer(p uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
 }
 
-// Read returns one raw IPv4 packet from the Wintun ring buffer.
+// Read returns one raw IPv4 packet from the Wintun ring buffer. Each ring
+// operation holds the read lock, so Close (write lock) waits for it before it
+// ends the session (H13).
 func (d *windowsDevice) Read(p []byte) (int, error) {
 	for {
+		d.ioMu.RLock()
 		if d.closed.Load() {
+			d.ioMu.RUnlock()
 			return 0, errClosed
 		}
 		var size uint32
@@ -217,42 +223,65 @@ func (d *windowsDevice) Read(p []byte) (int, error) {
 			}
 			copy(p[:n], unsafe.Slice((*byte)(syscallPointer(r1)), int(size)))
 			d.api.releasePacket.Call(d.session, r1)
+			d.ioMu.RUnlock()
 			return n, nil
 		}
 		switch {
 		case errors.Is(callErr, windows.ERROR_NO_MORE_ITEMS):
 			// Ring is empty: wait for the read event (or the short timeout so
-			// Close is observed even if the event is missed).
-			if _, werr := windows.WaitForSingleObject(d.readEv, wintunSessionWait); werr != nil {
-				if d.closed.Load() {
-					return 0, errClosed
-				}
+			// Close is observed even if the event is missed). The wait is
+			// bounded by wintunSessionWait, so Close waits at most that long
+			// for an idle reader.
+			_, werr := windows.WaitForSingleObject(d.readEv, wintunSessionWait)
+			d.ioMu.RUnlock()
+			if d.closed.Load() {
+				return 0, errClosed
+			}
+			if werr != nil {
 				return 0, fmt.Errorf("Wintun wait: %w", werr)
 			}
-		case errors.Is(callErr, windows.ERROR_HANDLE_EOF), d.closed.Load():
+		case errors.Is(callErr, windows.ERROR_HANDLE_EOF):
+			d.ioMu.RUnlock()
 			return 0, errClosed
 		default:
+			d.ioMu.RUnlock()
+			if d.closed.Load() {
+				return 0, errClosed
+			}
 			return 0, fmt.Errorf("WintunReceivePacket: %w", callErr)
 		}
 	}
 }
 
-// Write injects one raw IPv4 packet into the Wintun ring buffer.
+// Write injects one raw IPv4 packet into the Wintun ring buffer. Wintun's
+// send API is two-step (C1): the packet buffer must come from
+// WintunAllocateSendPacket and is then handed to WintunSendPacket, which
+// returns void. Passing a Go slice straight to WintunSendPacket corrupts the
+// ring.
 func (d *windowsDevice) Write(p []byte) (int, error) {
+	d.ioMu.RLock()
+	defer d.ioMu.RUnlock()
 	if d.closed.Load() {
 		return 0, errClosed
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	r1, _, callErr := d.api.sendPacket.Call(d.session, uintptr(unsafe.Pointer(&p[0])))
-	runtime.KeepAlive(p)
-	if r1 == 0 {
+	ptr, _, allocErr := d.api.allocateSend.Call(d.session, uintptr(len(p)))
+	if ptr == 0 {
 		if d.closed.Load() {
 			return 0, errClosed
 		}
-		return 0, fmt.Errorf("WintunSendPacket: %w", callErr)
+		if errors.Is(allocErr, windows.ERROR_BUFFER_OVERFLOW) {
+			// The ring is full: drop the packet like a congested adapter
+			// does. TCP retransmits and UDP is lossy by nature.
+			return 0, nil
+		}
+		return 0, fmt.Errorf("WintunAllocateSendPacket: %w", allocErr)
 	}
+	copy(unsafe.Slice((*byte)(syscallPointer(ptr)), len(p)), p)
+	runtime.KeepAlive(p)
+	d.api.sendPacket.Call(d.session, ptr)
 	return len(p), nil
 }
 
@@ -274,11 +303,18 @@ func (d *windowsDevice) Reconfigure(ipv4CIDR string) error {
 	return nil
 }
 
-// Close ends the Wintun session, deletes the bypass host routes and closes the
-// adapter. Closing the adapter deletes it, which removes its address, DNS
-// servers and the 0.0.0.0/1 + 128.0.0.0/1 routes in one step.
+// Close ends the Wintun session, deletes the bypass host routes, removes the
+// leak-protection rules (IPv6 block, NRPT DNS) and closes the adapter.
+// Closing the adapter deletes it, which removes its address, DNS servers and
+// the 0.0.0.0/1 + 128.0.0.0/1 routes in one step.
+//
+// The write lock is taken first: it waits for every in-flight Read and Write
+// to leave the Wintun session before the session is ended, so native code
+// never sees a freed ring (H13).
 func (d *windowsDevice) Close() error {
 	d.once.Do(func() {
+		d.ioMu.Lock()
+		defer d.ioMu.Unlock()
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.closed.Store(true)
@@ -290,6 +326,9 @@ func (d *windowsDevice) Close() error {
 			_ = runCommand(BypassRouteDelete(ip))
 		}
 		d.bypass = nil
+		for _, c := range d.plan.Cleanup {
+			_ = runCommand(c)
+		}
 		if d.adapter != 0 {
 			d.api.closeAdapter.Call(d.adapter)
 			d.adapter = 0
@@ -303,32 +342,15 @@ func (d *windowsDevice) Close() error {
 // never owns 0.0.0.0/0 (it gets the two /1 halves), so the 0/0 route is the
 // uplink's.
 func windowsDefaultRoute(adapterName string) (nextHop string, ifIndex int, ok bool) {
-	script := fmt.Sprintf(`$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | `+
-		`Where-Object { $_.NextHop -ne '0.0.0.0' -and $_.InterfaceAlias -ne '%s' } | `+
-		`Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; `+
-		`if ($r) { Write-Output ($r.NextHop + '|' + $r.ifIndex) }`, strings.ReplaceAll(adapterName, "'", "''"))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", windowsDefaultRouteScript(adapterName))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", 0, false
 	}
-	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-	parts := strings.Split(line, "|")
-	if len(parts) != 2 {
-		return "", 0, false
-	}
-	nh := strings.TrimSpace(parts[0])
-	if net.ParseIP(nh) == nil || net.ParseIP(nh).To4() == nil {
-		return "", 0, false
-	}
-	idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err != nil || idx <= 0 {
-		return "", 0, false
-	}
-	return nh, idx, true
+	return parseWindowsDefaultRouteOutput(string(out))
 }
 
 // platformActivate creates and configures the Wintun adapter.
@@ -376,17 +398,21 @@ func platformActivate(cfg Config) (Device, error) {
 	}
 	// 2. Bypass host routes for the server endpoints, via the physical
 	//    default route, before the /1 routes point everything into the tunnel.
-	if len(plan.BypassIPs) > 0 {
-		if nh, idx, ok := windowsDefaultRoute(plan.AdapterName); ok {
-			for _, ip := range plan.BypassIPs {
-				v4 := net.ParseIP(strings.TrimSpace(ip))
-				if v4 == nil || v4.To4() == nil {
-					continue
-				}
-				if err := runCommand(BypassRouteAdd(v4.To4().String(), nh, idx)); err == nil {
-					d.bypass = append(d.bypass, v4.To4().String())
-				}
+	//    A missing default route or a failed bypass route aborts activation:
+	//    without the bypass the tunnel's own UDP would be routed into the
+	//    tunnel and the connection would die (H12).
+	if v4 := IPv4Hosts(plan.BypassIPs); len(v4) > 0 {
+		nh, idx, ok := windowsDefaultRoute(plan.AdapterName)
+		if !ok {
+			_ = d.Close()
+			return nil, fmt.Errorf("%w: no IPv4 default route found to bypass for server endpoints %v", ErrInitFailed, v4)
+		}
+		for _, ip := range v4 {
+			if err := runCommand(BypassRouteAdd(ip, nh, idx)); err != nil {
+				_ = d.Close()
+				return nil, fmt.Errorf("%w: bypass route for %s via %s (ifIndex %d): %v", ErrInitFailed, ip, nh, idx, err)
 			}
+			d.bypass = append(d.bypass, ip)
 		}
 	}
 	// 3. Catch-all routes through the adapter.

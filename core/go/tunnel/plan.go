@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -105,11 +106,15 @@ type WindowsPlan struct {
 	BypassIPs    []string
 
 	// Base runs right after the adapter exists: address, MTU, IPv6 binding
-	// off, DNS.
+	// off, DNS, leak protection (firewall IPv6 block, NRPT DNS rule).
 	Base []Command
 	// Routes installs the catch-all halves (0.0.0.0/1 and 128.0.0.0/1) when
 	// DefaultRoute is set, or a host route to the gateway otherwise.
 	Routes []Command
+	// Cleanup removes what Base added outside the adapter (the IPv6 block
+	// rule and the NRPT DNS rule). Closing the Wintun adapter removes its
+	// address, DNS servers and routes by itself.
+	Cleanup []Command
 }
 
 // BuildWindowsPlan turns a tunnel Config into the netsh command plan.
@@ -185,6 +190,19 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 			})
 		}
 	}
+	// 4b. Leak prevention (H9, H10). The tunnel carries IPv4 only and the
+	//     adapter's own DNS setting does not stop Windows from asking the
+	//     resolvers of other interfaces (multi-homed name resolution). Both
+	//     steps are mandatory when the tunnel takes the default route: if they
+	//     fail, activation fails instead of silently leaking.
+	if cfg.DefaultRoute {
+		p.Base = append(p.Base, windowsIPv6BlockCommand())
+		p.Cleanup = append(p.Cleanup, windowsIPv6UnblockCommand())
+		if cmd, ok := windowsNRPTAddCommand(cfg.DNS); ok {
+			p.Base = append(p.Base, cmd)
+			p.Cleanup = append(p.Cleanup, windowsNRPTRemoveCommand())
+		}
+	}
 	// 5. Routes.
 	if cfg.DefaultRoute {
 		for _, half := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
@@ -226,6 +244,104 @@ func (p WindowsPlan) ReconfigureCommand(ipv4CIDR string) (Command, error) {
 		Args: []string{"interface", "ipv4", "set", "address",
 			"name=" + p.AdapterName, "source=static", "address=" + addr, "mask=" + mask, "gateway=none", "store=active"},
 	}, nil
+}
+
+// windowsIPv6BlockRule is the name of the Windows Firewall outbound rule that
+// blocks IPv6 while the tunnel carries only IPv4 (H9).
+const windowsIPv6BlockRule = "UPN-Block-IPv6"
+
+// windowsNRPTComment tags the NRPT rule that sends every DNS query to the
+// tunnel resolvers (H10).
+const windowsNRPTComment = "UPN tunnel DNS"
+
+// windowsIPv6BlockCommand blocks all outbound IPv6 traffic. A previous rule
+// with the same name (a crashed daemon) is replaced first. Windows Firewall
+// does not filter loopback traffic, so local IPv6 still works.
+func windowsIPv6BlockCommand() Command {
+	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
+		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue; " +
+			"New-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -Direction Outbound -Action Block -Protocol Any -RemoteAddress ::/0 -Profile Any -ErrorAction Stop | Out-Null"}}
+}
+
+func windowsIPv6UnblockCommand() Command {
+	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
+		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue"}}
+}
+
+// windowsNRPTAddCommand adds a Name Resolution Policy Table rule for the
+// root namespace ("." matches every name) pointing at the tunnel resolvers.
+// NRPT rules win over the DNS servers of every interface, which is what stops
+// queries from going to the ISP resolver on another adapter (H10). The
+// command drops a stale rule with the same comment first.
+func windowsNRPTAddCommand(dns []string) (Command, bool) {
+	servers := IPv4Hosts(dns)
+	if len(servers) == 0 {
+		return Command{}, false
+	}
+	for i, d := range servers {
+		servers[i] = "'" + d + "'"
+	}
+	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
+		"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '" + windowsNRPTComment + "' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; " +
+			"Add-DnsClientNrptRule -Namespace '.' -NameServers " + strings.Join(servers, ",") +
+			" -Comment '" + windowsNRPTComment + "' -ErrorAction Stop | Out-Null"}}, true
+}
+
+func windowsNRPTRemoveCommand() Command {
+	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
+		"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '" + windowsNRPTComment + "' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"}}
+}
+
+// IPv4Hosts returns the IPv4 addresses in ips, in order, without duplicates.
+// IPv6 endpoints and garbage are dropped.
+func IPv4Hosts(ips []string) []string {
+	seen := make(map[string]bool, len(ips))
+	var out []string
+	for _, s := range ips {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		h := ip.To4().String()
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+// windowsDefaultRouteScript returns the PowerShell script that prints
+// "nextHop|ifIndex" of the best IPv4 default route that does not belong to
+// the tunnel adapter. On-link defaults (NextHop 0.0.0.0, normal for PPPoE and
+// mobile broadband) are accepted: the server bypass route is then installed
+// on-link through the same interface (H12).
+func windowsDefaultRouteScript(adapterName string) string {
+	return fmt.Sprintf(`$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | `+
+		`Where-Object { $_.InterfaceAlias -ne '%s' } | `+
+		`Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; `+
+		`if ($r) { Write-Output ($r.NextHop + '|' + $r.ifIndex) }`, strings.ReplaceAll(adapterName, "'", "''"))
+}
+
+// parseWindowsDefaultRouteOutput parses the single "nextHop|ifIndex" line of
+// windowsDefaultRouteScript. nextHop may be 0.0.0.0 (on-link default).
+func parseWindowsDefaultRouteOutput(out string) (nextHop string, ifIndex int, ok bool) {
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	line := strings.TrimSpace(strings.Split(out, "\n")[0])
+	parts := strings.Split(line, "|")
+	if len(parts) != 2 {
+		return "", 0, false
+	}
+	ip := net.ParseIP(strings.TrimSpace(parts[0]))
+	if ip == nil || ip.To4() == nil {
+		return "", 0, false
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || idx <= 0 {
+		return "", 0, false
+	}
+	return ip.To4().String(), idx, true
 }
 
 // BypassRouteAdd builds the host route that keeps traffic to one server

@@ -31,11 +31,15 @@ Root: HKCR; Subkey: "upn\shell\open\command"; ValueType: string; ValueName: ""; 
 Root: HKCR; Subkey: ".upn"; ValueType: string; ValueName: ""; ValueData: "UPNConfigFile"; Flags: uninsdeletekey
 Root: HKCR; Subkey: "UPNConfigFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\upn-desktop.exe"" ""%1"""
 
+; M21: upnd must run elevated: Windows TUN mode creates the Wintun adapter,
+; which requires administrator rights. The installer is already elevated, so
+; the core starts elevated here; when the desktop app starts it later (or
+; after a reboot) upnd relaunches itself through UAC. The desktop UI stays
+; non-elevated: upnd's named pipe carries a Medium integrity label and grants
+; the invoking user access, and the desktop prefers the authenticated
+; loopback listener.
 [Run]
-; Launch the core and the desktop app as the interactive user (not elevated):
-; an elevated upnd creates its IPC named pipe at high integrity, which blocks
-; the normal (medium-integrity) desktop app from connecting.
-Filename: "{app}\upnd.exe"; Flags: nowait runhidden runasoriginaluser
+Filename: "{app}\upnd.exe"; Flags: nowait runhidden
 Filename: "{app}\upn-desktop.exe"; Description: "Launch UPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]

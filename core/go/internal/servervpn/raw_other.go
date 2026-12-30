@@ -40,6 +40,7 @@ func (*RawServer) AttachClientKeepLease([4]byte, func([]byte)) func() {
 
 func (*RawServer) InjectClientPacket([4]byte, []byte) {}
 
+func (*RawServer) Gateway() string      { return "" }
 func (*RawServer) Info() (int, string)  { return 0, "" }
 func (*RawServer) Hardening() Hardening { return Hardening{} }
 

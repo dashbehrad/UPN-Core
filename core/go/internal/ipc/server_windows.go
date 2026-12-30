@@ -32,7 +32,10 @@ func (s *Server) listenLoopback() error {
 		return err
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	portPath := loopbackPortPath()
+	portPath := s.portPath
+	if portPath == "" {
+		portPath = loopbackPortPath()
+	}
 	if err := os.MkdirAll(filepath.Dir(portPath), 0o700); err == nil {
 		if err := os.WriteFile(portPath, []byte(fmt.Sprintf("%d\n", port)), 0o600); err != nil {
 			log.Printf("warning: write loopback IPC port file: %v", err)
