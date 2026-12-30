@@ -199,7 +199,7 @@ func ValidateProfile(p *CanonicalProfile) error {
 	if p.MTU < 576 || p.MTU > 9000 {
 		return fmt.Errorf("%w: mtu out of range (576..9000)", ErrInvalidProfile)
 	}
-	if p.ExpiresAt > 0 && p.ExpiresAt < time.Now().Unix() {
+	if p.ExpiresAt > 0 && p.ExpiresAt <= time.Now().Unix() {
 		return fmt.Errorf("%w: profile expired", ErrInvalidProfile)
 	}
 	return validateWebRTCProfile(p)

@@ -185,3 +185,35 @@ func TestUsableDNSResolversForInTunnelProxy(t *testing.T) {
 		t.Fatalf("serverDNSResolver(nil) = %q, want 1.1.1.1", got)
 	}
 }
+
+// M5: expires_at in clients.json is applied to the registry: an expired
+// client's key and ufrags are refused, and extending it brings it back.
+func TestWebrtcRegistrySyncExpiry(t *testing.T) {
+	key := webrtc.CredentialKey("token-e")
+	reg := webrtc.NewRegistry()
+	sync := &webrtcRegistrySync{}
+	exp := time.Now().Add(time.Hour).Unix()
+	rec := clientRecord{ClientID: "e", CredentialKey: hex.EncodeToString(key), ExpiresAt: exp}
+	if n := sync.apply(reg, []clientRecord{rec}); n != 1 {
+		t.Fatalf("active = %d, want 1", n)
+	}
+	if _, ok := reg.Key("e"); !ok {
+		t.Fatal("client e missing from registry")
+	}
+	expired := clientRecord{ClientID: "e", CredentialKey: hex.EncodeToString(key), ExpiresAt: time.Now().Add(-time.Hour).Unix()}
+	sync.apply(reg, []clientRecord{expired})
+	if _, ok := reg.Key("e"); ok {
+		t.Fatal("expired client e still has a key")
+	}
+	if _, ok := reg.Lookup(webrtc.DeriveCredentials("e", key, webrtc.WindowFor(time.Now())).ServerUfrag); ok {
+		t.Fatal("expired client e still resolves")
+	}
+	extended := clientRecord{ClientID: "e", CredentialKey: hex.EncodeToString(key), ExpiresAt: exp + 3600}
+	sync.apply(reg, []clientRecord{extended})
+	if _, ok := reg.Key("e"); !ok {
+		t.Fatal("extended client e missing from registry")
+	}
+	if _, ok := reg.Lookup(webrtc.DeriveCredentials("e", key, webrtc.WindowFor(time.Now())).ServerUfrag); !ok {
+		t.Fatal("extended client e does not resolve")
+	}
+}

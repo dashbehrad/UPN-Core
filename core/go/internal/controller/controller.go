@@ -348,7 +348,15 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	// no WebRTC endpoints, server identity or signature: refuse it with the
 	// migration message instead of pretending to connect.
 	if p.WebRTC == nil {
-		c.failConnect(gen, StageEndpointUnreachable, config.LegacyProfileMessage)
+		c.failConnect(gen, StageProfileInvalid, config.LegacyProfileMessage)
+		return
+	}
+	// Review M5: a profile loaded earlier can have expired since, and the
+	// controller is also reachable with profiles that did not come through
+	// the store. Validate the whole profile (expiry, endpoints, signature
+	// shape) before opening any socket, and report a distinct stage.
+	if err := config.ValidateProfile(&p); err != nil {
+		c.failConnect(gen, StageProfileInvalid, err.Error())
 		return
 	}
 	c.performConnectWebRTC(ctx, gen, p, mode)

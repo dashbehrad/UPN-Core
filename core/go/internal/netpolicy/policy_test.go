@@ -102,3 +102,40 @@ func parse(t *testing.T, raw string) netip.Addr {
 	}
 	return addr
 }
+
+// M3: addresses in the deny list are refused even when they match the
+// allowlist or private targets are allowed, and deny wins for mapped forms.
+func TestDeniedAddrsWinOverAllowlist(t *testing.T) {
+	p, err := New(true, []string{"10.0.0.0/8", "203.0.113.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.AllowsAddr(parse(t, "10.0.0.5")) {
+		t.Fatal("allowPrivate policy should allow 10.0.0.5 before the deny list")
+	}
+	denied := []netip.Addr{parse(t, "10.0.0.5"), parse(t, "203.0.113.7"), netip.AddrFrom16(parse(t, "2001:db8::1").As16())}
+	before := p
+	p = p.WithDeniedAddrs(denied)
+	for _, raw := range []string{"10.0.0.5", "203.0.113.7", "2001:db8::1", "::ffff:10.0.0.5"} {
+		if p.AllowsAddr(parse(t, raw)) {
+			t.Errorf("deny list did not block %s", raw)
+		}
+	}
+	for _, raw := range []string{"10.0.0.6", "203.0.113.8"} {
+		if !p.AllowsAddr(parse(t, raw)) {
+			t.Errorf("deny list over-blocked %s", raw)
+		}
+	}
+	if got := len(p.DeniedAddrs()); got != 3 {
+		t.Fatalf("DeniedAddrs() = %d entries, want 3", got)
+	}
+	// The original policy is not modified by WithDeniedAddrs.
+	if !before.AllowsAddr(parse(t, "10.0.0.5")) {
+		t.Fatal("WithDeniedAddrs mutated the receiver")
+	}
+	// Invalid entries are ignored.
+	p = p.WithDeniedAddrs([]netip.Addr{{}})
+	if len(p.DeniedAddrs()) != 0 {
+		t.Fatalf("invalid addr kept: %v", p.DeniedAddrs())
+	}
+}

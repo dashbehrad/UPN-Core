@@ -173,7 +173,7 @@ func validateV2Payload(p *V2ProfilePayload, now time.Time) error {
 	if p.MTU < V2MinMTU || p.MTU > V2MaxMTU {
 		return fmt.Errorf("%w: mtu %d out of range (%d..%d)", ErrInvalidProfile, p.MTU, V2MinMTU, V2MaxMTU)
 	}
-	if p.ExpiresAt > 0 && p.ExpiresAt < now.Unix() {
+	if p.ExpiresAt > 0 && p.ExpiresAt <= now.Unix() {
 		return fmt.Errorf("%w: profile expired", ErrInvalidProfile)
 	}
 	return nil

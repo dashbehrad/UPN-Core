@@ -246,22 +246,57 @@ func enableForwarding() {
 	}
 }
 
+// legacyForwardRules are the broad FORWARD accepts older releases installed
+// ("-s subnet -j ACCEPT" and "-d subnet -j ACCEPT" with no interface or
+// state). They accept traffic on every interface, so they are removed before
+// the scoped rules are added (review M20).
+func legacyForwardRules(subnet string) [][]string {
+	return [][]string{
+		{"-s", subnet, "-j", "ACCEPT"},
+		{"-d", subnet, "-j", "ACCEPT"},
+	}
+}
+
+// iptablesForwardRules are the FORWARD rules for the tunnel interface: only
+// packets arriving on the tunnel from the tunnel subnet, and only replies
+// leaving through the tunnel for an established flow (review M20).
+func iptablesForwardRules(iface, subnet string) [][]string {
+	return [][]string{
+		{"-i", iface, "-s", subnet, "-j", "ACCEPT"},
+		{"-o", iface, "-d", subnet, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"},
+	}
+}
+
+// nftForwardRules is the nftables equivalent of iptablesForwardRules.
+func nftForwardRules(iface, subnet string) [][]string {
+	return [][]string{
+		{"iifname", iface, "ip", "saddr", subnet, "accept"},
+		{"oifname", iface, "ip", "daddr", subnet, "ct", "state", "established,related", "accept"},
+	}
+}
+
 func (s *RawServer) setupNAT() {
 	subnet := s.cfg.Subnet
+	iface := s.cfg.Interface
 	if _, err := exec.LookPath("iptables"); err == nil {
 		if _, err := runCmd("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", subnet, "-j", "MASQUERADE"); err != nil {
 			if _, err := runCmd("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", subnet, "-j", "MASQUERADE"); err != nil {
 				log.Printf("upn: warning: iptables masquerade failed: %v", err)
 			}
 		}
-		if _, err := runCmd("iptables", "-C", "FORWARD", "-s", subnet, "-j", "ACCEPT"); err != nil {
-			if _, err := runCmd("iptables", "-I", "FORWARD", "1", "-s", subnet, "-j", "ACCEPT"); err != nil {
-				log.Printf("upn: warning: iptables forward rule failed: %v", err)
+		// Drop the broad rules a previous release may have left behind.
+		for _, rule := range legacyForwardRules(subnet) {
+			for i := 0; i < 8; i++ {
+				if _, err := runCmd("iptables", append([]string{"-D", "FORWARD"}, rule...)...); err != nil {
+					break
+				}
 			}
 		}
-		if _, err := runCmd("iptables", "-C", "FORWARD", "-d", subnet, "-j", "ACCEPT"); err != nil {
-			if _, err := runCmd("iptables", "-I", "FORWARD", "1", "-d", subnet, "-j", "ACCEPT"); err != nil {
-				log.Printf("upn: warning: iptables forward rule failed: %v", err)
+		for _, rule := range iptablesForwardRules(iface, subnet) {
+			if _, err := runCmd("iptables", append([]string{"-C", "FORWARD"}, rule...)...); err != nil {
+				if _, err := runCmd("iptables", append([]string{"-A", "FORWARD"}, rule...)...); err != nil {
+					log.Printf("upn: warning: iptables forward rule %v failed: %v", rule, err)
+				}
 			}
 		}
 		return
@@ -276,28 +311,49 @@ func (s *RawServer) setupNAT() {
 		_, _ = runCmd("nft", "add", "table", "ip", "upn_forward")
 		_, _ = runCmd("nft", "add", "chain", "ip", "upn_forward", "forward", "{ type filter hook forward priority filter ; }")
 		_, _ = runCmd("nft", "flush", "chain", "ip", "upn_forward", "forward")
-		if _, err := runCmd("nft", "add", "rule", "ip", "upn_forward", "forward", "ip", "saddr", subnet, "accept"); err != nil {
-			log.Printf("upn: warning: nft forward accept (source) failed: %v", err)
-		}
-		if _, err := runCmd("nft", "add", "rule", "ip", "upn_forward", "forward", "ip", "daddr", subnet, "accept"); err != nil {
-			log.Printf("upn: warning: nft forward accept (destination) failed: %v", err)
+		for _, rule := range nftForwardRules(iface, subnet) {
+			if _, err := runCmd("nft", append([]string{"add", "rule", "ip", "upn_forward", "forward"}, rule...)...); err != nil {
+				log.Printf("upn: warning: nft forward rule %v failed: %v", rule, err)
+			}
 		}
 		return
 	}
 	log.Printf("upn: warning: neither iptables nor nft found; NAT for %s is not configured", subnet)
 }
 
+const (
+	// rawReadMaxFailures is how many consecutive read errors the tunnel read
+	// loop tolerates before it gives up (review L8).
+	rawReadMaxFailures = 5
+	// rawReadRetryDelay is the base backoff between read retries; attempt n
+	// sleeps n*rawReadRetryDelay.
+	rawReadRetryDelay = 50 * time.Millisecond
+)
+
 func (s *RawServer) readLoop() {
 	defer s.dead.Store(true)
 	buf := make([]byte, 65535)
+	fails := 0
 	for {
 		n, err := s.tun.Read(buf)
 		if err != nil {
-			if !errors.Is(err, os.ErrClosed) {
-				log.Printf("upn: raw tunnel read error: %v (new tunnel clients will be rejected)", err)
+			if errors.Is(err, os.ErrClosed) {
+				return
 			}
-			return
+			// A transient read error (EINTR, EAGAIN, a temporary allocation
+			// failure) must not kill the data plane for every client. Retry
+			// with backoff and give up only after rawReadMaxFailures
+			// consecutive failures.
+			fails++
+			if fails >= rawReadMaxFailures {
+				log.Printf("upn: raw tunnel read failed %d times in a row: %v (new tunnel clients will be rejected)", fails, err)
+				return
+			}
+			log.Printf("upn: raw tunnel read error: %v (retrying %d/%d)", err, fails, rawReadMaxFailures)
+			time.Sleep(time.Duration(fails) * rawReadRetryDelay)
+			continue
 		}
+		fails = 0
 		s.stats.tunRead.Add(1)
 		if n > s.cfg.MTU {
 			// The TUN MTU is the tunnel MTU, so the kernel should never hand
@@ -470,6 +526,15 @@ func (s *RawServer) acceptsClientPacket(pkt []byte, assigned [4]byte) bool {
 		return false
 	}
 	return s.policy.AllowsAddr(netip.AddrFrom4(dst))
+}
+
+// Gateway returns the tunnel gateway address (the server's TUN address), which
+// clients use as their DNS server and as the in-tunnel probe target.
+func (s *RawServer) Gateway() string {
+	if s.gatewayDNS != "" {
+		return s.gatewayDNS
+	}
+	return FormatIPv4(s.gateway)
 }
 
 func (s *RawServer) Info() (int, string) {

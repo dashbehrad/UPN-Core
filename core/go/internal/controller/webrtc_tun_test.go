@@ -176,7 +176,7 @@ func TestTUNModeDataPlaneThroughTunChannel(t *testing.T) {
 	if st.Endpoint == "" {
 		t.Fatal("status should report the server endpoint in TUN mode")
 	}
-	if !rec.saw(StateDataPlaneOperational) {
+	if !rec.waitSaw(StateDataPlaneOperational, 2*time.Second) {
 		t.Fatal("no DataPlaneOperational event")
 	}
 

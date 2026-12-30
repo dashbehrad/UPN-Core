@@ -2,6 +2,7 @@ package webrtc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"sync"
@@ -197,11 +198,19 @@ func TestCredentialsAndRegistry(t *testing.T) {
 	if other := DeriveCredentials("bob", key, w); other.ServerUfrag == a.ServerUfrag {
 		t.Fatal("different client ids must derive different ufrags")
 	}
-	if strings.HasPrefix(a.ServerUfrag, "upn") == false || len(a.ServerUfrag) != 3+24 {
+	// H15: plain RFC 8445 credentials, no recognizable "upn" prefix: base64
+	// of 18 random bytes for the ufrag and of 48 for the password.
+	if strings.HasPrefix(a.ServerUfrag, "upn") || len(a.ServerUfrag) != 24 {
 		t.Fatalf("unexpected ufrag shape: %q", a.ServerUfrag)
 	}
-	if len(a.ServerPwd) != 48 {
+	if len(a.ServerPwd) != 64 {
 		t.Fatalf("unexpected pwd length: %d", len(a.ServerPwd))
+	}
+	if _, err := base64.RawStdEncoding.DecodeString(a.ServerUfrag); err != nil {
+		t.Fatalf("ufrag is not raw base64: %v", err)
+	}
+	if _, err := base64.RawStdEncoding.DecodeString(a.ServerPwd); err != nil {
+		t.Fatalf("pwd is not raw base64: %v", err)
 	}
 
 	remote, local, err := ParseUsername(a.ServerUfrag + ":" + a.ClientUfrag)

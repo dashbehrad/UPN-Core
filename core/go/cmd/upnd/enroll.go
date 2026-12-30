@@ -35,7 +35,7 @@ type enrollServerConfig struct {
 // profile format, the Ed25519 signature and the WebRTC credential key stay in
 // one implementation (the Go core). The auth token is shown only through the
 // returned URI (encrypted with the operator's password).
-func enrollClient(cfgPath, name, password string, out io.Writer) error {
+func enrollClient(cfgPath, name, password string, expiresDays int, out io.Writer) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return errors.New("client name is required")
@@ -131,6 +131,13 @@ func enrollClient(cfgPath, name, password string, out io.Writer) error {
 	tokenSum := sha256.Sum256([]byte(authToken))
 	credKey := hex.EncodeToString(webrtc.CredentialKey(authToken))
 	now := time.Now().Unix()
+	// Review M5: a client record can carry an expiry; the daemon refuses its
+	// ufrags and key once it passes (webrtc.Registry.SetWithExpiry) and the
+	// profile advertises the same expiry.
+	var expiresAt int64
+	if expiresDays > 0 {
+		expiresAt = now + int64(expiresDays)*24*60*60
+	}
 
 	rec := map[string]any{
 		"client_id":         clientID,
@@ -141,7 +148,7 @@ func enrollClient(cfgPath, name, password string, out io.Writer) error {
 		"ipv4_cidr":         ipv4,
 		"ipv6_cidr":         ipv6,
 		"issued_at":         now,
-		"expires_at":        0,
+		"expires_at":        expiresAt,
 		"revoked":           false,
 	}
 	recRaw, err := json.Marshal(rec)
@@ -175,6 +182,7 @@ func enrollClient(cfgPath, name, password string, out io.Writer) error {
 		ipv4CIDR:    ipv4,
 		ipv6CIDR:    ipv6,
 		now:         now,
+		expiresAt:   expiresAt,
 		subnet:      subnet,
 	})
 	if err != nil {
@@ -203,6 +211,7 @@ type enrollPayloadInput struct {
 	ipv4CIDR    string
 	ipv6CIDR    string
 	now         int64
+	expiresAt   int64
 	subnet      string
 }
 
@@ -256,7 +265,7 @@ func buildEnrollPayload(in enrollPayloadInput) (config.V2ProfilePayload, error) 
 		ProfileID:             in.clientID,
 		ProfileName:           fmt.Sprintf("%s (%s)", display, in.name),
 		IssuedAt:              in.now,
-		ExpiresAt:             0,
+		ExpiresAt:             in.expiresAt,
 		ServerEndpoints:       endpoints,
 		ServerIdentityEd25519: "", // filled by SignV2Profile
 		ClientCredentials: config.V2ClientCredentials{

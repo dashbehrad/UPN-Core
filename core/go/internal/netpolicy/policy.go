@@ -43,6 +43,32 @@ var reservedPrefixes = []netip.Prefix{
 type Policy struct {
 	allowPrivate bool
 	allowed      []netip.Prefix
+	// denied are addresses that are refused even when they match the
+	// allowlist or allowPrivate is set: the server's own interface addresses
+	// and public endpoint (review M3). Deny wins over allow.
+	denied []netip.Addr
+}
+
+// WithDeniedAddrs returns a copy of p that refuses the given addresses
+// regardless of the allowlist or allowPrivate. The server passes its own
+// interface addresses here so a client cannot use the exit node to reach
+// services listening on the server itself (SSH, the admin panel, the IPC
+// socket).
+func (p Policy) WithDeniedAddrs(addrs []netip.Addr) Policy {
+	out := p
+	out.denied = nil
+	for _, a := range addrs {
+		a = a.Unmap()
+		if a.IsValid() {
+			out.denied = append(out.denied, a)
+		}
+	}
+	return out
+}
+
+// DeniedAddrs returns a copy of the policy's deny list.
+func (p Policy) DeniedAddrs() []netip.Addr {
+	return append([]netip.Addr(nil), p.denied...)
 }
 
 // New builds a policy. Invalid CIDR entries are rejected so a typo can never
@@ -74,6 +100,12 @@ func (p Policy) AllowsAddr(addr netip.Addr) bool {
 		return false
 	}
 	addr = addr.Unmap()
+	// Deny wins over every allow rule.
+	for _, denied := range p.denied {
+		if denied == addr {
+			return false
+		}
+	}
 	for _, prefix := range p.allowed {
 		if prefix.Contains(addr) {
 			return true

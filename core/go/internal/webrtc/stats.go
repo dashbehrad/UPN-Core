@@ -103,4 +103,10 @@ type ListenerCounters struct {
 	// ResumeExpired counts leases whose resume grace ran out without a claim;
 	// the lease was released and can be allocated again.
 	ResumeExpired uint64 `json:"resume_expired"`
+	// StunBadIntegrity counts STUN requests for a known ufrag that failed the
+	// MESSAGE-INTEGRITY check (review M1): no session is created for them.
+	StunBadIntegrity uint64 `json:"stun_integrity_failed"`
+	// ClientSessionsEvicted counts sessions closed to make room under the
+	// per-client session cap (review H3).
+	ClientSessionsEvicted uint64 `json:"client_sessions_evicted"`
 }

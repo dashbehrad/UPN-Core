@@ -22,6 +22,7 @@ const (
 	StageEndpointUnreachable = "endpoint_unreachable"
 	StageSessionFailed       = "session_failed"
 	StageAuthFailed          = "auth_failed"
+	StageProfileInvalid      = "profile_invalid"
 	StageDataPlaneFailed     = "data_plane_failed"
 	StageProbeFailed         = transportiface.StageProbeFailed
 )

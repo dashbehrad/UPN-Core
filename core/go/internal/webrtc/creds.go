@@ -10,6 +10,7 @@ package webrtc
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,11 +25,10 @@ const (
 	// CredentialWindowSeconds is the length of one credential window (W).
 	CredentialWindowSeconds = 60
 
-	credPrefix    = "upn"
-	credDomain    = "upn-cred-v2|"
-	authDomain    = "upn-auth-v2|"
-	ufragHexBytes = 12 // 96 bits -> 24 hex chars, "upn" + 24 = 27 chars
-	pwdHexBytes   = 12 // two 12-byte halves -> 24 bytes -> 48 hex chars
+	credDomain  = "upn-cred-v2|"
+	authDomain  = "upn-auth-v2|"
+	ufragBytes  = 18 // 144 bits -> 24 base64 chars (no padding)
+	pwdHalfByte = 24 // 192 bits -> 32 base64 chars, two halves -> 64 chars
 )
 
 // CredentialKey derives the per-client credential key K from the auth token.
@@ -98,11 +98,16 @@ func DeriveCredentialsSlot(clientID string, key []byte, window int64, slot int) 
 		m.Write([]byte(strconv.FormatInt(window, 10)))
 		return m.Sum(nil)
 	}
+	// ICE credentials are unpadded base64 of PRF output (the RFC 8445
+	// ice-char set is exactly base64's alphabet). The earlier "upn" prefix and
+	// hex encoding gave the ufrag a recognisable fixed format (review H15);
+	// raw base64 has no prefix and no structure to match on.
 	ufrag := func(label string) string {
-		return credPrefix + hex.EncodeToString(prf(label)[:ufragHexBytes])
+		return base64.RawStdEncoding.EncodeToString(prf(label)[:ufragBytes])
 	}
 	pwd := func(a, b string) string {
-		return hex.EncodeToString(prf(a)[:pwdHexBytes]) + hex.EncodeToString(prf(b)[:pwdHexBytes])
+		return base64.RawStdEncoding.EncodeToString(prf(a)[:pwdHalfByte]) +
+			base64.RawStdEncoding.EncodeToString(prf(b)[:pwdHalfByte])
 	}
 	return Creds{
 		ClientID:    clientID,
@@ -147,6 +152,13 @@ type record struct {
 	clientID string
 	key      []byte
 	revoked  bool
+	// expiresAt is the client's credential expiry as unix seconds; 0 means
+	// the record never expires (review M5).
+	expiresAt int64
+}
+
+func (r record) expired(now time.Time) bool {
+	return r.expiresAt > 0 && now.Unix() >= r.expiresAt
 }
 
 // entry is a resolved ufrag: everything the listener needs to build a
@@ -161,11 +173,13 @@ type entry struct {
 // mechanism: a ufrag is valid if some non-revoked client's key derives it for
 // window w or w-1.
 type Registry struct {
-	mu      sync.RWMutex
-	records map[string]record
-	byUfrag map[string]entry
-	built   int64 // window the map was built for
-	clock   func() time.Time
+	mu         sync.RWMutex
+	records    map[string]record
+	byUfrag    map[string]entry
+	built      int64 // window the map was built for
+	nextExpiry int64 // earliest expiry among the records in byUfrag (0 = none)
+	clock      func() time.Time
+	hooks      []func(clientID string)
 }
 
 // NewRegistry returns an empty registry using the system clock.
@@ -185,57 +199,108 @@ func (r *Registry) SetClock(now func() time.Time) {
 	r.built = 0
 }
 
-// Set adds or replaces a client's credential key. Passing a nil key removes
-// the client, which is the revocation path.
-func (r *Registry) Set(clientID string, key []byte, revoked bool) {
+// AddChangeHook registers fn to be called (from the goroutine that changed
+// the registry, never under the registry lock) whenever a client is removed,
+// revoked, or has its key or expiry replaced. Listeners use it to close the
+// client's live sessions and drop its resume tokens immediately (review H4).
+func (r *Registry) AddChangeHook(fn func(clientID string)) {
+	if fn == nil {
+		return
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.hooks = append(r.hooks, fn)
+	r.mu.Unlock()
+}
+
+func (r *Registry) hooksLocked() []func(string) {
+	if len(r.hooks) == 0 {
+		return nil
+	}
+	out := make([]func(string), len(r.hooks))
+	copy(out, r.hooks)
+	return out
+}
+
+func runHooks(hooks []func(string), clientID string) {
+	for _, fn := range hooks {
+		fn(clientID)
+	}
+}
+
+// Set adds or replaces a client's credential key. Passing a nil key removes
+// the client, which is the revocation path. The record never expires; use
+// SetWithExpiry for a time-bounded credential.
+func (r *Registry) Set(clientID string, key []byte, revoked bool) {
+	r.SetWithExpiry(clientID, key, revoked, 0)
+}
+
+// SetWithExpiry is Set with an expiry (unix seconds; 0 = never). Once the
+// expiry has passed the client's ufrags no longer resolve and its key is
+// refused, exactly like a revoked client.
+func (r *Registry) SetWithExpiry(clientID string, key []byte, revoked bool, expiresAt int64) {
+	r.mu.Lock()
 	if key == nil {
 		delete(r.records, clientID)
 	} else {
 		cp := append([]byte(nil), key...)
-		r.records[clientID] = record{clientID: clientID, key: cp, revoked: revoked}
+		r.records[clientID] = record{clientID: clientID, key: cp, revoked: revoked, expiresAt: expiresAt}
 	}
 	r.built = 0
+	hooks := r.hooksLocked()
+	r.mu.Unlock()
+	runHooks(hooks, clientID)
 }
 
 // Revoke marks a client as revoked (keeps its key, so the ufrag stays
 // resolvable to "revoked" for logging, but Lookup refuses it).
 func (r *Registry) Revoke(clientID string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	rec, ok := r.records[clientID]
 	if !ok {
+		r.mu.Unlock()
 		return
 	}
 	rec.revoked = true
 	r.records[clientID] = rec
 	r.built = 0
+	hooks := r.hooksLocked()
+	r.mu.Unlock()
+	runHooks(hooks, clientID)
 }
 
 // Clients returns the sorted client ids currently registered.
 func (r *Registry) Clients() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	now := r.clock()
 	out := make([]string, 0, len(r.records))
-	for id := range r.records {
+	for id, rec := range r.records {
+		if rec.expired(now) {
+			continue
+		}
 		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// rebuildLocked recomputes the ufrag map for windows w and w-1 and every slot.
-func (r *Registry) rebuildLocked(w int64) {
-	if r.built == w && len(r.byUfrag) > 0 {
+// rebuildLocked recomputes the ufrag map for windows w-1, w and w+1 and every
+// slot. w+1 is included so a client whose clock runs slightly ahead of the
+// server's (up to one window) still resolves (review M2).
+func (r *Registry) rebuildLocked(w int64, now time.Time) {
+	if r.built == w && len(r.byUfrag) > 0 && (r.nextExpiry == 0 || now.Unix() < r.nextExpiry) {
 		return
 	}
-	m := make(map[string]entry, len(r.records)*2*CredentialSlots)
+	m := make(map[string]entry, len(r.records)*3*CredentialSlots)
+	var nextExpiry int64
 	for _, rec := range r.records {
-		if rec.revoked {
+		if rec.revoked || rec.expired(now) {
 			continue
 		}
-		for _, win := range []int64{w, w - 1} {
+		if rec.expiresAt > 0 && (nextExpiry == 0 || rec.expiresAt < nextExpiry) {
+			nextExpiry = rec.expiresAt
+		}
+		for _, win := range []int64{w - 1, w, w + 1} {
 			for slot := 0; slot < CredentialSlots; slot++ {
 				c := DeriveCredentialsSlot(rec.clientID, rec.key, win, slot)
 				m[c.ServerUfrag] = entry{creds: c, key: rec.key}
@@ -244,6 +309,7 @@ func (r *Registry) rebuildLocked(w int64) {
 	}
 	r.byUfrag = m
 	r.built = w
+	r.nextExpiry = nextExpiry
 }
 
 // Lookup resolves a server ufrag seen in a STUN request. ok is false for an
@@ -251,8 +317,8 @@ func (r *Registry) rebuildLocked(w int64) {
 func (r *Registry) Lookup(ufrag string) (entry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	w := WindowFor(r.clock())
-	r.rebuildLocked(w)
+	now := r.clock()
+	r.rebuildLocked(WindowFor(now), now)
 	e, ok := r.byUfrag[ufrag]
 	if !ok {
 		return entry{}, false
@@ -260,13 +326,13 @@ func (r *Registry) Lookup(ufrag string) (entry, bool) {
 	return e, true
 }
 
-// Key returns the credential key for a client id, if registered and not
-// revoked.
+// Key returns the credential key for a client id, if registered, not revoked
+// and not expired.
 func (r *Registry) Key(clientID string) ([]byte, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	rec, ok := r.records[clientID]
-	if !ok || rec.revoked {
+	if !ok || rec.revoked || rec.expired(r.clock()) {
 		return nil, false
 	}
 	return append([]byte(nil), rec.key...), true

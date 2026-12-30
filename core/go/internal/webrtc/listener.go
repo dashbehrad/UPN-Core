@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -62,8 +61,19 @@ type ListenerConfig struct {
 	// AllowSession is consulted for every new STUN session (per source IP in
 	// upnd: the existing auth limiter). Nil allows all.
 	AllowSession func(netip.AddrPort) bool
-	// MaxSessions caps concurrently live sessions (0 = no cap).
+	// MaxSessions caps concurrently live sessions across this listener (0 = no
+	// cap).
 	MaxSessions int
+	// Shared is the state shared by every listener of one server (resume
+	// tokens, per-client session index). Nil means this listener gets its own
+	// SharedState (single-listener setups and tests).
+	Shared *SharedState
+	// MaxSessionsPerClient caps how many live sessions one client id may hold
+	// across all listeners sharing Shared; when the cap is reached the client's
+	// oldest session is closed to make room for the new one. 0 means the
+	// default (4). It stops one valid credential from filling MaxSessions
+	// (review H3).
+	MaxSessionsPerClient int
 
 	// Hooks (all optional), called from the listener's goroutines.
 	OnAuth       func(*ServerSession)
@@ -71,28 +81,20 @@ type ListenerConfig struct {
 	OnTunMessage func(*ServerSession, []byte)
 }
 
-// tokenEntry is a resume token: the lease it protects, the client it belongs
-// to and the session currently holding it (nil while in the resume grace).
-type tokenEntry struct {
-	clientID string
-	lease    [4]byte
-	owner    *ServerSession
-	timer    *time.Timer
-}
-
 // Listener is the server's single UDP socket plus the ufrag demux. It creates
 // a PeerConnection on the first STUN request that carries a valid derived
-// credential (see docs/WEBRTC_IMPLEMENTATION_PLAN.md §3.4).
+// credential and a valid MESSAGE-INTEGRITY (see
+// docs/WEBRTC_IMPLEMENTATION_PLAN.md §3.4).
 type Listener struct {
 	cfg      ListenerConfig
 	conn     *net.UDPConn
 	mux      atomic.Pointer[ice.UDPMuxDefault]
 	identity *Identity
+	shared   *SharedState
 
 	mu       sync.Mutex
 	sessions map[string]*ServerSession // by server ufrag
 	creating map[string]struct{}
-	tokens   map[[16]byte]*tokenEntry
 	rejects  map[string]uint64
 
 	unknown             atomic.Uint64
@@ -103,9 +105,8 @@ type Listener struct {
 	rateLimited         atomic.Uint64
 	maxSessionsRejected atomic.Uint64
 	createFailed        atomic.Uint64
-	resumeHits          atomic.Uint64
-	resumeMisses        atomic.Uint64
-	resumeExpired       atomic.Uint64
+	stunBadIntegrity    atomic.Uint64
+	perClientEvicted    atomic.Uint64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -146,16 +147,23 @@ func Listen(cfg ListenerConfig) (*Listener, error) {
 			return nil, err
 		}
 	}
+	shared := cfg.Shared
+	if shared == nil {
+		shared = NewSharedState(cfg.MaxSessionsPerClient)
+	}
 	l := &Listener{
 		cfg:      cfg,
 		conn:     conn,
 		identity: ident,
+		shared:   shared,
 		sessions: make(map[string]*ServerSession),
 		creating: make(map[string]struct{}),
-		tokens:   make(map[[16]byte]*tokenEntry),
 		rejects:  make(map[string]uint64),
 		closed:   make(chan struct{}),
 	}
+	// Revocation / removal / key rotation: close the client's live sessions
+	// and drop its resume tokens as soon as the registry changes (review H4).
+	cfg.Registry.AddChangeHook(l.revokeClient)
 	// NewUDPMuxDefault starts reading the socket immediately, so a packet can
 	// reach onUnhandledPacket before Listen returns. The pointer is stored
 	// atomically and every reader loads it; a packet that arrives before the
@@ -193,18 +201,20 @@ func (l *Listener) Counters() ListenerCounters {
 	}
 	l.mu.Unlock()
 	return ListenerCounters{
-		SessionsCreated: l.sessionsCreated.Load(),
-		SessionsClosed:  l.sessionsClosed.Load(),
-		AuthOK:          l.authOK.Load(),
-		AuthFailed:      rej["auth_failed"],
-		RejectedByCode:  rej,
-		UnknownUfrag:    l.unknown.Load(),
-		RateLimited:     l.rateLimited.Load(),
-		MaxSessions:     l.maxSessionsRejected.Load(),
-		CreateFailed:    l.createFailed.Load(),
-		ResumeHits:      l.resumeHits.Load(),
-		ResumeMisses:    l.resumeMisses.Load(),
-		ResumeExpired:   l.resumeExpired.Load(),
+		SessionsCreated:       l.sessionsCreated.Load(),
+		SessionsClosed:        l.sessionsClosed.Load(),
+		AuthOK:                l.authOK.Load(),
+		AuthFailed:            rej["auth_failed"],
+		RejectedByCode:        rej,
+		UnknownUfrag:          l.unknown.Load(),
+		RateLimited:           l.rateLimited.Load(),
+		MaxSessions:           l.maxSessionsRejected.Load(),
+		CreateFailed:          l.createFailed.Load(),
+		ResumeHits:            l.shared.resumeHits.Load(),
+		ResumeMisses:          l.shared.resumeMisses.Load(),
+		ResumeExpired:         l.shared.resumeExpired.Load(),
+		StunBadIntegrity:      l.stunBadIntegrity.Load(),
+		ClientSessionsEvicted: l.perClientEvicted.Load(),
 	}
 }
 
@@ -240,24 +250,52 @@ func (l *Listener) onUnhandledPacket(data []byte, from netip.AddrPort) {
 		l.unknown.Add(1)
 		return
 	}
-	if l.cfg.AllowSession != nil && !l.cfg.AllowSession(from) {
-		l.rateLimited.Add(1)
+	// A STUN request may only create a session if it proves knowledge of the
+	// derived server password (MESSAGE-INTEGRITY, short-term credential, RFC
+	// 5389 §10.1.2). Without this check anyone who saw or guessed a ufrag
+	// could make the server allocate PeerConnections; with it the ufrag alone
+	// is not enough (review M1). pion's ICE agent verifies the same integrity
+	// on every later binding request.
+	if err := msg.Check(stun.NewShortTermIntegrity(e.creds.ServerPwd)); err != nil {
+		l.stunBadIntegrity.Add(1)
+		l.countReject("stun_integrity")
 		return
 	}
 	l.mu.Lock()
 	_, exists := l.sessions[srvUfrag]
 	_, busy := l.creating[srvUfrag]
 	if exists || busy {
+		// A retransmission of a request that already created (or is creating)
+		// the session. It is not a new session, so it must not consume the
+		// per-address budget (review M1).
 		l.mu.Unlock()
 		return
 	}
-	if l.cfg.MaxSessions > 0 && len(l.sessions)+len(l.creating) >= l.cfg.MaxSessions {
+	// Per-client cap: one credential cannot fill the whole MaxSessions budget;
+	// the client's oldest session is evicted to make room (review H3).
+	evict := l.shared.oldestForEviction(e.creds.ClientID)
+	evictedHere := 0
+	if evict != nil && evict.listener == l {
+		evictedHere = 1
+	}
+	if l.cfg.MaxSessions > 0 && len(l.sessions)+len(l.creating)-evictedHere >= l.cfg.MaxSessions {
+		// Rejected: the existing sessions (including a would-be eviction
+		// candidate) stay untouched.
 		l.mu.Unlock()
 		l.maxSessionsRejected.Add(1)
 		return
 	}
+	if l.cfg.AllowSession != nil && !l.cfg.AllowSession(from) {
+		l.mu.Unlock()
+		l.rateLimited.Add(1)
+		return
+	}
 	l.creating[srvUfrag] = struct{}{}
 	l.mu.Unlock()
+	if evict != nil {
+		l.perClientEvicted.Add(1)
+		l.closeEvicted(evict)
+	}
 
 	l.wg.Add(1)
 	go func() {
@@ -272,6 +310,16 @@ func (l *Listener) onUnhandledPacket(data []byte, from netip.AddrPort) {
 			l.createFailed.Add(1)
 		}
 	}()
+}
+
+// closeEvicted closes a session that the per-client cap pushed out. The
+// session's lease is released immediately (no resume grace): the client is
+// asking for a new session, it does not need the old lease back.
+func (l *Listener) closeEvicted(s *ServerSession) {
+	if s == nil {
+		return
+	}
+	go s.closeNow()
 }
 
 // createSession builds the server PeerConnection for one validated ufrag.
@@ -300,15 +348,17 @@ func (l *Listener) createSession(e entry) error {
 		return fmt.Errorf("webrtc: server peer connection: %w", err)
 	}
 	s := &ServerSession{
-		id:       randomID(),
-		clientID: e.creds.ClientID,
-		ufrag:    e.creds.ServerUfrag,
-		creds:    e.creds,
-		key:      e.key,
-		pc:       pc,
-		listener: l,
-		created:  time.Now(),
-		echoHash: sha256.New(),
+		id:        randomID(),
+		clientID:  e.creds.ClientID,
+		ufrag:     e.creds.ServerUfrag,
+		creds:     e.creds,
+		key:       e.key,
+		pc:        pc,
+		listener:  l,
+		created:   time.Now(),
+		echoHash:  sha256.New(),
+		dnsSem:    make(chan struct{}, maxConcurrentDNS),
+		streamSem: make(chan struct{}, maxConcurrentStreams),
 	}
 	pc.OnDataChannel(s.onDataChannel)
 	// Disconnected counts as dead on the server as well as on the client
@@ -319,8 +369,8 @@ func (l *Listener) createSession(e entry) error {
 	// the same source address (same NAT mapping or a re-used port) reaches
 	// onUnhandledPacket and gets a new session instead of being dispatched to
 	// the dead one. Measured in M6: without this, a redial from the same
-	// address inside the 25-30 s window failed with "ctrl channel did not
-	// open in time".
+	// address inside the 25-30 s window failed with "ctrl channel did not open
+	// in time".
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) {
 		switch state {
 		case pion.PeerConnectionStateDisconnected, pion.PeerConnectionStateFailed, pion.PeerConnectionStateClosed:
@@ -358,6 +408,7 @@ func (l *Listener) createSession(e entry) error {
 	l.sessions[e.creds.ServerUfrag] = s
 	l.sessionsCreated.Add(1)
 	l.mu.Unlock()
+	l.shared.addSession(s)
 	return nil
 }
 
@@ -379,6 +430,24 @@ func (l *Listener) removeSession(s *ServerSession) {
 		l.sessionsClosed.Add(1)
 	}
 	l.mu.Unlock()
+	l.shared.removeSession(s)
+}
+
+// revokeClient is the registry change hook (review H4): when a client is
+// revoked, removed or has its key rotated, every live session of that client
+// on this listener is closed and its lease released, and every resume token of
+// the client is dropped.
+func (l *Listener) revokeClient(clientID string) {
+	var mine []*ServerSession
+	for _, s := range l.shared.sessionsOf(clientID) {
+		if s.listener == l {
+			mine = append(mine, s)
+		}
+	}
+	for _, s := range mine {
+		go s.closeRevoked()
+	}
+	l.shared.dropClientTokens(clientID, l)
 }
 
 func (l *Listener) resumeGrace() time.Duration {
@@ -389,92 +458,6 @@ func (l *Listener) resumeGrace() time.Duration {
 		return defaultResumeGrace
 	default:
 		return l.cfg.ResumeGrace
-	}
-}
-
-// registerToken records the lease behind a resume token for a live session.
-func (l *Listener) registerToken(tok [16]byte, s *ServerSession) {
-	l.mu.Lock()
-	l.tokens[tok] = &tokenEntry{clientID: s.clientID, lease: s.lease, owner: s}
-	l.mu.Unlock()
-}
-
-// claimToken moves the lease behind tok to s when the token is live or in its
-// grace period and belongs to the same client. A live previous session is
-// handed over (detached and closed) without releasing the lease.
-func (l *Listener) claimToken(tok [16]byte, s *ServerSession) ([16]byte, bool) {
-	l.mu.Lock()
-	e, ok := l.tokens[tok]
-	if !ok || e.clientID != s.clientID {
-		l.mu.Unlock()
-		// A token that cannot be honoured is a miss: the caller allocates a
-		// fresh lease instead of taking one over.
-		l.resumeMisses.Add(1)
-		log.Printf("upn webrtc: resume token miss for client %s (unknown, expired or another client's); allocating a new lease", s.clientID)
-		return [16]byte{}, false
-	}
-	// Rotate the token on every claim: the token that travelled on the old
-	// connection is spent, and the new session gets a fresh one for the same
-	// lease.
-	newTok := randomToken()
-	delete(l.tokens, tok)
-	l.tokens[newTok] = e
-	old := e.owner
-	e.owner = s
-	if e.timer != nil {
-		e.timer.Stop()
-		e.timer = nil
-	}
-	lease := e.lease
-	l.resumeHits.Add(1)
-	l.mu.Unlock()
-	s.lease = lease
-	s.hasLease = true
-	if old != nil && old != s {
-		old.handOver()
-	}
-	return newTok, true
-}
-
-// releaseTokenLater leaves the lease of a closing session reserved for the
-// resume grace, then releases it through the data plane.
-func (l *Listener) releaseTokenLater(tok [16]byte, s *ServerSession, grace time.Duration) {
-	l.mu.Lock()
-	e, ok := l.tokens[tok]
-	if !ok || e.owner != s {
-		l.mu.Unlock()
-		return
-	}
-	e.owner = nil
-	if grace <= 0 {
-		delete(l.tokens, tok)
-		lease := e.lease
-		l.mu.Unlock()
-		l.releaseLease(lease)
-		return
-	}
-	e.timer = time.AfterFunc(grace, func() { l.expireToken(tok) })
-	l.mu.Unlock()
-}
-
-func (l *Listener) expireToken(tok [16]byte) {
-	l.mu.Lock()
-	e, ok := l.tokens[tok]
-	if !ok || e.owner != nil {
-		l.mu.Unlock()
-		return
-	}
-	delete(l.tokens, tok)
-	lease := e.lease
-	l.mu.Unlock()
-	l.resumeExpired.Add(1)
-	log.Printf("upn webrtc: resume grace expired for client %s lease %s; releasing it", e.clientID, FormatIPv4(lease))
-	l.releaseLease(lease)
-}
-
-func (l *Listener) releaseLease(lease [4]byte) {
-	if dp := l.cfg.DataPlane; dp != nil {
-		dp.Release(lease)
 	}
 }
 
@@ -492,15 +475,9 @@ func (l *Listener) Close() error {
 		for _, s := range list {
 			s.Close()
 		}
-		l.mu.Lock()
-		for tok, e := range l.tokens {
-			if e.timer != nil {
-				e.timer.Stop()
-			}
-			delete(l.tokens, tok)
-			l.releaseLease(e.lease)
-		}
-		l.mu.Unlock()
+		// Every resume token this listener still holds (live or in grace)
+		// releases its lease now.
+		l.shared.dropClientTokens("", l)
 		if mux := l.mux.Load(); mux != nil {
 			_ = mux.Close()
 		}

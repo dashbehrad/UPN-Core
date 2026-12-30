@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,15 @@ func (d *rawDataPlane) InjectClientPacket(ip [4]byte, pkt []byte) {
 	if s, err := d.get(); err == nil {
 		s.InjectClientPacket(ip, pkt)
 	}
+}
+
+// Gateway implements the optional webrtc gatewayProvider interface: the
+// tunnel gateway advertised to clients in AUTH_OK.
+func (d *rawDataPlane) Gateway() string {
+	if s, err := d.get(); err == nil {
+		return s.Gateway()
+	}
+	return ""
 }
 
 func (d *rawDataPlane) Info() (int, string) {
@@ -101,9 +111,12 @@ func (w *webrtcRegistrySync) apply(reg *webrtc.Registry, recs []clientRecord) in
 			state += "|active"
 			active++
 		}
+		// Review M5: the expiry is part of the applied state, so extending or
+		// shortening it in clients.json is picked up like a key change.
+		state += "|" + strconv.FormatInt(rec.ExpiresAt, 10)
 		next[rec.ClientID] = state
 		if w.applied[rec.ClientID] != state {
-			reg.Set(rec.ClientID, key, rec.Revoked)
+			reg.SetWithExpiry(rec.ClientID, key, rec.Revoked, rec.ExpiresAt)
 		}
 	}
 	for id := range w.applied {
@@ -181,6 +194,10 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 			ports = append(ports, p)
 		}
 	}
+	// M6: one SharedState for the whole server process, shared by every
+	// listener port, so a session that reconnects to another port resumes the
+	// same lease and the per-client session cap is server-wide.
+	shared := webrtc.NewSharedState(0)
 	var ls []*webrtc.Listener
 	for _, port := range ports {
 		lcfg := webrtc.ListenerConfig{
@@ -192,6 +209,7 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 			Streams:     streams,
 			Resolver:    resolver,
 			ResumeGrace: 30 * time.Second,
+			Shared:      shared,
 			AllowSession: func(r netip.AddrPort) bool {
 				return limiter.allow(r.Addr().String())
 			},

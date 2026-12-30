@@ -269,6 +269,20 @@ func (r *stateRecorder) snapshot() ([]ConnectionState, []string) {
 	return append([]ConnectionState(nil), r.states...), append([]string(nil), r.stages...)
 }
 
+// waitSaw polls the recorder for up to d: events are delivered through a
+// buffered channel, so under -race the recorder goroutine can lag behind the
+// state change that waitStateWithin already observed.
+func (r *stateRecorder) waitSaw(state ConnectionState, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if r.saw(state) {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return r.saw(state)
+}
+
 func (r *stateRecorder) saw(state ConnectionState) bool {
 	states, _ := r.snapshot()
 	for _, s := range states {
@@ -658,7 +672,7 @@ func TestWebRTCReconnectAfterServerSessionKilled(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !rec.saw(StateReconnecting) {
+	if !rec.waitSaw(StateReconnecting, 2*time.Second) {
 		states, _ := rec.snapshot()
 		t.Fatalf("never saw Reconnecting: %v", states)
 	}
@@ -737,7 +751,7 @@ func TestWebRTCProbeFailureNeverOperational(t *testing.T) {
 		states, _ := rec.snapshot()
 		t.Fatalf("operational state reached without a probe answer: %v", states)
 	}
-	if !rec.saw(StateAuthenticated) {
+	if !rec.waitSaw(StateAuthenticated, 2*time.Second) {
 		// The session did authenticate (AUTH_OK), so the failure is the probe,
 		// not the handshake.
 		states, _ := rec.snapshot()
@@ -819,8 +833,9 @@ func TestWebRTCTransportRejectsV1Profile(t *testing.T) {
 			t.Fatalf("last_error = %q, want a reissue hint containing %q", st.LastError, want)
 		}
 	}
-	if st.Stage != StageEndpointUnreachable {
-		t.Fatalf("stage = %q", st.Stage)
+	// Review M5: a refused profile is reported as profile_invalid.
+	if st.Stage != StageProfileInvalid {
+		t.Fatalf("stage = %q, want %q", st.Stage, StageProfileInvalid)
 	}
 	if st.LocalProxyAddr != "" {
 		t.Fatalf("proxy exposed for a v1 profile: %s", st.LocalProxyAddr)
@@ -893,5 +908,62 @@ func TestWebRTCSetTransportAndStatsShape(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"transport":"webrtc"`) {
 		t.Fatalf("stats missing transport=webrtc: %s", raw)
+	}
+}
+
+// M5: a profile that was valid when imported but has expired since is refused
+// at Connect with the profile_invalid stage, before any socket is opened.
+func TestConnectRejectsExpiredProfile(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	l := startWebRTCListener(t, nil)
+	ep := l.Endpoint()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	payload := config.V2ProfilePayload{
+		ProtocolVersion: config.ProtocolVersionV2,
+		ProfileID:       "v2-expiring",
+		ProfileName:     "WebRTC expiring",
+		IssuedAt:        now.Add(-time.Hour).Unix(),
+		ExpiresAt:       now.Add(time.Second).Unix(),
+		ServerEndpoints: []config.WebRTCEndpoint{{
+			Transport:       config.V2TransportDirect,
+			Address:         ep.Addr,
+			Port:            ep.Port,
+			DTLSFingerprint: ep.Fingerprint,
+		}},
+		ClientCredentials: config.V2ClientCredentials{ClientID: "alice", AuthToken: ctrlV2Token},
+		MTU:               1100,
+		RoutingPolicy:     config.RoutingPolicy{FullTunnel: true},
+		DNSDefaults:       config.DNSDefaults{Mode: "auto"},
+		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.0/24"},
+	}
+	if err := config.SignV2Profile(&payload, priv); err != nil {
+		t.Fatalf("sign v2 profile: %v", err)
+	}
+	p, err := config.ProfileFromV2(payload)
+	if err != nil {
+		t.Fatalf("ProfileFromV2: %v", err)
+	}
+	c := NewController()
+	if _, err := c.Profiles().Import(*p); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if err := c.Connect(""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	st := waitStateWithin(t, c, StateError, 5*time.Second)
+	if st.Stage != StageProfileInvalid {
+		t.Fatalf("stage = %q, want %q (last_error=%q)", st.Stage, StageProfileInvalid, st.LastError)
+	}
+	if !strings.Contains(st.LastError, "expired") {
+		t.Fatalf("last_error = %q, want it to mention expiry", st.LastError)
+	}
+	if st.LocalProxyAddr != "" {
+		t.Fatalf("proxy exposed for an expired profile: %s", st.LocalProxyAddr)
 	}
 }

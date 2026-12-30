@@ -670,10 +670,11 @@ func TestAuthFailuresRejectedAndCounted(t *testing.T) {
 	})
 
 	cases := []struct {
-		name     string
-		clientID string
-		tweak    func(*DialConfig)
-		wantCode string
+		name           string
+		clientID       string
+		tweak          func(*DialConfig)
+		wantCode       string
+		closedOnRevoke bool
 	}{
 		{
 			name:     "wrong_mac",
@@ -720,14 +721,16 @@ func TestAuthFailuresRejectedAndCounted(t *testing.T) {
 		},
 		{
 			// Revoked after the session was created (between the STUN that
-			// created it and the AUTH that would authenticate it): the
-			// registry check in handleAuth rejects it.
+			// created it and the AUTH that would authenticate it): H4 makes
+			// the registry hook close the live session immediately, so the
+			// PeerConnection is torn down before (or while) AUTH arrives.
 			name:     "revoked_after_session_created",
 			clientID: "bob",
 			tweak: func(c *DialConfig) {
 				c.authMutate = func(r *AuthRequest) { reg.Revoke("bob") }
 			},
-			wantCode: "revoked",
+			wantCode:       "revoked",
+			closedOnRevoke: true,
 		},
 	}
 	want := map[string]uint64{}
@@ -738,10 +741,20 @@ func TestAuthFailuresRejectedAndCounted(t *testing.T) {
 				_ = sess.Close()
 				t.Fatalf("Dial succeeded, want %s rejection", tc.wantCode)
 			}
-			if !strings.Contains(err.Error(), tc.wantCode) {
-				t.Fatalf("Dial error = %v, want it to mention %s", err, tc.wantCode)
+			if tc.closedOnRevoke {
+				// Either the session was already closed by the revocation hook
+				// (the common case) or AUTH reached handleAuth first and was
+				// rejected there with "revoked". Both are rejections; only the
+				// second produces an auth_err to count.
+				if !strings.Contains(err.Error(), "revoked") && !strings.Contains(err.Error(), "closed") {
+					t.Fatalf("Dial error = %v, want revoked or closed", err)
+				}
+			} else {
+				if !strings.Contains(err.Error(), tc.wantCode) {
+					t.Fatalf("Dial error = %v, want it to mention %s", err, tc.wantCode)
+				}
+				want[tc.wantCode]++
 			}
-			want[tc.wantCode]++
 		})
 	}
 	// Every rejected session is closed shortly after its auth_err.
@@ -760,6 +773,11 @@ func TestAuthFailuresRejectedAndCounted(t *testing.T) {
 		if c.RejectedByCode[code] != n {
 			t.Fatalf("RejectedByCode[%s] = %d, want %d (all: %v)", code, c.RejectedByCode[code], n, c.RejectedByCode)
 		}
+	}
+	// The revocation case is racy by design (the hook closes the session,
+	// possibly before AUTH is read), so it is counted at most once.
+	if n := c.RejectedByCode["revoked"]; n > 1 {
+		t.Fatalf("RejectedByCode[revoked] = %d, want <= 1", n)
 	}
 	// A client revoked before it connects never gets a session at all: its
 	// ufrag does not resolve, so the STUN is counted as unknown and no

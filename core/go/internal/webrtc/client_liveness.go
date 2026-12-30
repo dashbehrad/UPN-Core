@@ -87,6 +87,16 @@ func GatewayForVPNIP(vpnIP string) string {
 	return fmt.Sprintf("%d.%d.%d.1", ip[0], ip[1], ip[2])
 }
 
+// gateway returns the tunnel gateway advertised by the server in AUTH_OK,
+// falling back to the x.y.z.1 convention only when the server sends none
+// (review M8).
+func (s *Session) gateway() string {
+	if s.Auth.Gateway != "" {
+		return s.Auth.Gateway
+	}
+	return GatewayForVPNIP(s.Auth.VPNIP)
+}
+
 // Info returns the session identity.
 func (s *Session) Info() transportiface.SessionInfo {
 	return transportiface.SessionInfo{
@@ -95,7 +105,7 @@ func (s *Session) Info() transportiface.SessionInfo {
 		VPNIP:       s.Auth.VPNIP,
 		MTU:         s.Auth.MTU,
 		DNS:         s.Auth.DNS,
-		Gateway:     GatewayForVPNIP(s.Auth.VPNIP),
+		Gateway:     s.gateway(),
 		ResumeToken: s.Auth.SessionToken,
 		Slot:        s.slot,
 	}
@@ -190,7 +200,7 @@ func (s *Session) Probe(ctx context.Context) (transportiface.ProbeResult, error)
 	if src == nil {
 		return transportiface.ProbeResult{}, errors.New("webrtc: probe needs an IPv4 lease")
 	}
-	gw := net.ParseIP(GatewayForVPNIP(s.Auth.VPNIP)).To4()
+	gw := net.ParseIP(s.gateway()).To4()
 	if gw == nil {
 		return transportiface.ProbeResult{}, errors.New("webrtc: probe needs a gateway address")
 	}

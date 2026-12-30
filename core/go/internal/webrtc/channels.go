@@ -30,6 +30,12 @@ const (
 
 	relayIdleTimeout  = 15 * time.Minute
 	dnsResolveTimeout = 5 * time.Second
+
+	// Per-session concurrency caps (review H7): one client cannot make the
+	// server spawn unbounded DNS goroutines or stream relays. Excess requests
+	// are refused immediately instead of queued.
+	maxConcurrentDNS     = 64
+	maxConcurrentStreams = 256
 )
 
 // Stream errors mapped to the open reply's "code" field.
@@ -161,7 +167,17 @@ func (s *ServerSession) onDNSMessage(dc *pion.DataChannel, data []byte) {
 		s.sendDNSReply(dc, DNSReply{RCode: 1, Error: "bad_query"})
 		return
 	}
-	go s.serveDNS(dc, q)
+	select {
+	case s.dnsSem <- struct{}{}:
+	default:
+		s.counters.dnsFailures.Add(1)
+		s.sendDNSReply(dc, DNSReply{ID: q.ID, RCode: 2, Error: "overloaded"})
+		return
+	}
+	go func() {
+		defer func() { <-s.dnsSem }()
+		s.serveDNS(dc, q)
+	}()
 }
 
 func (s *ServerSession) serveDNS(dc *pion.DataChannel, q DNSQuery) {
@@ -222,7 +238,17 @@ func (s *ServerSession) onStreamChannel(dc *pion.DataChannel) {
 		case <-closedCh:
 		}
 	})
-	go s.serveStream(dc, msgs, closedCh)
+	select {
+	case s.streamSem <- struct{}{}:
+	default:
+		s.counters.streamsFailed.Add(1)
+		_ = dc.Close()
+		return
+	}
+	go func() {
+		defer func() { <-s.streamSem }()
+		s.serveStream(dc, msgs, closedCh)
+	}()
 }
 
 func (s *ServerSession) serveStream(dc *pion.DataChannel, msgs chan pion.DataChannelMessage, closedCh chan struct{}) {

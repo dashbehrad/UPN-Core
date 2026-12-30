@@ -86,6 +86,10 @@ type clientRecord struct {
 	// without it (written before M8 or by hand) cannot authenticate and are
 	// skipped.
 	CredentialKey string `json:"credential_key,omitempty"`
+	// ExpiresAt is the client's credential expiry (unix seconds, 0 = never).
+	// Review M5: once it passes, the client's ufrags stop resolving and its
+	// key is refused until the record is extended.
+	ExpiresAt int64 `json:"expires_at,omitempty"`
 }
 
 func loadClientRecords(clientsPath string) ([]clientRecord, error) {
@@ -286,6 +290,10 @@ func startServerListeners(cfgPath string) {
 		log.Printf("warning: invalid egress policy in %s: %v; enforcing public-only destinations", cfgPath, perr)
 		policy = netpolicy.StrictPolicy()
 	}
+	// M3: the exit node never proxies to itself, even when private targets
+	// are allowlisted: its own interface addresses and public endpoint are
+	// always denied.
+	policy = policy.WithDeniedAddrs(localEgressDeniedAddrs(cfg.PublicEndpoint))
 
 	subnet := strings.TrimSpace(cfg.IPv4Subnet)
 	if subnet == "" {
@@ -382,9 +390,15 @@ func main() {
 	tokenPath := flag.String("token-file", ipc.DefaultTokenPath(), "IPC authentication token file")
 	serverConfigPath := flag.String("server-config", "", "Optional path to UPN server.json for server listener mode")
 	importProfile := flag.String("import-profile", "", "Import a upn://v2 profile URI into the profile store and exit (upn://v1 profiles are rejected)")
-	profilePassword := flag.String("profile-password", os.Getenv("UPN_PROFILE_PASSWORD"), "Password for -import-profile (or UPN_PROFILE_PASSWORD)")
+	// L9: the password is never a flag default, so `-h` and process listings
+	// do not show UPN_PROFILE_PASSWORD. The environment is read after Parse.
+	profilePassword := flag.String("profile-password", "", "Password for -import-profile / -add-client (default: $UPN_PROFILE_PASSWORD)")
 	addClient := flag.String("add-client", "", "Server mode: add a client to clients.json and print its upn://v2 profile URI, then exit (requires -server-config and -profile-password)")
+	clientExpiresDays := flag.Int("client-expires-days", 0, "Server mode: with -add-client, expire the new client's credential and profile after N days (0 = never)")
 	flag.Parse()
+	if *profilePassword == "" {
+		*profilePassword = os.Getenv("UPN_PROFILE_PASSWORD")
+	}
 
 	setupLogging()
 	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
@@ -403,7 +417,7 @@ func main() {
 			log.Fatalf("add client: -server-config is required")
 		}
 		// The URI is the only output on stdout: callers capture it verbatim.
-		if err := enrollClient(*serverConfigPath, *addClient, *profilePassword, os.Stdout); err != nil {
+		if err := enrollClient(*serverConfigPath, *addClient, *profilePassword, *clientExpiresDays, os.Stdout); err != nil {
 			log.Fatalf("add client: %v", err)
 		}
 		return

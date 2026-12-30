@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -34,6 +35,14 @@ type DataPlane interface {
 	Info() (mtu int, dns string)
 }
 
+// gatewayProvider is an optional DataPlane extension: the tunnel gateway
+// address (the server's TUN address, which is also the probe target). A data
+// plane that does not implement it advertises the DNS address as gateway,
+// which is the same address on the production server.
+type gatewayProvider interface {
+	Gateway() string
+}
+
 // authOKMessage is the ctrl-channel answer to a verified AUTH.
 type authOKMessage struct {
 	Type         string `json:"type"`
@@ -41,6 +50,7 @@ type authOKMessage struct {
 	VPNIP        string `json:"vpn_ip"`
 	MTU          int    `json:"mtu"`
 	DNS          string `json:"dns"`
+	Gateway      string `json:"gateway,omitempty"`
 	SessionToken string `json:"session_token,omitempty"`
 }
 
@@ -72,19 +82,37 @@ type ServerSession struct {
 	echoHash  hash.Hash
 	detach    func()
 
+	// authMu serialises everything that decides the session's auth and lease
+	// state: handleAuth (AUTH claim, lease assignment, authed), Close, handOver
+	// and the revocation close. Without it Close could read hasLease/hasToken
+	// while handleAuth is still writing them and miss releasing the lease
+	// (review H1), and two AUTH messages could both attach a lease (review H2).
+	authMu      sync.Mutex
+	authClaimed bool
+	closedFlag  bool
+
 	authed    atomic.Bool
 	authTimer *time.Timer
 	closed    atomic.Bool
 	created   time.Time
 
-	// Lease state, written once in handleAuth before authed is set.
+	// Lease state, written under authMu in attachLease before authed is set.
 	lease    [4]byte
 	hasLease bool
 	token    [16]byte
 	hasToken bool
 
+	// Per-session caps (review H7): concurrent DNS resolutions and concurrent
+	// s-N streams. Buffered channels used as semaphores.
+	dnsSem    chan struct{}
+	streamSem chan struct{}
+
 	counters Counters
 }
+
+// errSessionClosed is returned by attachLease when the session was closed
+// while it was being attached.
+var errSessionClosed = errors.New("webrtc: session closed")
 
 // ID returns the session id.
 func (s *ServerSession) ID() string { return s.id }
@@ -100,6 +128,8 @@ func (s *ServerSession) Authed() bool { return s.authed.Load() }
 
 // Lease returns the client address assigned to the session, once AUTH passed.
 func (s *ServerSession) Lease() ([4]byte, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	if !s.authed.Load() {
 		return [4]byte{}, false
 	}
@@ -108,6 +138,8 @@ func (s *ServerSession) Lease() ([4]byte, bool) {
 
 // SessionToken returns the resume token handed to the client in AUTH_OK.
 func (s *ServerSession) SessionToken() ([16]byte, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	if !s.authed.Load() {
 		return [16]byte{}, false
 	}
@@ -175,22 +207,48 @@ func (s *ServerSession) SendCtrl(v any) error {
 	return dc.SendText(string(b))
 }
 
+// claimCtrl makes dc the session's control channel unless one is already
+// bound; the first channel wins so a later duplicate cannot take over (H2).
+func (s *ServerSession) claimCtrl(dc *pion.DataChannel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctrl != nil {
+		return false
+	}
+	s.ctrl = dc
+	return true
+}
+
+// claimTun is claimCtrl for the tun channel, recording its reliability.
+func (s *ServerSession) claimTun(dc *pion.DataChannel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tun != nil {
+		return false
+	}
+	s.tun = dc
+	s.tunOrder = dc.Ordered()
+	s.tunMaxRet = dc.MaxRetransmits()
+	return true
+}
+
 func (s *ServerSession) onDataChannel(dc *pion.DataChannel) {
 	label := dc.Label()
 	switch {
 	case label == "ctrl":
-		s.mu.Lock()
-		s.ctrl = dc
-		s.mu.Unlock()
+		// Exactly one ctrl channel: the first one is the control channel, any
+		// later one is closed. Otherwise a second channel could replace the
+		// authenticated one (or race it) after AUTH (review H2).
+		if !s.claimCtrl(dc) {
+			_ = dc.Close()
+			return
+		}
 		dc.OnMessage(s.onCtrlMessage)
 	case label == "tun":
-		ordered := dc.Ordered()
-		maxRet := dc.MaxRetransmits()
-		s.mu.Lock()
-		s.tun = dc
-		s.tunOrder = ordered
-		s.tunMaxRet = maxRet
-		s.mu.Unlock()
+		if !s.claimTun(dc) {
+			_ = dc.Close()
+			return
+		}
 		dc.OnMessage(func(m pion.DataChannelMessage) {
 			s.onTunMessage(m.Data)
 		})
@@ -237,8 +295,13 @@ func (s *ServerSession) onCtrlMessage(m pion.DataChannelMessage) {
 
 // onCtrlBinary implements a byte-counting echo for the soak test:
 // [0x02][payload...] -> [0x03][uint64 total bytes][32-byte sha256 of all payload].
+// Only an authenticated session is echoed (review L1).
 func (s *ServerSession) onCtrlBinary(data []byte) {
 	if len(data) < 1 || data[0] != ctrlBinaryEchoReq {
+		return
+	}
+	if !s.authed.Load() {
+		s.counters.rxUnauthed.Add(1)
 		return
 	}
 	s.mu.Lock()
@@ -246,14 +309,12 @@ func (s *ServerSession) onCtrlBinary(data []byte) {
 	_, _ = s.echoHash.Write(data[1:])
 	total := s.echoBytes
 	sum := s.echoHash.Sum(nil)
+	ctrl := s.ctrl
 	s.mu.Unlock()
 	ack := make([]byte, 1+8+32)
 	ack[0] = ctrlBinaryEchoAck
 	binary.BigEndian.PutUint64(ack[1:9], total)
 	copy(ack[9:], sum)
-	s.mu.Lock()
-	ctrl := s.ctrl
-	s.mu.Unlock()
 	if ctrl != nil {
 		_ = ctrl.Send(ack)
 	}
@@ -265,16 +326,35 @@ func (s *ServerSession) handleAuth(data []byte) {
 		s.reject("bad_auth", "malformed auth message")
 		return
 	}
-	if s.authed.Load() {
+	// Claim the single AUTH attempt of this session: once claimed, no other
+	// AUTH can pass, and Close can no longer miss the lease this one assigns.
+	s.authMu.Lock()
+	if s.closedFlag {
+		s.authMu.Unlock()
+		return
+	}
+	if s.authClaimed {
+		s.authMu.Unlock()
 		s.reject("bad_auth", "duplicate auth")
 		return
 	}
+	s.authClaimed = true
+	s.authMu.Unlock()
+
 	if req.ClientID != s.clientID {
 		s.reject("client_mismatch", "auth client does not match ufrag")
 		return
 	}
-	if s.listener.cfg.Registry.Revoked(req.ClientID) {
-		s.reject("revoked", "client is revoked")
+	// The registry is the authority on whether the client is still allowed:
+	// revoked, removed or expired clients are refused, and a client whose key
+	// was rotated must not keep authenticating with the old one (review H4).
+	key, ok := s.listener.cfg.Registry.Key(req.ClientID)
+	if !ok {
+		s.reject("revoked", "client is unknown, revoked or expired")
+		return
+	}
+	if !bytes.Equal(key, s.key) {
+		s.reject("revoked", "client credentials have changed")
 		return
 	}
 	var remoteCert []byte
@@ -294,14 +374,24 @@ func (s *ServerSession) handleAuth(data []byte) {
 	// AUTH is verified: this is the first and only point where the session
 	// gets a lease and is attached to the data plane.
 	if err := s.attachLease(req.ResumeToken); err != nil {
+		if errors.Is(err, errSessionClosed) {
+			return
+		}
 		s.reject("pool_exhausted", err.Error())
 		return
 	}
+	s.authMu.Lock()
+	if s.closedFlag {
+		s.authMu.Unlock()
+		return
+	}
 	s.authed.Store(true)
+	s.authMu.Unlock()
 	s.stopAuthTimer()
 	s.listener.authOK.Add(1)
 
 	mtu, dns := s.listener.cfg.MTU, "10.88.0.1"
+	gateway := dns
 	if dp := s.listener.cfg.DataPlane; dp != nil {
 		m, d := dp.Info()
 		if m > 0 {
@@ -309,15 +399,25 @@ func (s *ServerSession) handleAuth(data []byte) {
 		}
 		if d != "" {
 			dns = d
+			gateway = d
+		}
+		if gp, ok := dp.(gatewayProvider); ok {
+			if g := gp.Gateway(); g != "" {
+				gateway = g
+			}
 		}
 	}
+	s.authMu.Lock()
+	lease, token := s.lease, s.token
+	s.authMu.Unlock()
 	_ = s.SendCtrl(authOKMessage{
 		Type:         "auth_ok",
 		SessionID:    s.id,
-		VPNIP:        FormatIPv4(s.lease),
+		VPNIP:        FormatIPv4(lease),
 		MTU:          mtu,
 		DNS:          dns,
-		SessionToken: hex.EncodeToString(s.token[:]),
+		Gateway:      gateway,
+		SessionToken: hex.EncodeToString(token[:]),
 	})
 	if s.listener.cfg.OnAuth != nil {
 		s.listener.cfg.OnAuth(s)
@@ -327,20 +427,37 @@ func (s *ServerSession) handleAuth(data []byte) {
 // attachLease gives the session its client address and attaches it to the
 // data plane. A resume token from a live (or recently closed) session of the
 // same client wins over a fresh allocation; the previous session is detached
-// and closed without releasing the address.
+// and closed without releasing the address. The lease and token are recorded
+// under authMu, so Close either sees them (and releases the lease) or wins
+// first and attachLease rolls back (review H1).
 func (s *ServerSession) attachLease(resumeToken string) error {
 	l := s.listener
 	dp := l.cfg.DataPlane
 	if dp == nil {
 		// No data plane (spike tests): advertise a fixed address.
+		s.authMu.Lock()
 		s.lease = [4]byte{10, 88, 0, 2}
 		s.hasLease = true
+		s.authMu.Unlock()
 		return nil
 	}
 	if tok, ok := parseSessionToken(resumeToken); ok {
-		if newTok, claimed := l.claimToken(tok, s); claimed {
-			s.token = newTok
-			s.hasToken = true
+		if newTok, lease, old, claimed := l.shared.claimToken(tok, s.clientID, s, dp); claimed {
+			s.authMu.Lock()
+			if s.closedFlag {
+				s.authMu.Unlock()
+				l.shared.dropToken(newTok, s)
+				if old != nil && old != s {
+					old.handOver()
+				}
+				return errSessionClosed
+			}
+			s.lease, s.hasLease = lease, true
+			s.token, s.hasToken = newTok, true
+			s.authMu.Unlock()
+			if old != nil && old != s {
+				old.handOver()
+			}
 			s.attachDataPlane()
 			s.counters.resumeHits.Add(1)
 			return nil
@@ -350,12 +467,17 @@ func (s *ServerSession) attachLease(resumeToken string) error {
 	if err != nil {
 		return err
 	}
-	s.lease = lease
-	s.hasLease = true
 	tok := randomToken()
-	s.token = tok
-	s.hasToken = true
-	l.registerToken(tok, s)
+	l.shared.registerToken(tok, s, lease, dp)
+	s.authMu.Lock()
+	if s.closedFlag {
+		s.authMu.Unlock()
+		l.shared.dropToken(tok, s)
+		return errSessionClosed
+	}
+	s.lease, s.hasLease = lease, true
+	s.token, s.hasToken = tok, true
+	s.authMu.Unlock()
 	s.attachDataPlane()
 	return nil
 }
@@ -393,25 +515,60 @@ func (s *ServerSession) reject(code, msg string) {
 	}()
 }
 
+// claimClose marks the session closed and returns the lease it held. Only the
+// first caller gets ok=true.
+func (s *ServerSession) claimClose() (tok [16]byte, hasToken bool, lease [4]byte, hasLease bool, ok bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.closedFlag {
+		return tok, false, lease, false, false
+	}
+	s.closedFlag = true
+	s.closed.Store(true)
+	return s.token, s.hasToken, s.lease, s.hasLease, true
+}
+
 // Close closes the PeerConnection, detaches from the data plane and leaves
 // the lease reserved for the resume grace period (releaseTokenLater).
 func (s *ServerSession) Close() error {
-	if s.closed.Swap(true) {
+	tok, hasToken, _, hasLease, ok := s.claimClose()
+	if !ok {
 		return nil
 	}
 	s.stopAuthTimer()
 	s.listener.removeSession(s)
 	s.detachDataPlane()
-	if s.hasLease && s.hasToken && s.listener.cfg.DataPlane != nil {
-		s.listener.releaseTokenLater(s.token, s, s.listener.resumeGrace())
+	if hasLease && hasToken && s.listener.cfg.DataPlane != nil {
+		s.listener.shared.releaseTokenLater(tok, s, s.listener.resumeGrace())
 	}
 	return s.pc.Close()
 }
 
+// closeNow closes the session and releases its lease immediately, without a
+// resume grace (per-client eviction, review H3).
+func (s *ServerSession) closeNow() {
+	tok, hasToken, _, hasLease, ok := s.claimClose()
+	if !ok {
+		return
+	}
+	s.stopAuthTimer()
+	s.listener.removeSession(s)
+	s.detachDataPlane()
+	if hasLease && hasToken && s.listener.cfg.DataPlane != nil {
+		s.listener.shared.dropToken(tok, s)
+	}
+	_ = s.pc.Close()
+}
+
+// closeRevoked closes the session of a revoked (or removed) client and
+// releases its lease at once (review H4).
+func (s *ServerSession) closeRevoked() { s.closeNow() }
+
 // handOver closes the session because a resumed session claimed its lease:
-// the data-plane attachment is removed but the lease stays reserved.
+// the data-plane attachment is removed but the lease stays reserved and the
+// token already belongs to the new session.
 func (s *ServerSession) handOver() {
-	if s.closed.Swap(true) {
+	if _, _, _, _, ok := s.claimClose(); !ok {
 		return
 	}
 	s.stopAuthTimer()

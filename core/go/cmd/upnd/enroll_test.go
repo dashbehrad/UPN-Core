@@ -65,7 +65,7 @@ func TestEnrollClientEmitsVerifiableV2Profile(t *testing.T) {
 	cfgPath := writeEnrollFixture(t, enrollTestConfig(), existing)
 
 	var out1 bytes.Buffer
-	if err := enrollClient(cfgPath, "alice", "pw-one", &out1); err != nil {
+	if err := enrollClient(cfgPath, "alice", "pw-one", 0, &out1); err != nil {
 		t.Fatalf("enroll alice: %v", err)
 	}
 	uri1 := strings.TrimSpace(out1.String())
@@ -135,7 +135,7 @@ func TestEnrollClientEmitsVerifiableV2Profile(t *testing.T) {
 
 	// Second client gets the next free host and keeps the same server identity.
 	var out2 bytes.Buffer
-	if err := enrollClient(cfgPath, "bob", "pw-two", &out2); err != nil {
+	if err := enrollClient(cfgPath, "bob", "pw-two", 0, &out2); err != nil {
 		t.Fatalf("enroll bob: %v", err)
 	}
 	prof2, err := config.DecryptURI(strings.TrimSpace(out2.String()), "pw-two")
@@ -233,28 +233,28 @@ func TestEnrollClientErrors(t *testing.T) {
 	cfg["webrtc_port"] = nil
 	cfgPath := writeEnrollFixture(t, cfg, "")
 	var out bytes.Buffer
-	if err := enrollClient(cfgPath, "alice", "pw", &out); err == nil || !strings.Contains(err.Error(), "webrtc_port") {
+	if err := enrollClient(cfgPath, "alice", "pw", 0, &out); err == nil || !strings.Contains(err.Error(), "webrtc_port") {
 		t.Fatalf("want webrtc_port error, got %v", err)
 	}
 
 	cfgPath = writeEnrollFixture(t, enrollTestConfig(), "")
-	if err := enrollClient(cfgPath, "alice", "", &out); err == nil || !strings.Contains(err.Error(), "password") {
+	if err := enrollClient(cfgPath, "alice", "", 0, &out); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("want password error, got %v", err)
 	}
-	if err := enrollClient(cfgPath, "  ", "pw", &out); err == nil {
+	if err := enrollClient(cfgPath, "  ", "pw", 0, &out); err == nil {
 		t.Fatalf("want name error")
 	}
-	if err := enrollClient(cfgPath, "a\nb", "pw", &out); err == nil {
+	if err := enrollClient(cfgPath, "a\nb", "pw", 0, &out); err == nil {
 		t.Fatalf("want single-line name error")
 	}
-	if err := enrollClient(filepath.Join(t.TempDir(), "missing.json"), "alice", "pw", &out); err == nil {
+	if err := enrollClient(filepath.Join(t.TempDir(), "missing.json"), "alice", "pw", 0, &out); err == nil {
 		t.Fatalf("want missing config error")
 	}
 
 	cfg = enrollTestConfig()
 	cfg["public_endpoint"] = "fd88::1"
 	cfgPath = writeEnrollFixture(t, cfg, "")
-	if err := enrollClient(cfgPath, "alice", "pw", &out); err == nil || !strings.Contains(err.Error(), "IPv6") {
+	if err := enrollClient(cfgPath, "alice", "pw", 0, &out); err == nil || !strings.Contains(err.Error(), "IPv6") {
 		t.Fatalf("want IPv6 endpoint error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(cfgPath), "clients.json")); !os.IsNotExist(err) {
@@ -269,7 +269,7 @@ func TestEnrollClampsMTUAndFallsBackToGatewayDNS(t *testing.T) {
 	cfg["webrtc_alt_ports"] = []uint16{}
 	cfgPath := writeEnrollFixture(t, cfg, "")
 	var out bytes.Buffer
-	if err := enrollClient(cfgPath, "alice", "pw", &out); err != nil {
+	if err := enrollClient(cfgPath, "alice", "pw", 0, &out); err != nil {
 		t.Fatal(err)
 	}
 	prof, err := config.DecryptURI(strings.TrimSpace(out.String()), "pw")
@@ -338,5 +338,47 @@ func TestUUIDv4Shape(t *testing.T) {
 			t.Fatalf("duplicate uuid %q", id)
 		}
 		seen[id] = true
+	}
+}
+
+// M5: -client-expires-days puts expires_at on both the client record and the
+// signed profile, so the client and the server agree on when it stops working.
+func TestEnrollClientExpiryDays(t *testing.T) {
+	cfgPath := writeEnrollFixture(t, enrollTestConfig(), "[]")
+	var out bytes.Buffer
+	before := time.Now().Unix()
+	if err := enrollClient(cfgPath, "alice", "pw", 7, &out); err != nil {
+		t.Fatalf("enroll: %v", err)
+	}
+	after := time.Now().Unix()
+	prof, err := config.DecryptURI(strings.TrimSpace(out.String()), "pw")
+	if err != nil {
+		t.Fatalf("DecryptURI: %v", err)
+	}
+	const week = 7 * 24 * 60 * 60
+	if prof.ExpiresAt < before+week || prof.ExpiresAt > after+week {
+		t.Fatalf("profile expires_at = %d, want about now+7d (%d..%d)", prof.ExpiresAt, before+week, after+week)
+	}
+	recs, err := loadClientRecords(filepath.Join(filepath.Dir(cfgPath), "clients.json"))
+	if err != nil {
+		t.Fatalf("loadClientRecords: %v", err)
+	}
+	if len(recs) != 1 || recs[0].ExpiresAt != prof.ExpiresAt {
+		t.Fatalf("client records = %+v, want one record with expires_at %d", recs, prof.ExpiresAt)
+	}
+	if recs[0].CredentialKey == "" {
+		t.Fatal("client record has no credential_key")
+	}
+	// Without the flag the client never expires.
+	out.Reset()
+	if err := enrollClient(cfgPath, "bob", "pw", 0, &out); err != nil {
+		t.Fatalf("enroll bob: %v", err)
+	}
+	prof2, err := config.DecryptURI(strings.TrimSpace(out.String()), "pw")
+	if err != nil {
+		t.Fatalf("DecryptURI bob: %v", err)
+	}
+	if prof2.ExpiresAt != 0 {
+		t.Fatalf("bob expires_at = %d, want 0", prof2.ExpiresAt)
 	}
 }

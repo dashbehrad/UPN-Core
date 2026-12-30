@@ -25,6 +25,10 @@ type AuthOK struct {
 	VPNIP     string `json:"vpn_ip"`
 	MTU       int    `json:"mtu"`
 	DNS       string `json:"dns"`
+	// Gateway is the tunnel gateway address the server advertises. Clients
+	// probe it over the tun channel to prove the data plane; servers that do
+	// not send it fall back to the x.y.z.1 convention (review M8).
+	Gateway string `json:"gateway,omitempty"`
 	// SessionToken is the resume token: pass it as DialConfig.ResumeToken
 	// after a network change to get the same lease back.
 	SessionToken string `json:"session_token,omitempty"`
