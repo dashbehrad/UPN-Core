@@ -512,11 +512,39 @@ func (s *RawServer) handleClientPacket(c *rawClient, assigned [4]byte, pkt []byt
 		s.stats.dnsQueries.Add(1)
 		return s.writeTun(pkt)
 	}
+
+	// ICMP echo requests to the gateway are the client's in-tunnel data-plane
+	// probe (webrtc.Session.Probe): the packet goes to the TUN device and the
+	// kernel answers it from the gateway address. Like TCP DNS, the gateway is
+	// not a destination beyond the tunnel, so the egress policy (which denies
+	// private addresses unless allow_private_targets is set) does not apply.
+	// Every other destination and every other ICMP type stays under it.
+	if s.isGatewayICMPEcho(pkt, dst) {
+		return s.writeTun(pkt)
+	}
 	if !s.acceptsClientPacket(pkt, assigned) {
 		s.stats.rxPolicyDeny.Add(1)
 		return nil
 	}
 	return s.writeTun(pkt)
+}
+
+// isGatewayICMPEcho reports whether pkt is an ICMP echo request (type 8,
+// code 0) addressed to the tunnel gateway. That is the packet the client's
+// in-tunnel probe sends from its lease to the gateway; the server writes it to
+// the TUN device where the kernel's own stack answers it.
+func (s *RawServer) isGatewayICMPEcho(pkt []byte, dst [4]byte) bool {
+	if s.gatewayDNS == "" || dst != s.gateway {
+		return false
+	}
+	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != 1 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return false
+	}
+	return pkt[ihl] == 8 && pkt[ihl+1] == 0
 }
 
 // isGatewayTCPDNS reports whether pkt is TCP traffic to the gateway on port

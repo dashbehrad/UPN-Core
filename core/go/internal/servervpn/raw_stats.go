@@ -26,6 +26,10 @@ type Hardening struct {
 	// DNSInput is the tool that accepted TCP/53 to the gateway address on the
 	// tunnel interface ("iptables", "nft") or "" when none did (review M4).
 	DNSInput string `json:"dns_input,omitempty"`
+	// ICMPInput is the tool that accepted ICMP echo requests to the gateway
+	// address on the tunnel interface ("iptables", "nft") or "" when none did.
+	// The client's in-tunnel data-plane probe is such an echo request.
+	ICMPInput string `json:"icmp_input,omitempty"`
 }
 
 // RawCounters is a snapshot of the RawServer's per-hop counters. They answer

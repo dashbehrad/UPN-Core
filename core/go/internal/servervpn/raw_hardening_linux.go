@@ -257,6 +257,70 @@ func (s *RawServer) setupGatewayDNSInput(gateway string) string {
 	return ""
 }
 
+// icmpInputIptablesArgs returns the iptables INPUT rule that lets tunnel
+// clients ping the gateway address. The WebRTC in-tunnel probe is an ICMP
+// echo request from the client's lease to the tunnel gateway; a host firewall
+// with a default-deny INPUT policy would drop it before the kernel could
+// answer. Like the TCP DNS rule it is scoped to the tunnel interface, the
+// gateway address and one ICMP type, so nothing else is opened.
+func icmpInputIptablesArgs(verb, iface, gateway string) []string {
+	args := []string{"-t", "filter", verb}
+	if verb == "-I" {
+		args = append(args, "INPUT", "1")
+	} else {
+		args = append(args, "INPUT")
+	}
+	return append(args,
+		"-i", iface,
+		"-d", gateway+"/32",
+		"-p", "icmp", "--icmp-type", "echo-request",
+		"-j", "ACCEPT",
+	)
+}
+
+// nftICMPInputRules returns the nft command lines for the same accept rule.
+// It uses its own table (ip upn_icmp) because the DNS input rules flush the
+// input chain of table ip upn_dns on every start and would wipe a rule that
+// shared it.
+func nftICMPInputRules(iface, gateway string) [][]string {
+	return [][]string{
+		{"add", "table", "ip", "upn_icmp"},
+		{"add", "chain", "ip", "upn_icmp", "input", "{ type filter hook input priority filter ; }"},
+		{"flush", "chain", "ip", "upn_icmp", "input"},
+		{"add", "rule", "ip", "upn_icmp", "input", "iifname", strconv.Quote(iface), "ip", "daddr", gateway, "icmp", "type", "echo-request", "accept"},
+	}
+}
+
+// setupGatewayICMPInput installs the INPUT accept rule for ICMP echo requests
+// to the gateway and returns the tool that succeeded ("" when none did).
+func (s *RawServer) setupGatewayICMPInput(gateway string) string {
+	iface := s.cfg.Interface
+	if _, err := exec.LookPath("iptables"); err == nil {
+		if err := ensureRule("iptables", icmpInputIptablesArgs("-C", iface, gateway), icmpInputIptablesArgs("-I", iface, gateway)); err == nil {
+			return "iptables"
+		} else {
+			log.Printf("upn: note: iptables ICMP echo input rule unavailable (%v); trying nft", err)
+		}
+	}
+	if _, err := exec.LookPath("nft"); err == nil {
+		ok := true
+		for _, args := range nftICMPInputRules(iface, gateway) {
+			if _, err := runCmd("nft", args...); err != nil {
+				if args[0] == "add" && (args[1] == "table" || args[1] == "chain") {
+					continue
+				}
+				log.Printf("upn: warning: nft ICMP echo input rule failed: %v", err)
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return "nft"
+		}
+	}
+	return ""
+}
+
 // applyHardening runs the M6 hardening steps after the interface is up.
 func (s *RawServer) applyHardening() Hardening {
 	h := Hardening{}
@@ -268,8 +332,9 @@ func (s *RawServer) applyHardening() Hardening {
 	h.MSSClamp, h.MSSClampValue = s.setupMSSClamp()
 	if s.gatewayDNS != "" {
 		h.DNSInput = s.setupGatewayDNSInput(s.gatewayDNS)
+		h.ICMPInput = s.setupGatewayICMPInput(s.gatewayDNS)
 	}
-	log.Printf("upn: hardening on %s: ipv6_disabled=%v (%s), ipv6_guard=%q, mss_clamp=%q (%d), dns_input=%q", s.cfg.Interface, h.IPv6Disabled, h.IPv6DisabledNote, h.IPv6Guard, h.MSSClamp, h.MSSClampValue, h.DNSInput)
+	log.Printf("upn: hardening on %s: ipv6_disabled=%v (%s), ipv6_guard=%q, mss_clamp=%q (%d), dns_input=%q, icmp_input=%q", s.cfg.Interface, h.IPv6Disabled, h.IPv6DisabledNote, h.IPv6Guard, h.MSSClamp, h.MSSClampValue, h.DNSInput, h.ICMPInput)
 	return h
 }
 

@@ -19,7 +19,6 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/ipc"
-	"github.com/upn-network/upn/core/go/internal/netpolicy"
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
 )
@@ -306,15 +305,14 @@ func startServerListeners(cfgPath string) {
 		log.Printf("note: server_peer_id is empty; WebRTC sessions authenticate clients by their credential key")
 	}
 
-	policy, perr := netpolicy.New(cfg.AllowPrivateTargets, cfg.AllowedTargetCIDRs)
+	// The exit node never proxies to itself, even when private targets are
+	// allowlisted: its own interface addresses and public endpoint are always
+	// denied (M3). A wizard-written server.json has no allow_private_targets
+	// key, so the policy is strict (public destinations only).
+	policy, perr := serverEgressPolicy(cfg)
 	if perr != nil {
 		log.Printf("warning: invalid egress policy in %s: %v; enforcing public-only destinations", cfgPath, perr)
-		policy = netpolicy.StrictPolicy()
 	}
-	// M3: the exit node never proxies to itself, even when private targets
-	// are allowlisted: its own interface addresses and public endpoint are
-	// always denied.
-	policy = policy.WithDeniedAddrs(localEgressDeniedAddrs(cfg.PublicEndpoint))
 
 	subnet := strings.TrimSpace(cfg.IPv4Subnet)
 	if subnet == "" {

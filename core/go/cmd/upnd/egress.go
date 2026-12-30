@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+
+	"github.com/upn-network/upn/core/go/internal/netpolicy"
 )
 
 // localEgressDeniedAddrs returns the addresses that the server must never
@@ -54,4 +56,19 @@ func publicEndpointAddr(publicEndpoint string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true
+}
+
+// serverEgressPolicy builds the egress policy for a server.json. A config
+// written by the setup wizard has no allow_private_targets key, so
+// AllowPrivateTargets is false and only public destinations are permitted:
+// the tunnel gateway (10.88.0.1) and every other private address are denied.
+// The in-tunnel ICMP probe to the gateway is therefore handled in
+// servervpn.handleClientPacket before the policy check, like gateway DNS. An
+// invalid allowed_target_cidrs entry falls back to the strict policy.
+func serverEgressPolicy(cfg serverFileConfig) (netpolicy.Policy, error) {
+	policy, err := netpolicy.New(cfg.AllowPrivateTargets, cfg.AllowedTargetCIDRs)
+	if err != nil {
+		policy = netpolicy.StrictPolicy()
+	}
+	return policy.WithDeniedAddrs(localEgressDeniedAddrs(cfg.PublicEndpoint)), err
 }
