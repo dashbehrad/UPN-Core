@@ -3,6 +3,8 @@
 package servervpn
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,9 +80,9 @@ func TestNftIPv6GuardRules(t *testing.T) {
 	}
 }
 
-// A tunnel interface whose MTU is below 1280 has no IPv6 sysctl directory at
-// all (the kernel disabled IPv6 on it), which must count as "IPv6 disabled",
-// not as an error.
+// When IPv6 is disabled for the whole system (ipv6.disable=1) the kernel has
+// no per-interface IPv6 sysctl directory at all, which must count as "IPv6
+// disabled", not as an error.
 func TestDisableIPv6MissingInterface(t *testing.T) {
 	ok, note := disableIPv6("upn-nonexistent0")
 	if !ok {
@@ -140,5 +142,106 @@ func TestOversizePacketsDropped(t *testing.T) {
 	srv.InjectClientPacket(ip, okIn)
 	if c := srv.Counters(); c.RxOversize != 1 || c.TunWritten != 1 {
 		t.Fatalf("counters after MTU-sized client packet: %+v", c)
+	}
+}
+
+// At the default tunnel MTU of 1280 (the IPv6 minimum link MTU) the kernel does
+// have IPv6 state for the interface, so disableIPv6 must write disable_ipv6=1
+// rather than rely on the old "MTU below 1280 disables IPv6" behaviour.
+func TestDisableIPv6WritesSysctlAtMTU1280(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "disable_ipv6")
+	if err := os.WriteFile(path, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := ipv6ConfPath
+	ipv6ConfPath = func(iface string) string {
+		if iface != "upn-srv0" {
+			t.Fatalf("ipv6ConfPath(%q), want upn-srv0", iface)
+		}
+		return dir
+	}
+	t.Cleanup(func() { ipv6ConfPath = orig })
+
+	ok, note := disableIPv6("upn-srv0")
+	if !ok {
+		t.Fatalf("disableIPv6 = false (%s), want true", note)
+	}
+	if !strings.Contains(note, "disable_ipv6=1") || strings.Contains(note, "already set") {
+		t.Fatalf("note = %q, want a fresh disable_ipv6=1 write", note)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(raw)) != "1" {
+		t.Fatalf("disable_ipv6 = %q, want 1", strings.TrimSpace(string(raw)))
+	}
+
+	// A second call sees the value already written and reports it as such.
+	ok, note = disableIPv6("upn-srv0")
+	if !ok || !strings.Contains(note, "already set") {
+		t.Fatalf("second disableIPv6 = %v (%s), want true/already set", ok, note)
+	}
+}
+
+// The forward-chain MSS clamp is MTU-40: 1240 at the 1280 default, 1060 at the
+// 1100 floor, and never below 536.
+func TestMSSClampForMTU(t *testing.T) {
+	for mtu, want := range map[int]int{1280: 1240, 1100: 1060, 1150: 1110, 576: 536, 500: 536} {
+		if got := mssClampForMTU(mtu); got != want {
+			t.Fatalf("mssClampForMTU(%d) = %d, want %d", mtu, got, want)
+		}
+	}
+}
+
+// At the default MTU of 1280 a full-size 1280-byte packet is accepted in both
+// directions (client TUN -> server TUN and server TUN -> client), and only
+// packets above 1280 are dropped as oversize.
+func TestMTU1280FullSizePacketsAcceptedBothWays(t *testing.T) {
+	allowAll, err := netpolicy.New(true, nil)
+	if err != nil {
+		t.Fatalf("netpolicy.New: %v", err)
+	}
+	srv, ft := newTestRawServer(t, allowAll)
+	if srv.cfg.MTU != 1280 {
+		t.Fatalf("test server MTU = %d, want 1280", srv.cfg.MTU)
+	}
+	ip, err := srv.Reserve()
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	delivered := make(chan []byte, 4)
+	detach := srv.AttachClientKeepLease(ip, func(p []byte) { delivered <- append([]byte(nil), p...) })
+	defer detach()
+
+	// TUN -> client: exactly 1280 bytes is delivered, 1281 is dropped.
+	out := ipv4Packet([4]byte{1, 1, 1, 1}, ip)
+	out = append(out, make([]byte, 1280-len(out))...)
+	ft.deliver <- out
+	select {
+	case got := <-delivered:
+		if len(got) != 1280 {
+			t.Fatalf("delivered %d bytes, want 1280", len(got))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("1280-byte packet was not delivered to the client")
+	}
+	if c := srv.Counters(); c.TxOversize != 0 || c.TxDelivered != 1 {
+		t.Fatalf("counters after 1280-byte TUN packet: %+v", c)
+	}
+
+	// client -> TUN: exactly 1280 bytes is written, 1281 is rejected.
+	in := ipv4Packet(ip, [4]byte{8, 8, 8, 8})
+	in = append(in, make([]byte, 1280-len(in))...)
+	srv.InjectClientPacket(ip, in)
+	if c := srv.Counters(); c.RxOversize != 0 || c.TunWritten != 1 {
+		t.Fatalf("counters after 1280-byte client packet: %+v", c)
+	}
+	over := ipv4Packet(ip, [4]byte{8, 8, 8, 8})
+	over = append(over, make([]byte, 1281-len(over))...)
+	srv.InjectClientPacket(ip, over)
+	if c := srv.Counters(); c.RxOversize != 1 || c.TunWritten != 1 {
+		t.Fatalf("counters after 1281-byte client packet: %+v", c)
 	}
 }

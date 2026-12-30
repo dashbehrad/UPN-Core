@@ -200,7 +200,8 @@ func TestV2ValidationRejects(t *testing.T) {
 		{"port too big", func(p *V2ProfilePayload) { p.ServerEndpoints[0].Port = 70000 }},
 		{"bad fingerprint", func(p *V2ProfilePayload) { p.ServerEndpoints[0].DTLSFingerprint = "sha-256:zz:00" }},
 		{"wrong transport", func(p *V2ProfilePayload) { p.ServerEndpoints[0].Transport = "tcp" }},
-		{"mtu 1200", func(p *V2ProfilePayload) { p.MTU = 1200 }},
+		{"mtu 1281", func(p *V2ProfilePayload) { p.MTU = 1281 }},
+		{"mtu 1099", func(p *V2ProfilePayload) { p.MTU = 1099 }},
 		{"mtu 1000", func(p *V2ProfilePayload) { p.MTU = 1000 }},
 		{"expired", func(p *V2ProfilePayload) { p.ExpiresAt = time.Now().Add(-time.Minute).Unix() }},
 		{"wrong protocol_version", func(p *V2ProfilePayload) { p.ProtocolVersion = "1" }},
@@ -270,5 +271,31 @@ func TestV2SigningBytesStableAcrossReserialize(t *testing.T) {
 	}
 	if strings.Contains(string(b1), "signature") {
 		t.Fatalf("signing bytes contain the signature field: %s", b1)
+	}
+}
+
+// The v2 profile MTU range is 1100..1280 with 1280 as the default: both ends
+// are accepted, anything outside is rejected.
+func TestV2MTUBounds(t *testing.T) {
+	if V2MinMTU != 1100 || V2MaxMTU != 1280 || V2DefaultMTU != 1280 {
+		t.Fatalf("MTU bounds = %d..%d (default %d), want 1100..1280 (default 1280)", V2MinMTU, V2MaxMTU, V2DefaultMTU)
+	}
+	base, priv := testV2Payload(t)
+	for _, mtu := range []uint16{1100, 1150, 1280} {
+		p := base
+		p.MTU = mtu
+		if err := SignV2Profile(&p, priv); err != nil {
+			t.Fatalf("mtu %d: SignV2Profile: %v", mtu, err)
+		}
+		if _, err := ProfileFromV2(p); err != nil {
+			t.Fatalf("mtu %d: ProfileFromV2: %v", mtu, err)
+		}
+	}
+	for _, mtu := range []uint16{0, 1099, 1281, 1500} {
+		p := base
+		p.MTU = mtu
+		if err := SignV2Profile(&p, priv); !errors.Is(err, ErrInvalidProfile) {
+			t.Fatalf("mtu %d: err = %v, want ErrInvalidProfile", mtu, err)
+		}
 	}
 }

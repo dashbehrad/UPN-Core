@@ -13,14 +13,19 @@ import (
 	"strings"
 )
 
-// ipv6ConfPath is the per-interface IPv6 sysctl directory.
-func ipv6ConfPath(iface string) string {
+// ipv6ConfPath is the per-interface IPv6 sysctl directory. It is a variable so
+// tests can point disableIPv6 at a temporary directory.
+var ipv6ConfPath = func(iface string) string {
 	return filepath.Join("/proc/sys/net/ipv6/conf", iface)
 }
 
-// disableIPv6 turns IPv6 off for iface. The kernel removes the per-interface
-// sysctl directory when IPv6 is already disabled on the interface (an MTU
-// below 1280 does that), so a missing path counts as success.
+// disableIPv6 turns IPv6 off for iface by writing disable_ipv6=1. At the
+// default tunnel MTU of 1280 (the IPv6 minimum link MTU) the kernel always has
+// per-interface IPv6 state, so this write is what disables IPv6 on the
+// interface; the ip6tables/nft DROP rules in setupIPv6Guard are the second
+// layer. The kernel only removes the per-interface sysctl directory when IPv6
+// is disabled for the whole system (ipv6.disable=1), and a missing path counts
+// as success in that case.
 func disableIPv6(iface string) (bool, string) {
 	dir := ipv6ConfPath(iface)
 	path := filepath.Join(dir, "disable_ipv6")
@@ -28,7 +33,7 @@ func disableIPv6(iface string) (bool, string) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if _, derr := os.Stat(dir); errors.Is(derr, os.ErrNotExist) {
-				return true, "kernel has no IPv6 state for the interface (MTU below 1280 disables IPv6)"
+				return true, "kernel has no IPv6 state for the interface (IPv6 disabled system-wide)"
 			}
 			return false, fmt.Sprintf("%s: %v", path, err)
 		}
@@ -160,15 +165,23 @@ func (s *RawServer) setupIPv6Guard() string {
 	return ""
 }
 
+// mssClampForMTU returns the TCP MSS the clamp advertises into the tunnel for
+// a tunnel MTU: MTU-40 (IPv4 + TCP header), which is 1240 at the default MTU of
+// 1280 and 1060 at the 1100 floor, with a 536-byte minimum.
+func mssClampForMTU(mtu int) int {
+	mss := mtu - 40
+	if mss < 536 {
+		mss = 536
+	}
+	return mss
+}
+
 // setupMSSClamp installs the forward-chain TCP MSS clamp for packets entering
 // the tunnel, with iptables' TCPMSS target or, when that target is missing
 // (kernel built without CONFIG_NETFILTER_XT_TARGET_TCPMSS), with nft.
 func (s *RawServer) setupMSSClamp() (string, int) {
 	iface := s.cfg.Interface
-	mss := s.cfg.MTU - 40
-	if mss < 536 {
-		mss = 536
-	}
+	mss := mssClampForMTU(s.cfg.MTU)
 	if _, err := exec.LookPath("iptables"); err == nil {
 		if err := ensureRule("iptables", mssClampIptablesArgs("-C", iface), mssClampIptablesArgs("-I", iface)); err == nil {
 			return "iptables", mss
@@ -322,6 +335,9 @@ func (s *RawServer) setupGatewayICMPInput(gateway string) string {
 }
 
 // applyHardening runs the M6 hardening steps after the interface is up.
+// configure() already disabled IPv6 before the link came up; disableIPv6 here
+// re-reads the sysctl so the recorded Hardening reflects the real state (and
+// retries the write if the pre-up step failed).
 func (s *RawServer) applyHardening() Hardening {
 	h := Hardening{}
 	h.IPv6Disabled, h.IPv6DisabledNote = disableIPv6(s.cfg.Interface)

@@ -21,6 +21,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/ipc"
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/servervpn"
+	"github.com/upn-network/upn/core/go/internal/webrtc"
 )
 
 const CoreVersion = "1.0"
@@ -320,9 +321,13 @@ func startServerListeners(cfgPath string) {
 	}
 	upstreams := usableDNSResolvers(cfg.DNSResolvers)
 	vpnCfg := servervpn.Config{
-		Interface:    "upn-srv0",
-		Subnet:       subnet,
-		MTU:          int(cfg.MTU),
+		Interface: "upn-srv0",
+		Subnet:    subnet,
+		// The TUN MTU is the tunnel MTU of the issued upn://v2 profiles
+		// (clamped to 1100..1280, default 1280), so the kernel never hands
+		// the data plane a packet larger than a client's TUN accepts and
+		// the forward-chain MSS clamp (MTU-40) matches the profile.
+		MTU:          webrtc.ClampProfileMTU(int(cfg.MTU)),
 		Policy:       policy,
 		DNS:          serverDNSResolver(cfg.DNSResolvers),
 		DNSUpstreams: upstreams,

@@ -75,9 +75,13 @@ func (c *Controller) activateTUN(p config.CanonicalProfile, info transportiface.
 	}
 	cfg := tunnel.Config{
 		IPv4CIDR: lease,
-		// The client adapter is IPv4-only in this milestone (plan: MTU < 1280
-		// disables IPv6; no IPv6 address or route is configured on the TUN
-		// adapter).
+		// The client adapter is IPv4-only: no IPv6 address or route is
+		// configured on the TUN adapter, and IPv6 is blocked while the tunnel
+		// is connected (unreachable routes on Linux, a firewall rule and a
+		// disabled IPv6 binding on Windows, allowFamily(AF_INET) only on
+		// Android). The adapter MTU is 1280 (the IPv6 minimum link MTU), so
+		// the kernel would otherwise auto-configure IPv6 link-local state on
+		// it; Linux also writes disable_ipv6=1 on the adapter.
 		IPv6CIDR:     "",
 		MTU:          p.MTU,
 		Gateway:      gateway,

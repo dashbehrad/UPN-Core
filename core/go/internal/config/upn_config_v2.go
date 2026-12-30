@@ -30,9 +30,13 @@ const (
 	// V2TransportDirect is the only transport a v2 server endpoint may name.
 	V2TransportDirect = "webrtc-direct"
 
-	// V2MinMTU and V2MaxMTU bound the tunnel MTU of a v2 profile (§6).
+	// V2MinMTU and V2MaxMTU bound the tunnel MTU of a v2 profile (§6). 1280
+	// (the IPv6 minimum link MTU) is the default the server issues; 1100 stays
+	// the floor for servers and profiles configured before the default moved.
 	V2MinMTU = 1100
-	V2MaxMTU = 1150
+	V2MaxMTU = 1280
+	// V2DefaultMTU is the tunnel MTU used when a caller does not supply one.
+	V2DefaultMTU = 1280
 )
 
 var (

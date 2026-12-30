@@ -9,9 +9,10 @@ import "sync/atomic"
 // MTU already bounds what it sends and RawServer rejects non-IPv4 packets.
 type Hardening struct {
 	// IPv6Disabled is true when IPv6 is off for the tunnel interface: either
-	// disable_ipv6=1 was written, or the kernel has no IPv6 state for the
-	// interface at all (an interface whose MTU is below 1280 has IPv6 disabled
-	// by the kernel, which also removes its /proc/sys/net/ipv6/conf entry).
+	// disable_ipv6=1 was written (the normal case at the default MTU of 1280,
+	// where the kernel has IPv6 state for the interface), or the kernel has no
+	// IPv6 state for the interface at all (IPv6 disabled system-wide, which
+	// also removes its /proc/sys/net/ipv6/conf entry).
 	IPv6Disabled bool `json:"ipv6_disabled"`
 	// IPv6DisabledNote explains how IPv6 was disabled.
 	IPv6DisabledNote string `json:"ipv6_disabled_note,omitempty"`

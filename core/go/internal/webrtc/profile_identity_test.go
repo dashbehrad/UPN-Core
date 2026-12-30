@@ -94,7 +94,16 @@ func TestFingerprintV2AndMTUClamp(t *testing.T) {
 	if got := FingerprintV2("sha-256:AA:BB"); got != "sha-256:AA:BB" {
 		t.Fatalf("FingerprintV2 short = %q", got)
 	}
-	for in, want := range map[int]int{0: 1100, 500: 1100, 1100: 1100, 1125: 1125, 1150: 1150, 1380: 1150, 1500: 1150} {
+	if MinProfileMTU != 1100 || MaxProfileMTU != 1280 || DefaultProfileMTU != 1280 {
+		t.Fatalf("MTU bounds = %d..%d (default %d), want 1100..1280 (default 1280)", MinProfileMTU, MaxProfileMTU, DefaultProfileMTU)
+	}
+	// 1280 is the default for zero/unset; the 1100 floor stays for explicit
+	// small values and anything above 1280 is clamped down.
+	for in, want := range map[int]int{
+		0: 1280, -1: 1280, 1: 1100, 500: 1100, 1099: 1100,
+		1100: 1100, 1125: 1125, 1150: 1150, 1279: 1279,
+		1280: 1280, 1281: 1280, 1380: 1280, 1500: 1280, 9000: 1280,
+	} {
 		if got := ClampProfileMTU(in); got != want {
 			t.Fatalf("ClampProfileMTU(%d) = %d, want %d", in, got, want)
 		}

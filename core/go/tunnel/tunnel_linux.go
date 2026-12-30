@@ -179,6 +179,18 @@ var tunnelRouteHalves = []string{"0.0.0.0/1", "128.0.0.0/1"}
 // while the tunnel is up (H9).
 var ipv6BlockHalves = []string{"::/1", "8000::/1"}
 
+// disableIPv6OnLink writes disable_ipv6=1 for the tunnel adapter (best
+// effort). The adapter carries IPv4 only; without this the kernel would assign
+// an IPv6 link-local address to it at the default MTU of 1280 (the IPv6
+// minimum link MTU) and accept router advertisements on it.
+func disableIPv6OnLink(name string) {
+	p := "/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6"
+	if raw, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(raw)) == "1" {
+		return
+	}
+	_ = os.WriteFile(p, []byte("1\n"), 0o644)
+}
+
 // blockIPv6 black-holes IPv6 while the tunnel is connected: the tunnel
 // carries IPv4 only, and a dual-stack host would otherwise send IPv6 straight
 // out of the physical interface with the user's real address. Unreachable
@@ -431,6 +443,11 @@ func platformActivate(cfg Config) (Device, error) {
 		return nil, fmt.Errorf("%w: %s: %v", ErrInitFailed, step, err)
 	}
 
+	// The adapter carries IPv4 only. At the default MTU of 1280 (the IPv6
+	// minimum link MTU) the kernel would otherwise assign an IPv6 link-local
+	// address to the adapter when it comes up, so turn IPv6 off on it first.
+	// Best effort: kernels built without IPv6 have no such sysctl path.
+	disableIPv6OnLink(name)
 	if err := runIP("addr", "replace", fmt.Sprintf("%s/%d", ip.String(), d.prefix), "dev", name); err != nil {
 		return fail("address", err)
 	}

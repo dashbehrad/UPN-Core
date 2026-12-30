@@ -13,7 +13,7 @@ func newTestRawServer(t *testing.T, policy netpolicy.Policy) (*RawServer, *fakeT
 	t.Helper()
 	ft := newFakeTun()
 	srv := &RawServer{
-		cfg:      Config{MTU: 1380, DNS: "1.1.1.1"},
+		cfg:      Config{MTU: 1280, DNS: "1.1.1.1"},
 		policy:   policy,
 		tun:      ft,
 		poolFrom: 0x0a580002,

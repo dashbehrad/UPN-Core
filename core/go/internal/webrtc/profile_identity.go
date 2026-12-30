@@ -114,17 +114,25 @@ func FingerprintV2(fp string) string {
 }
 
 // MTU bounds of the WebRTC data plane (docs/WEBRTC_IMPLEMENTATION_PLAN.md §9.2).
-// The server clamps its SCTP MSS to MTU-40, so the server listener and the
-// upn://v2 profile it issues must agree on a value inside these bounds.
+// 1280 is the IPv6 minimum link MTU and the default tunnel MTU; the server
+// clamps its SCTP MSS to MTU-40 (1240 at 1280), so the server listener and the
+// upn://v2 profile it issues must agree on a value inside these bounds. The
+// 1100 floor stays for servers and profiles configured before the default
+// moved from 1100 to 1280.
 const (
-	MinProfileMTU = 1100
-	MaxProfileMTU = 1150
+	MinProfileMTU     = 1100
+	DefaultProfileMTU = 1280
+	MaxProfileMTU     = 1280
 )
 
 // ClampProfileMTU maps a configured MTU to the WebRTC data-plane range. A zero
-// or unset value becomes MinProfileMTU.
+// or unset value becomes DefaultProfileMTU (1280); values below the minimum are
+// raised to MinProfileMTU and values above the maximum lowered to MaxProfileMTU.
 func ClampProfileMTU(mtu int) int {
-	if mtu <= 0 || mtu < MinProfileMTU {
+	if mtu <= 0 {
+		return DefaultProfileMTU
+	}
+	if mtu < MinProfileMTU {
 		return MinProfileMTU
 	}
 	if mtu > MaxProfileMTU {

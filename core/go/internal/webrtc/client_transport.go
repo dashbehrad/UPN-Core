@@ -80,8 +80,8 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 		key = CredentialKey(cfg.AuthToken)
 	}
 	mtu := cfg.MTU
-	if mtu == 0 {
-		mtu = 1100
+	if mtu <= 0 {
+		mtu = DefaultProfileMTU
 	}
 	authTimeout := cfg.AuthTimeout
 	if authTimeout <= 0 {

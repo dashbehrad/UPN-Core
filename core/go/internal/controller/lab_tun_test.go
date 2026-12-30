@@ -122,8 +122,9 @@ func TestLabDaemonTUN(t *testing.T) {
 	}
 	adapter := tunSt.AdapterName
 	t.Logf("tun adapter %s: %+v", adapter, tunSt)
-	if tunSt.MTU != 1100 {
-		t.Fatalf("adapter mtu = %d, want 1100", tunSt.MTU)
+	// The profile carries the default tunnel MTU 1280; the adapter must use it.
+	if tunSt.MTU != 1280 {
+		t.Fatalf("adapter mtu = %d, want 1280", tunSt.MTU)
 	}
 	if tunSt.KillSwitch || tunSt.DefaultRoute {
 		t.Fatalf("unexpected kill switch / default route in host-only lab mode: %+v", tunSt)
@@ -131,7 +132,7 @@ func TestLabDaemonTUN(t *testing.T) {
 
 	// OS view: the adapter exists with the lease address and the gateway route.
 	link := ipCmd(t, "link", "show", "dev", adapter)
-	if !strings.Contains(link, "mtu 1100") || !strings.Contains(link, "UP") {
+	if !strings.Contains(link, "mtu 1280") || !strings.Contains(link, "UP") {
 		t.Fatalf("ip link show %s: %s", adapter, link)
 	}
 	addrOut := ipCmd(t, "-4", "addr", "show", "dev", adapter)
@@ -174,15 +175,28 @@ func TestLabDaemonTUN(t *testing.T) {
 		t.Fatalf("target %s is not routed via %s: %s", targetHost, adapter, got)
 	}
 
-	// OS ICMP echo to the target through the TUN adapter.
-	rtt, err := pingViaOS(t, targetHost, 4)
+	// OS ICMP echo to the target through the TUN adapter. The second run uses
+	// a 1252-byte payload: 20 (IPv4) + 8 (ICMP) + 1252 = 1280 bytes, exactly
+	// the tunnel MTU, so a full-size packet crosses the tun channel in both
+	// directions (client TUN -> server TUN and the echo reply back). The
+	// server drops packets larger than its MTU, so this only succeeds if it
+	// accepts a 1280-byte client packet.
+	rtt, err := pingViaOS(t, targetHost, 4, 16)
 	if err != nil {
 		if dbg := c.Stats(); dbg.Session != nil {
 			t.Logf("stats at failure: state=%s stage=%s session=%+v", dbg.State, dbg.Stage, *dbg.Session)
 		}
 		t.Fatalf("ICMP via TUN: %v", err)
 	}
-	t.Logf("ICMP echo to %s through TUN: rtt=%s", targetHost, rtt)
+	t.Logf("ICMP echo to %s through TUN (28-byte packets): rtt=%s", targetHost, rtt)
+	bigRTT, err := pingViaOS(t, targetHost, 4, 1252)
+	if err != nil {
+		if dbg := c.Stats(); dbg.Session != nil {
+			t.Logf("stats at failure: state=%s stage=%s session=%+v", dbg.State, dbg.Stage, *dbg.Session)
+		}
+		t.Fatalf("full-size (1280-byte) ICMP via TUN: %v", err)
+	}
+	t.Logf("ICMP echo to %s through TUN (1280-byte packets): rtt=%s", targetHost, bigRTT)
 
 	// 32 MiB HTTP GET over the TUN adapter (TCP through s-N streams on the
 	// server side, packets carried by the tun channel).
@@ -286,7 +300,7 @@ func labV2Profile(t *testing.T, id, addr string, port int, fp, client, token, su
 		ExpiresAt:         now.Add(24 * time.Hour).Unix(),
 		ServerEndpoints:   []config.WebRTCEndpoint{{Transport: config.V2TransportDirect, Address: addr, Port: port, DTLSFingerprint: fp}},
 		ClientCredentials: config.V2ClientCredentials{ClientID: client, AuthToken: token},
-		MTU:               1100,
+		MTU:               1280,
 		RoutingPolicy:     config.RoutingPolicy{FullTunnel: true},
 		DNSDefaults:       config.DNSDefaults{Mode: "auto"},
 		VPNAddresses:      config.VPNAddresses{IPv4CIDR: subnet},
@@ -303,7 +317,7 @@ func labV2Profile(t *testing.T, id, addr string, port int, fp, client, token, su
 
 // pingViaOS sends ICMP echo requests through a raw IPv4 socket, so the kernel
 // routes them through the TUN adapter. Requires CAP_NET_RAW (root).
-func pingViaOS(t *testing.T, dst string, count int) (time.Duration, error) {
+func pingViaOS(t *testing.T, dst string, count, payload int) (time.Duration, error) {
 	t.Helper()
 	conn, err := net.DialTimeout("ip4:icmp", dst, 5*time.Second)
 	if err != nil {
@@ -312,12 +326,15 @@ func pingViaOS(t *testing.T, dst string, count int) (time.Duration, error) {
 	defer conn.Close()
 	var best time.Duration
 	for seq := 1; seq <= count; seq++ {
-		msg := make([]byte, 8+16)
+		msg := make([]byte, 8+payload)
 		msg[0] = 8 // echo request
 		msg[4] = 0x55
 		msg[5] = 0x4e
 		msg[6] = 0
 		msg[7] = byte(seq)
+		for i := 8; i < len(msg); i++ {
+			msg[i] = byte(i)
+		}
 		copy(msg[8:], "upn-tun-lab-ping")
 		cs := icmpChecksumLocal(msg)
 		msg[2] = byte(cs >> 8)

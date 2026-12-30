@@ -33,10 +33,13 @@ const (
 // datagrams into. It is deliberately not the tunnel MTU: pion/webrtc v4.2.32
 // hardcodes the SCTP outbound MTU at 1191 bytes (sctpOutboundMTU) and gives
 // the caller no way to lower it, so a full-size SCTP packet plus DTLS record
-// overhead is ~1230 bytes. Setting this to the tunnel MTU (1100) made the ICE
-// transport drop every full-size datagram with "mux: failed to read from
-// packetio.Buffer short buffer" (measured: a 16 KiB echo message never
-// arrived). 1500 is pion's own default.
+// overhead is ~1230 bytes. Setting this to the tunnel MTU (1100 at the time)
+// made the ICE transport drop every full-size datagram with "mux: failed to
+// read from packetio.Buffer short buffer" (measured: a 16 KiB echo message
+// never arrived). 1500 is pion's own default and also covers the default
+// tunnel MTU of 1280: a 1280-byte tun message is larger than the 1191-byte
+// SCTP outbound MTU, so pion splits it into two DATA chunks, each carried in
+// its own SCTP packet well under 1500 bytes.
 const pionReceiveMTU = 1500
 
 // Timeouts are the ICE timeouts used on both ends. The plan's starting values
@@ -273,7 +276,7 @@ type EngineConfig struct {
 
 func (c EngineConfig) mtu() int {
 	if c.MTU <= 0 {
-		return 1100
+		return DefaultProfileMTU
 	}
 	return c.MTU
 }

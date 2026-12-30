@@ -23,7 +23,7 @@
 //
 // IPv4 only: SendTun drops anything that is not an IPv4 packet or that is
 // larger than the tunnel MTU, and OnTunPacket is only called for IPv4 packets
-// within the MTU. The profile's MTU is clamped to the plan's 1100..1150 range.
+// within the MTU. The profile's MTU is clamped to the plan's 1100..1280 range.
 package mobile
 
 import (
@@ -103,7 +103,7 @@ type Config struct {
 	InterfaceIndex int
 	InterfaceMTU   int
 	// MTU overrides the profile's tunnel MTU when > 0 (still clamped to
-	// 1100..1150).
+	// 1100..1280).
 	MTU int
 
 	// Test hooks (not visible to gomobile).
@@ -207,9 +207,13 @@ func friendlyImportError(err error) error {
 	}
 }
 
-// clampMTU bounds the tunnel MTU to the plan's 1100..1150 range (v2 profiles
-// carry their own MTU inside that range; the clamp is defense in depth).
+// clampMTU bounds the tunnel MTU to the plan's 1100..1280 range (v2 profiles
+// carry their own MTU inside that range; the clamp is defense in depth). A
+// zero or unset value becomes the 1280 default.
 func clampMTU(mtu int) int {
+	if mtu <= 0 {
+		return config.V2DefaultMTU
+	}
 	if mtu < config.V2MinMTU {
 		return config.V2MinMTU
 	}

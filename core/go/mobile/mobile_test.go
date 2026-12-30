@@ -308,6 +308,25 @@ func (s *sinkRecorder) waitPacket(t *testing.T, d time.Duration) []byte {
 	}
 }
 
+// waitPacketMatching returns the first packet delivered within d that match
+// accepts, discarding unrelated packets: an in-tunnel liveness probe echo can
+// land in the sink while a test is setting up its own packet.
+func (s *sinkRecorder) waitPacketMatching(t *testing.T, d time.Duration, match func([]byte) bool) []byte {
+	t.Helper()
+	deadline := time.After(d)
+	for {
+		select {
+		case p := <-s.ch:
+			if match(p) {
+				return p
+			}
+		case <-deadline:
+			t.Fatalf("no matching tun packet delivered in %s", d)
+			return nil
+		}
+	}
+}
+
 type fdRecorder struct {
 	mu  sync.Mutex
 	fds []int
@@ -659,7 +678,7 @@ func TestRedialResumesSameIP(t *testing.T) {
 	if err := s.SendTun(pkt); err != nil {
 		t.Fatalf("SendTun after redial: %v", err)
 	}
-	if got := sink.waitPacket(t, 5*time.Second); !bytes.Equal(got, pkt) {
+	if got := sink.waitPacketMatching(t, 5*time.Second, func(p []byte) bool { return bytes.Equal(p, pkt) }); !bytes.Equal(got, pkt) {
 		t.Fatalf("echo after redial differs")
 	}
 }

@@ -158,7 +158,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 		Args: []string{"interface", "ipv4", "set", "address",
 			"name=" + name, "source=static", "address=" + addr, "mask=" + mask, "gateway=none", "store=active"},
 	})
-	// 2. Interface MTU (1100-1150 for the WebRTC tunnel).
+	// 2. Interface MTU (1100-1280 for the WebRTC tunnel, 1280 default).
 	p.Base = append(p.Base, Command{
 		Name: "netsh",
 		Args: []string{"interface", "ipv4", "set", "subinterface", name, fmt.Sprintf("mtu=%d", cfg.MTU), "store=active"},

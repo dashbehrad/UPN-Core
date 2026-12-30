@@ -103,7 +103,7 @@ func TestLabDaemonWebRTC(t *testing.T) {
 		ExpiresAt:         now.Add(24 * time.Hour).Unix(),
 		ServerEndpoints:   endpoints,
 		ClientCredentials: config.V2ClientCredentials{ClientID: client, AuthToken: token},
-		MTU:               1100,
+		MTU:               1280,
 		RoutingPolicy:     config.RoutingPolicy{FullTunnel: true},
 		DNSDefaults:       config.DNSDefaults{Mode: "auto"},
 		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.0/24"},

@@ -108,7 +108,10 @@ func New(cfg Config) (*RawServer, error) {
 		cfg.Interface = "upn-srv0"
 	}
 	if cfg.MTU <= 0 {
-		cfg.MTU = 1380
+		// 1280 is the tunnel MTU of upn://v2 profiles (webrtc.DefaultProfileMTU);
+		// the TUN MTU must not exceed it or the server would forward packets a
+		// client's TUN cannot accept.
+		cfg.MTU = 1280
 	}
 	if cfg.DNS == "" {
 		cfg.DNS = "1.1.1.1"
@@ -221,6 +224,14 @@ func (s *RawServer) configure(gateway uint32) error {
 	addr := gw + "/" + strconv.Itoa(s.prefix)
 	if _, err := runCmd("ip", "addr", "replace", addr, "dev", s.cfg.Interface); err != nil {
 		return err
+	}
+	// Disable IPv6 on the interface before it is brought up. At the default
+	// MTU of 1280 the kernel has IPv6 state for the interface (an MTU below
+	// 1280 used to disable IPv6 implicitly), so bringing the link up would
+	// otherwise let it assign an IPv6 link-local address and process router
+	// advertisements. applyHardening re-checks and records the result.
+	if ok, note := disableIPv6(s.cfg.Interface); !ok {
+		log.Printf("upn: warning: IPv6 could not be disabled on %s before the link was brought up: %s", s.cfg.Interface, note)
 	}
 	if _, err := runCmd("ip", "link", "set", "dev", s.cfg.Interface, "mtu", strconv.Itoa(s.cfg.MTU), "up"); err != nil {
 		return err

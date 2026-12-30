@@ -29,8 +29,11 @@ pub const DEFAULT_WEBRTC_PORT: u16 = 3478;
 /// corporate allow-lists; 2053 is Cloudflare's alternate HTTPS port), both
 /// well above the privileged range so the daemon can bind them unprivileged.
 pub const DEFAULT_WEBRTC_ALT_PORTS: [u16; 2] = [8443, 2053];
-/// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1150.
-pub const DEFAULT_WEBRTC_MTU: u16 = 1100;
+/// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1280.
+/// 1280 is the IPv6 minimum link MTU and the default: the server's forward-chain
+/// MSS clamp becomes MTU-40 = 1240, and the client TUN (same MTU) hands the
+/// data plane packets of at most 1280 bytes.
+pub const DEFAULT_WEBRTC_MTU: u16 = 1280;
 /// System account that owns the server state and runs the systemd unit
 /// (`User=upn`, `Group=upn`).
 pub const SERVICE_GROUP: &str = "upn";
@@ -1137,7 +1140,7 @@ mod tests {
             "ipv4_subnet": "10.88.0.0/24",
             "ipv6_subnet": "fd88::/64",
             "dns_resolvers": ["1.1.1.1", "9.9.9.9"],
-            "mtu": 1100,
+            "mtu": 1280,
             "max_peers": 250,
             "exit_node_enabled": true,
             "admin_identity": "admin",
@@ -1146,13 +1149,13 @@ mod tests {
         let cfg: super::ServerConfig = serde_json::from_str(v2).unwrap();
         assert_eq!(cfg.webrtc_port, Some(3478));
         assert_eq!(cfg.webrtc_alt_ports, vec![8443, 2053]);
-        assert_eq!(cfg.mtu, 1100);
+        assert_eq!(cfg.mtu, 1280);
         // Round-trip keeps the Go core's field names and writes no legacy keys.
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["webrtc_port"], 3478);
         assert_eq!(json["webrtc_alt_ports"][0], 8443);
         assert_eq!(json["webrtc_alt_ports"][1], 2053);
-        assert_eq!(json["mtu"], 1100);
+        assert_eq!(json["mtu"], 1280);
         for gone in [
             "transports",
             "ws_port",
