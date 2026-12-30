@@ -24,7 +24,7 @@ const features = [
     icon: Waypoints,
     title: 'WebRTC over UDP',
     description:
-      'One UDP port (default 3478, alternates 8443 and 2053) carries the tunnel. No TCP or WebSocket fallback.',
+      'One UDP port (default 443, alternates 8443 and 2053) carries the tunnel. No TCP or WebSocket fallback.',
   },
   {
     icon: Wifi,
@@ -116,11 +116,11 @@ export default function Home() {
                 </div>
                 <div className="flex items-center gap-3 rounded-xl border border-white/[0.07] bg-black/20 p-4">
                   <span className="flex size-8 items-center justify-center rounded-lg bg-blue-400/10 text-blue-200"><Waypoints className="size-4" aria-hidden="true" /></span>
-                  <div><p className="text-sm text-white">Single UDP port</p><p className="mt-1 text-xs text-slate-500">WebRTC over UDP, default 3478</p></div>
+                  <div><p className="text-sm text-white">Single UDP port</p><p className="mt-1 text-xs text-slate-500">WebRTC over UDP, default 443</p></div>
                 </div>
               </div>
               <div className="flex items-center justify-between rounded-xl bg-cyan-300/[0.07] px-4 py-3 text-xs">
-                <span className="text-slate-300">Server endpoint</span><span className="font-mono text-cyan-200">your VPS · UDP 3478</span>
+                <span className="text-slate-300">Server endpoint</span><span className="font-mono text-cyan-200">your VPS · UDP 443</span>
               </div>
             </div>
           </div>
