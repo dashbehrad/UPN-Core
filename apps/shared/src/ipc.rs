@@ -376,7 +376,8 @@ impl IpcClient {
     /// port ("8443"), a host or "host:port"; empty, "auto" or "none" returns
     /// to automatic ordering. Returns the updated memory summary.
     pub async fn set_endpoint_lock(&self, lock: &str) -> Result<EndpointMemorySnapshot> {
-        self.call("set_endpoint_lock", json!({ "lock": lock })).await
+        self.call("set_endpoint_lock", json!({ "lock": lock }))
+            .await
     }
 
     pub async fn set_split(&self, mode: &str, selected: &[String]) -> Result<StatusSnapshot> {
