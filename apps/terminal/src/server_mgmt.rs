@@ -997,8 +997,7 @@ pub fn manifest_sha256(manifest: &str, name: &str) -> Option<String> {
         let mut fields = line.split_whitespace();
         let hash = fields.next()?;
         let file = fields.next()?;
-        let looks_like_sha256 =
-            hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        let looks_like_sha256 = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
         if file == name && looks_like_sha256 {
             Some(hash.to_ascii_lowercase())
         } else {
@@ -1018,10 +1017,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to run curl: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "could not download {url}: {}",
-            stderr.trim()
-        ));
+        return Err(format!("could not download {url}: {}", stderr.trim()));
     }
     Ok(())
 }
@@ -1036,7 +1032,11 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         return Err(format!("sha256sum failed for {}", path.display()));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let hash = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let hash = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("sha256sum printed an unexpected digest: {text:?}"));
     }
@@ -1086,8 +1086,13 @@ pub fn run_server_update(tag: Option<&str>) -> Result<(), String> {
                 "checksum mismatch for {UPDATE_INSTALLER_ASSET} (expected {expected}, got {actual}); refusing to run it"
             ));
         }
-        println!("Verified {UPDATE_INSTALLER_ASSET} (sha256 {}...)", &actual[..16]);
-        println!("Running the installer non-interactively (server.json and clients.json are kept) ...");
+        println!(
+            "Verified {UPDATE_INSTALLER_ASSET} (sha256 {}...)",
+            &actual[..16]
+        );
+        println!(
+            "Running the installer non-interactively (server.json and clients.json are kept) ..."
+        );
         let mut installer = Command::new("bash");
         installer
             .arg(&installer_path)
@@ -1158,7 +1163,11 @@ mod tests {
         // UPN_RELEASE_BASE_URL overrides everything (mirror / lab) and loses
         // a trailing slash.
         assert_eq!(
-            release_asset_base(Some("v1.1"), Some("https://mirror.example/upn/"), Some("v1.0")),
+            release_asset_base(
+                Some("v1.1"),
+                Some("https://mirror.example/upn/"),
+                Some("v1.0")
+            ),
             "https://mirror.example/upn"
         );
         // Blank values are ignored.
@@ -1173,15 +1182,20 @@ mod tests {
         use super::{manifest_sha256, UPDATE_INSTALLER_ASSET};
         let hash = "a".repeat(64);
         let other = "b".repeat(64);
-        let manifest = format!(
-            "{other}  upnd-linux-amd64\n{hash}  install.sh\n{other}  upn-linux-amd64\n"
+        let manifest =
+            format!("{other}  upnd-linux-amd64\n{hash}  install.sh\n{other}  upn-linux-amd64\n");
+        assert_eq!(
+            manifest_sha256(&manifest, UPDATE_INSTALLER_ASSET),
+            Some(hash.clone())
         );
-        assert_eq!(manifest_sha256(&manifest, UPDATE_INSTALLER_ASSET), Some(hash.clone()));
         // Uppercase hex is normalized.
         let upper = format!("{}  install.sh\n", "A".repeat(64));
         assert_eq!(manifest_sha256(&upper, "install.sh"), Some(hash));
         // A missing entry or a malformed digest is refused.
-        assert_eq!(manifest_sha256(&format!("{other}  upnd-linux-amd64\n"), "install.sh"), None);
+        assert_eq!(
+            manifest_sha256(&format!("{other}  upnd-linux-amd64\n"), "install.sh"),
+            None
+        );
         assert_eq!(manifest_sha256("nothex  install.sh\n", "install.sh"), None);
         assert_eq!(manifest_sha256("", "install.sh"), None);
     }
