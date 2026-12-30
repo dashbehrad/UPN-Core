@@ -48,6 +48,19 @@ final class WebrtcBridge {
         this.listener = listener;
     }
 
+    /**
+     * Aborts a {@link #connect} that is still waiting for the server (review
+     * M17). Called on Disconnect so the old dial stops promptly instead of
+     * holding the Go core until the AUTH timeout; the cancelled call throws
+     * "mobile: connect cancelled".
+     */
+    static void cancelConnect() {
+        try {
+            Mobile.cancelConnect();
+        } catch (Throwable t) {
+            Log.w(TAG, "cancelConnect failed: " + t.getMessage());
+        }
+    }
     /** Product core version reported by the Go library (expected "1.0"). */
     static String coreVersion() {
         try {

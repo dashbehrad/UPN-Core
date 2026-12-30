@@ -761,6 +761,91 @@ func TestConnectUnknownCredentialsFail(t *testing.T) {
 	}
 }
 
+// TestCancelConnectAbortsDial proves review M17: CancelConnect (Android
+// WebrtcBridge.cancelConnect) makes a Connect that is waiting for the server
+// return promptly with a cancelled error instead of blocking until the AUTH /
+// ICE timeout, and the session emits an error state.
+func TestCancelConnectAbortsDial(t *testing.T) {
+	l := startListener(t, "alice", testToken)
+
+	// A UDP socket that never answers, so the dial stays waiting on the server.
+	dead, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dead.Close()
+
+	// A properly signed profile whose endpoint is the silent socket.
+	ep := l.Endpoint()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	payload := config.V2ProfilePayload{
+		ProtocolVersion: config.ProtocolVersionV2,
+		ProfileID:       "v2-android-profile",
+		ProfileName:     "Android lab",
+		IssuedAt:        now.Add(-time.Hour).Unix(),
+		ExpiresAt:       now.Add(24 * time.Hour).Unix(),
+		ServerEndpoints: []config.WebRTCEndpoint{{
+			Transport:       config.V2TransportDirect,
+			Address:         "127.0.0.1",
+			Port:            dead.LocalAddr().(*net.UDPAddr).Port,
+			DTLSFingerprint: ep.Fingerprint,
+		}},
+		ClientCredentials: config.V2ClientCredentials{ClientID: "alice", AuthToken: testToken},
+		MTU:               1100,
+		RoutingPolicy:     config.RoutingPolicy{FullTunnel: true},
+		DNSDefaults:       config.DNSDefaults{Mode: "auto"},
+		VPNAddresses:      config.VPNAddresses{IPv4CIDR: "10.88.0.0/24"},
+	}
+	if err := config.SignV2Profile(&payload, priv); err != nil {
+		t.Fatalf("sign v2 profile: %v", err)
+	}
+	uri, err := config.EncryptProfileV2(payload, "pw")
+	if err != nil {
+		t.Fatalf("encrypt v2 profile: %v", err)
+	}
+	pj := profileJSON(t, uri, "pw")
+
+	events := &eventRecorder{}
+	cfg := testConfig(&fdRecorder{}, events, nil)
+	cfg.authTimeoutMs = 30000 // only CancelConnect can end the dial this fast
+
+	type result struct {
+		s   *Session
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := Connect(pj, cfg)
+		done <- result{s, err}
+	}()
+
+	time.Sleep(500 * time.Millisecond)
+	start := time.Now()
+	CancelConnect()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Connect did not return after CancelConnect")
+	}
+	if res.s != nil || res.err == nil || !strings.Contains(res.err.Error(), "cancelled") {
+		t.Fatalf("Connect after CancelConnect = (%v, %v), want a cancelled error", res.s, res.err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CancelConnect took %s to abort the dial", elapsed)
+	}
+	ev := events.all()
+	if len(ev) == 0 || ev[len(ev)-1].state != StateError {
+		t.Fatalf("events = %+v, want a trailing error state", ev)
+	}
+	// With nothing connecting it is a no-op.
+	CancelConnect()
+}
+
 func TestConnectRejectsNonV2Profile(t *testing.T) {
 	v1 := config.CanonicalProfile{
 		AllowedTransports: []string{"tcp"},

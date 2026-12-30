@@ -16,6 +16,8 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -41,9 +43,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 
@@ -99,6 +103,13 @@ public class UpnVpnService extends VpnService {
     private static final long DATA_PATH_RETRY_MAX_MS = 15000L;
     private static final int DATA_PATH_FAST_ATTEMPTS = 3;
 
+    /**
+     * Appended to every fatal tunnel error (review M10). UPN cannot block
+     * traffic itself once the TUN interface is gone, so the user is pointed at
+     * Android's own always-on kill switch.
+     */
+    private static final String KILL_SWITCH_HINT =
+            " To stop traffic from bypassing UPN while it is disconnected, enable \"Block connections without VPN\" in Android Settings > Network & internet > VPN.";
     private final Object lock = new Object();
     private volatile boolean active = false;
     private volatile boolean stopping = false;
@@ -133,6 +144,12 @@ public class UpnVpnService extends VpnService {
     private volatile long rttMs = -1;
     private volatile long webrtcReconnects = 0;
     private volatile ConnectivityManager.NetworkCallback networkCallback;
+    /**
+     * Non-VPN internet networks currently reported by the platform callback
+     * (review H14). The best one is chosen explicitly; a network that is lost
+     * is removed so a handover to an already-reported network is noticed.
+     */
+    private final Set<Network> underlyingNetworks = Collections.synchronizedSet(new HashSet<>());
 
     @Override
     public void onCreate() {
@@ -196,6 +213,7 @@ public class UpnVpnService extends VpnService {
 
     private void startTunnel(final Profile profile) {
         startForegroundNotification(profile.name);
+        final long gen;
         synchronized (lock) {
             if (active) {
                 return;
@@ -203,6 +221,7 @@ public class UpnVpnService extends VpnService {
             active = true;
             stopping = false;
             generation++;
+            gen = generation;
         }
 
         ipv4Only = true;
@@ -256,6 +275,13 @@ public class UpnVpnService extends VpnService {
                 // the process; surface it as a normal tunnel error instead.
                 Log.e(TAG, "connect worker crashed", t);
                 try {
+                    // Review M17: an attempt that was already cancelled or
+                    // replaced by a newer connect must not fail the tunnel.
+                    synchronized (lock) {
+                        if (gen != generation || stopping) {
+                            return;
+                        }
+                    }
                     failTunnel("Connection failed: " + t);
                 } catch (Throwable ignored) {
                 }
@@ -305,10 +331,16 @@ public class UpnVpnService extends VpnService {
                 onWebrtcTunPacket(gen, packet);
             }
         });
-        bridge = b;
+        synchronized (lock) {
+            if (gen != generation || stopping || !active) {
+                // A newer connect or a disconnect replaced this attempt (review M17).
+                return;
+            }
+            bridge = b;
+        }
         ParcelFileDescriptor pfd = null;
         try {
-            if (stopping || !active) {
+            if (gen != generation || stopping || !active) {
                 throw new IOException("Connection cancelled.");
             }
             UnderlyingNet net = currentUnderlyingNetwork();
@@ -323,6 +355,11 @@ public class UpnVpnService extends VpnService {
             Log.i(TAG, "WebRTC connect: core=" + WebrtcBridge.coreVersion() + " local=" + webrtcLocalIp
                     + " iface=" + webrtcIfaceName + " index=" + webrtcIfaceIndex + " ifaceMtu=" + webrtcIfaceMtu);
             b.connect(profile.webrtcProfileJson, webrtcLocalIp, webrtcIfaceName, webrtcIfaceIndex, webrtcIfaceMtu, 0);
+            // Review M17: the dial may have been cancelled (Disconnect) or
+            // superseded by a newer connect while it was blocked in the Go core.
+            if (gen != generation || stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
 
             WebrtcStats.Info info = b.info();
             String vpnIp = info.vpnIp == null ? "" : info.vpnIp.trim();
@@ -356,21 +393,23 @@ public class UpnVpnService extends VpnService {
             }
             final long myIfaceGen;
             synchronized (lock) {
-                if (stopping || !active) {
+                if (gen != generation || stopping || !active) {
                     throw new IOException("Connection cancelled.");
                 }
                 tunPfd = pfd;
                 currentTunFd = pfd.getFileDescriptor();
                 ifaceGen++;
                 myIfaceGen = ifaceGen;
+                activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
+                activeDnsSource = effective.source;
+                activeVpnIp = vpnIp;
+                activeMtu = mtu;
+                activeServerDns = serverDns;
+                activeProfileId = profile.id;
+                webrtcEstablished = true;
+                // tunPfd owns the descriptor now; a later failure must not close it.
+                pfd = null;
             }
-            activeDnsServers = Collections.unmodifiableList(new ArrayList<>(effective.interfaceServers));
-            activeDnsSource = effective.source;
-            activeVpnIp = vpnIp;
-            activeMtu = mtu;
-            activeServerDns = serverDns;
-            activeProfileId = profile.id;
-            webrtcEstablished = true;
 
             WebrtcStats stats = b.stats();
             final long probeRttMs = stats.lastProbeRttMs > 0 ? Math.round(stats.lastProbeRttMs) : -1L;
@@ -379,6 +418,9 @@ public class UpnVpnService extends VpnService {
             final String activeDns = effective.serversDisplay();
             final String activeSource = effective.source;
             final long connectedAt = System.currentTimeMillis();
+            if (gen != generation || stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.DATA_PLANE_OPERATIONAL;
                 s.message = WebrtcState.statusMessage(WebrtcState.STATE_DATA_PLANE_OPERATIONAL);
@@ -405,12 +447,24 @@ public class UpnVpnService extends VpnService {
             updateNotification(profile.name + " • " + vpnIp);
             Log.i(TAG, "WebRTC session operational: ip=" + vpnIp + " mtu=" + mtu + " dns=" + activeDns
                     + " endpoint=" + info.endpoint + " dnsSource=" + activeSource);
+            if (gen != generation || stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
             registerNetworkCallback();
             startTunReader(gen, myIfaceGen);
             startSampler(gen);
             startPublicIpLookup(gen);
         } catch (Throwable t) {
             closeQuietly(pfd);
+            if (gen != generation) {
+                // Review M17: this attempt was cancelled or replaced by a newer
+                // connect. Its failure must not touch the newer attempt's state.
+                try {
+                    b.close();
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
             if (!stopping) {
                 String message;
                 if (t instanceof Exception) {
@@ -420,6 +474,11 @@ public class UpnVpnService extends VpnService {
                     message = "Connection failed: " + t;
                 }
                 failTunnel(message);
+            } else {
+                try {
+                    b.close();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -499,6 +558,12 @@ public class UpnVpnService extends VpnService {
             // The server assigned a different address or MTU after the
             // reconnect: re-establish the interface before declaring it up.
             if (!reestablishWebrtcInterface(newIp, newMtu)) {
+                // Review M18: the server now sends to the new address while the
+                // old interface is still up, so every packet would be dropped.
+                // Fail loudly instead of leaving a dead tunnel behind.
+                Log.w(TAG, "WebRTC reconnect assigned " + newIp + " but the VPN interface could not be rebuilt");
+                failTunnel("Reconnect assigned a new tunnel address (" + newIp
+                        + ") but Android could not rebuild the VPN interface. Reconnect to try again.");
                 return;
             }
         }
@@ -619,18 +684,52 @@ public class UpnVpnService extends VpnService {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
+            underlyingNetworks.clear();
             ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    handleUnderlyingNetworkChanged(network);
+                    if (network == null) {
+                        return;
+                    }
+                    underlyingNetworks.add(network);
+                    handleBestUnderlyingNetworkChanged();
                 }
-
+                @Override
+                public void onLost(Network network) {
+                    if (network == null) {
+                        return;
+                    }
+                    underlyingNetworks.remove(network);
+                    handleBestUnderlyingNetworkChanged();
+                }
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    if (network != null) {
+                        underlyingNetworks.add(network);
+                    }
+                    handleBestUnderlyingNetworkChanged();
+                }
                 @Override
                 public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                    handleUnderlyingNetworkChanged(network);
+                    if (network != null) {
+                        underlyingNetworks.add(network);
+                    }
+                    handleBestUnderlyingNetworkChanged();
+                }
+                @Override
+                public void onUnavailable() {
+                    handleBestUnderlyingNetworkChanged();
                 }
             };
-            cm.registerNetworkCallback(request, cb);
+            Handler handler = new Handler(Looper.getMainLooper());
+            if (Build.VERSION.SDK_INT >= 31) {
+                // Review H14: only the single best network is reported, so the
+                // tunnel is never moved to a secondary network while the best
+                // one is up, and a handover arrives as onLost + onAvailable.
+                cm.registerBestMatchingNetworkCallback(request, cb, handler);
+            } else {
+                cm.registerNetworkCallback(request, cb, handler);
+            }
             networkCallback = cb;
         } catch (Throwable t) {
             Log.w(TAG, "network callback registration failed: " + t.getMessage());
@@ -640,6 +739,7 @@ public class UpnVpnService extends VpnService {
     private void unregisterNetworkCallback() {
         ConnectivityManager.NetworkCallback cb = networkCallback;
         networkCallback = null;
+        underlyingNetworks.clear();
         if (cb == null) {
             return;
         }
@@ -657,8 +757,14 @@ public class UpnVpnService extends VpnService {
      * Wi-Fi <-> LTE handover: the physical address changes, so the outer UDP
      * socket must be rebound. The Go core dials a fresh PeerConnection and
      * resumes the same tunnel address with its resume token.
+     *
+     * <p>Review H14: the candidate networks come from the callback's tracked
+     * set (onAvailable / onLost / onCapabilitiesChanged) and the best one is
+     * chosen explicitly, so a secondary network that is merely reported never
+     * steals the session, and losing the network we are bound to is noticed
+     * even when another network was already known.
      */
-    private void handleUnderlyingNetworkChanged(Network network) {
+    private void handleBestUnderlyingNetworkChanged() {
         if (!ipv4Only || stopping || !active || !webrtcEstablished) {
             return;
         }
@@ -666,8 +772,52 @@ public class UpnVpnService extends VpnService {
         if (b == null) {
             return;
         }
-        UnderlyingNet info = describeNetwork(network);
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return;
+        }
+        Network[] snapshot;
+        synchronized (underlyingNetworks) {
+            snapshot = underlyingNetworks.toArray(new Network[0]);
+        }
+        int[] scores = new int[snapshot.length];
+        for (int i = 0; i < snapshot.length; i++) {
+            NetworkCapabilities caps;
+            try {
+                caps = cm.getNetworkCapabilities(snapshot[i]);
+            } catch (Throwable t) {
+                caps = null;
+            }
+            if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                scores[i] = UnderlyingNetworkPolicy.UNUSABLE;
+                continue;
+            }
+            scores[i] = UnderlyingNetworkPolicy.score(
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR));
+        }
+        UnderlyingNet info = null;
+        for (int attempt = 0; attempt < snapshot.length; attempt++) {
+            int idx = UnderlyingNetworkPolicy.bestIndex(scores);
+            if (idx < 0) {
+                break;
+            }
+            UnderlyingNet candidate = describeNetwork(snapshot[idx]);
+            if (candidate != null) {
+                info = candidate;
+                break;
+            }
+            // The best-scored network has no IPv4 address yet; try the next one.
+            scores[idx] = UnderlyingNetworkPolicy.UNUSABLE;
+        }
         if (info == null) {
+            // No usable physical IPv4 network right now (e.g. between Wi-Fi and
+            // mobile data). Keep the current session; onAvailable redials when
+            // a network returns.
+            Log.i(TAG, "No usable physical IPv4 network right now; keeping the current session");
             return;
         }
         if (info.localIp.equals(webrtcLocalIp) && info.ifaceIndex == webrtcIfaceIndex
@@ -686,7 +836,6 @@ public class UpnVpnService extends VpnService {
             Log.w(TAG, "WebRTC redial failed: " + safeMessage(e));
         }
     }
-
     /** IPv4 address/interface/MTU of a physical network, or null when it has no IPv4 address. */
     private UnderlyingNet describeNetwork(Network network) {
         try {
@@ -958,10 +1107,21 @@ public class UpnVpnService extends VpnService {
                         && rx == 0
                         && System.currentTimeMillis() - snap.connectedAt > 10_000L) {
                     noTrafficGuardDone = true;
-                    Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; failing tunnel");
-                    failTunnel("Connected, but the server is not returning any traffic through the WebRTC tunnel. "
-                            + "Reconnect; if it persists the server may be dropping tun packets.");
-                    return;
+                    // Review M10: closing the TUN interface here would hand every
+                    // app back to the direct connection without notice. Keep the
+                    // interface (so nothing leaks while the core retries) and
+                    // report the data path as failed instead of disconnecting.
+                    Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; "
+                            + "keeping the interface up and reporting the data path as failed");
+                    TunnelState.update(s -> {
+                        if (!TunnelState.isOperational(s.status)) {
+                            return;
+                        }
+                        s.message = "Connected, but the server is not returning any traffic through the WebRTC tunnel. "
+                                + "The tunnel stays up while it retries; if it persists the server may be dropping tun packets.";
+                        s.dataPathState = TunnelState.DATA_PATH_FAILED;
+                    });
+                    updateNotification("UPN: no traffic from the server");
                 }
                 TunnelState.update(s -> {
                     if (!TunnelState.isOperational(s.status)) {
@@ -1484,6 +1644,9 @@ public class UpnVpnService extends VpnService {
             stopping = true;
             generation++;
         }
+        // Review M17: abort a connect that is still waiting for the server so
+        // its worker exits promptly instead of holding the Go core.
+        WebrtcBridge.cancelConnect();
         // Disconnect runs on the main thread; every teardown step is guarded so
         // a failure while closing sockets or stopping the data path probe can
         // never crash the app.
@@ -1541,7 +1704,7 @@ public class UpnVpnService extends VpnService {
         }
         TunnelState.update(s -> {
             s.status = TunnelState.Status.ERROR;
-            s.message = message;
+            s.message = message + KILL_SWITCH_HINT;
             s.stage = "";
             s.vpnIp = "";
             s.publicIp = "";

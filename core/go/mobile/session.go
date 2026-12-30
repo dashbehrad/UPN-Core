@@ -35,6 +35,48 @@ var reconnectBackoff = []time.Duration{0, 250 * time.Millisecond, 500 * time.Mil
 // errNoSession is returned by SendTun while a reconnect is in flight.
 var errNoSession = errors.New("mobile: no active session (reconnecting)")
 
+// errConnectCancelled is returned by Connect when CancelConnect aborted it.
+var errConnectCancelled = errors.New("mobile: connect cancelled")
+
+// connectCancels tracks the cancel functions of Connect calls in progress so
+// CancelConnect can abort a dial that is still running (review M17).
+var (
+	connectCancelsMu sync.Mutex
+	connectCancels   = map[uint64]context.CancelFunc{}
+	connectCancelSeq uint64
+)
+
+func registerConnectCancel(cancel context.CancelFunc) uint64 {
+	connectCancelsMu.Lock()
+	connectCancelSeq++
+	id := connectCancelSeq
+	connectCancels[id] = cancel
+	connectCancelsMu.Unlock()
+	return id
+}
+
+func unregisterConnectCancel(id uint64) {
+	connectCancelsMu.Lock()
+	delete(connectCancels, id)
+	connectCancelsMu.Unlock()
+}
+
+// CancelConnect aborts every Connect call that is still in progress (the
+// Android "Disconnect" button, or a new connect replacing a slow dial). It is
+// safe to call when nothing is connecting; an established session is not
+// affected (use Session.Close for that).
+func CancelConnect() {
+	connectCancelsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(connectCancels))
+	for _, c := range connectCancels {
+		cancels = append(cancels, c)
+	}
+	connectCancelsMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
 // Session is one Android tunnel: a WebRTC Direct session to the server's
 // upn://v2 endpoint, kept alive across network changes and session loss.
 type Session struct {
@@ -94,6 +136,8 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 	mtu = clampMTU(mtu)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	cancelID := registerConnectCancel(cancel)
+	defer unregisterConnectCancel(cancelID)
 	s := &Session{
 		profile: p,
 		mtu:     mtu,
@@ -143,6 +187,9 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 		}
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			err = errConnectCancelled
+		}
 		s.emit(StateError, stage, err.Error())
 		cancel()
 		close(s.done)
