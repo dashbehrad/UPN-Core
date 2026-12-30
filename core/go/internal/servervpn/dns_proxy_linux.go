@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,9 +38,13 @@ const (
 	dnsDefaultTimeout    = 3 * time.Second
 	dnsDefaultDoHTimeout = 4 * time.Second
 	dnsMaxInflight       = 64
-	// dnsMaxReplyBytes keeps a UDP reply inside the smallest MTU the server
-	// advertises (1380 - 20 IPv4 - 8 UDP = 1352; stay below that).
-	dnsMaxReplyBytes = 1232
+	// dnsMaxInflightPerClient caps one client's share of the DNS slots so a
+	// single client cannot starve everyone else (review L2).
+	dnsMaxInflightPerClient = 8
+	// dnsReplyHardCap is the largest UDP reply ever built, whatever the MTU
+	// (review L3: the real limit is derived from cfg.MTU, see
+	// dnsMaxReplyBytesFor).
+	dnsReplyHardCap = 1232
 )
 
 // defaultDoHEndpoints are tried in order when every plain resolver fails.
@@ -137,11 +142,16 @@ func (s *RawServer) tryHandleDNSQuery(c *rawClient, assigned [4]byte, pkt []byte
 	}
 	switch pkt[9] {
 	case 17: // UDP
-	case 6: // TCP DNS to the gateway is not proxied; drop it so it never leaks to the host
-		if len(pkt) >= ihl+4 && binary.BigEndian.Uint16(pkt[ihl+2:ihl+4]) == 53 {
-			return true
+	case 6: // TCP
+		// TCP DNS to the gateway is served by a real socket bound on the
+		// gateway address (review M4): the packet is written to the TUN
+		// device and the host TCP stack answers. Only when that listener is
+		// not running is the packet dropped here, so it never leaks to the
+		// host unresolved.
+		if len(pkt) < ihl+4 || binary.BigEndian.Uint16(pkt[ihl+2:ihl+4]) != 53 {
+			return false
 		}
-		return false
+		return s.tcpDNS.Load() == nil
 	default:
 		return false
 	}
@@ -177,20 +187,37 @@ func (s *RawServer) tryHandleDNSQuery(c *rawClient, assigned [4]byte, pkt []byte
 		log.Printf("upn: dns proxy not initialised, dropping query from %s", FormatIPv4(assigned))
 		return true
 	}
+	// Per-client cap first (review L2), then the global one (review H7).
+	if c.dnsSem != nil {
+		select {
+		case c.dnsSem <- struct{}{}:
+		default:
+			log.Printf("upn: dns proxy busy for %s, dropping query", FormatIPv4(assigned))
+			return true
+		}
+	}
 	select {
 	case s.dnsSem <- struct{}{}:
 	default:
+		if c.dnsSem != nil {
+			<-c.dnsSem
+		}
 		log.Printf("upn: dns proxy busy, dropping query from %s", FormatIPv4(assigned))
 		return true
 	}
 	go func() {
-		defer func() { <-s.dnsSem }()
+		defer func() {
+			<-s.dnsSem
+			if c.dnsSem != nil {
+				<-c.dnsSem
+			}
+		}()
 		reply, err := s.exchangeDNS(query)
 		if err != nil {
 			log.Printf("upn: dns proxy upstream failure for %s: %v", FormatIPv4(assigned), err)
 			return
 		}
-		reply = limitDNSReply(query, reply)
+		reply = limitDNSReplyMTU(query, reply, s.dnsMaxReplyBytesFor())
 		resp := buildUDPIPv4Packet(s.gateway, assigned, 53, srcPort, reply)
 		select {
 		case c.send <- resp:
@@ -198,6 +225,19 @@ func (s *RawServer) tryHandleDNSQuery(c *rawClient, assigned [4]byte, pkt []byte
 		}
 	}()
 	return true
+}
+
+// dnsMaxReplyBytesFor is the largest UDP payload that fits one packet on the
+// tunnel: MTU minus the IPv4 and UDP headers (review L3).
+func (s *RawServer) dnsMaxReplyBytesFor() int {
+	m := s.cfg.MTU - 20 - 8
+	if m < 512 {
+		m = 512
+	}
+	if m > 4096 {
+		m = 4096
+	}
+	return m
 }
 
 // exchangeDNS forwards query to the configured upstreams. Each upstream is
@@ -255,16 +295,20 @@ func exchangeUDP(upstream string, query []byte, timeout time.Duration) ([]byte, 
 		return nil, err
 	}
 	buf := make([]byte, 65535)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, err
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		reply := make([]byte, n)
+		copy(reply, buf[:n])
+		if !dnsReplyMatches(query, reply) {
+			// Stray or spoofed datagram: keep waiting for the real answer
+			// until the deadline instead of failing the lookup (review L4).
+			continue
+		}
+		return reply, nil
 	}
-	reply := make([]byte, n)
-	copy(reply, buf[:n])
-	if !dnsReplyMatches(query, reply) {
-		return nil, errors.New("mismatched DNS reply")
-	}
-	return reply, nil
 }
 
 func exchangeTCP(upstream string, query []byte, timeout time.Duration) ([]byte, error) {
@@ -357,6 +401,9 @@ func validDNSQuery(q []byte) bool {
 	return true
 }
 
+// dnsReplyMatches reports whether reply answers query: the same ID, QR set,
+// and the same question (name compared case-insensitively, type and class).
+// A datagram that fails is stray or spoofed and is not accepted (review L4).
 func dnsReplyMatches(query, reply []byte) bool {
 	if len(reply) < 12 || len(query) < 12 {
 		return false
@@ -364,7 +411,66 @@ func dnsReplyMatches(query, reply []byte) bool {
 	if reply[0] != query[0] || reply[1] != query[1] {
 		return false
 	}
-	return reply[2]&0x80 != 0
+	if reply[2]&0x80 == 0 {
+		return false
+	}
+	qEnd, qType, ok := dnsQuestion(query)
+	if !ok {
+		return false
+	}
+	rEnd, rType, rok := dnsQuestion(reply)
+	if !rok {
+		return false
+	}
+	if qType != rType {
+		return false
+	}
+	// QCLASS is the two bytes before the end of the question.
+	if query[qEnd-2] != reply[rEnd-2] || query[qEnd-1] != reply[rEnd-1] {
+		return false
+	}
+	qn, ok := dnsQuestionName(query)
+	if !ok {
+		return false
+	}
+	rn, ok := dnsQuestionName(reply)
+	if !ok {
+		return false
+	}
+	return qn == rn
+}
+
+// dnsQuestionName returns the lower-cased dotted name of the first question.
+// Compression pointers are not expected in a question section and are
+// rejected.
+func dnsQuestionName(msg []byte) (string, bool) {
+	if len(msg) < 12 {
+		return "", false
+	}
+	off := 12
+	var b strings.Builder
+	for {
+		if off >= len(msg) {
+			return "", false
+		}
+		l := int(msg[off])
+		if l == 0 {
+			return b.String(), true
+		}
+		if l&0xc0 != 0 || off+1+l > len(msg) {
+			return "", false
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		for _, ch := range msg[off+1 : off+1+l] {
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			b.WriteByte(ch)
+		}
+		off += 1 + l
+	}
 }
 
 func dnsTruncated(reply []byte) bool {
@@ -458,12 +564,22 @@ func buildDNSTruncated(query []byte) []byte {
 // limitDNSReply trims replies that would not fit a single UDP datagram on the
 // tunnel. Normal A/AAAA/HTTPS answers are far smaller than this limit.
 func limitDNSReply(query, reply []byte) []byte {
+	return limitDNSReplyMTU(query, reply, dnsReplyHardCap)
+}
+
+// limitDNSReplyMTU is limitDNSReply with an explicit maximum: the reply is
+// cut down to the client's EDNS0 size, and never exceeds maxReply (the
+// tunnel MTU minus the IP and UDP headers, review L3).
+func limitDNSReplyMTU(query, reply []byte, maxReply int) []byte {
 	max := 512
 	if sz := clientEDNSUDPSize(query); sz > max {
 		max = sz
 	}
-	if max > dnsMaxReplyBytes {
-		max = dnsMaxReplyBytes
+	if maxReply <= 0 {
+		maxReply = dnsReplyHardCap
+	}
+	if max > maxReply {
+		max = maxReply
 	}
 	if len(reply) <= max {
 		return reply
@@ -578,4 +694,108 @@ func udpChecksum(src, dst [4]byte, udp []byte) uint16 {
 		return 0xffff
 	}
 	return csum
+}
+
+// ---------------------------------------------------------------------------
+// TCP DNS on the gateway address (review M4)
+
+// dnsTCPListener serves DNS over TCP on the gateway address. Clients retry
+// over TCP/53 when a UDP reply is truncated; the listener is a normal socket
+// bound on the gateway address, and the server writes the client's TCP
+// packets onto the shared TUN device, so the kernel's TCP stack handles the
+// handshake and segmentation and no user-space TCP is needed.
+type dnsTCPListener struct {
+	ln     net.Listener
+	server *RawServer
+	closed chan struct{}
+	once   sync.Once
+}
+
+// startTCPDNS binds the gateway address on TCP port 53 when the in-tunnel DNS
+// service is enabled. A failure (port in use, no permission) is logged and
+// TCP DNS packets to the gateway keep being dropped as before.
+func (s *RawServer) startTCPDNS() {
+	if s.gatewayDNS == "" {
+		return
+	}
+	addr := net.JoinHostPort(s.gatewayDNS, "53")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Printf("upn: tcp dns listener on %s unavailable (%v); truncated DNS replies will time out", addr, err)
+		return
+	}
+	l := &dnsTCPListener{ln: ln, server: s, closed: make(chan struct{})}
+	s.tcpDNS.Store(l)
+	go l.serve()
+}
+
+func (l *dnsTCPListener) close() {
+	l.once.Do(func() {
+		close(l.closed)
+		_ = l.ln.Close()
+	})
+}
+
+func (l *dnsTCPListener) serve() {
+	for {
+		conn, err := l.ln.Accept()
+		if err != nil {
+			select {
+			case <-l.closed:
+				return
+			default:
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			log.Printf("upn: tcp dns listener stopped: %v", err)
+			return
+		}
+		go l.handle(conn)
+	}
+}
+
+// handle serves one TCP DNS connection: length-prefixed queries (RFC 1035
+// 4.2.2) are answered in order until the client closes or the deadline
+// passes.
+func (l *dnsTCPListener) handle(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	for {
+		var lb [2]byte
+		if _, err := io.ReadFull(conn, lb[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(lb[:]))
+		if n < 12 || n > 4096 {
+			return
+		}
+		query := make([]byte, n)
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		if !validDNSQuery(query) {
+			return
+		}
+		if l.server.dnsSem == nil {
+			return
+		}
+		select {
+		case l.server.dnsSem <- struct{}{}:
+		default:
+			return
+		}
+		reply, err := l.server.exchangeDNS(query)
+		<-l.server.dnsSem
+		if err != nil || len(reply) < 12 || len(reply) > 65535 {
+			return
+		}
+		out := make([]byte, 2+len(reply))
+		binary.BigEndian.PutUint16(out[:2], uint16(len(reply)))
+		copy(out[2:], reply)
+		if _, err := conn.Write(out); err != nil {
+			return
+		}
+	}
 }

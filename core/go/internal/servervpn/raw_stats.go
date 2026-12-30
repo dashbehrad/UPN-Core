@@ -23,6 +23,9 @@ type Hardening struct {
 	MSSClamp string `json:"mss_clamp,omitempty"`
 	// MSSClampValue is the MSS the clamp forces (MTU - 40) when MSSClamp != "".
 	MSSClampValue int `json:"mss_clamp_value,omitempty"`
+	// DNSInput is the tool that accepted TCP/53 to the gateway address on the
+	// tunnel interface ("iptables", "nft") or "" when none did (review M4).
+	DNSInput string `json:"dns_input,omitempty"`
 }
 
 // RawCounters is a snapshot of the RawServer's per-hop counters. They answer

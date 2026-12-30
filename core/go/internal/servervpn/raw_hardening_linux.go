@@ -196,6 +196,67 @@ func (s *RawServer) setupMSSClamp() (string, int) {
 	return "", mss
 }
 
+// dnsInputIptablesArgs returns the iptables INPUT rule that lets tunnel
+// clients reach the TCP DNS listener bound on the gateway address. The rule
+// is scoped to the tunnel interface, the gateway address and TCP port 53, so
+// a host firewall with a default-deny INPUT policy cannot drop the TCP DNS
+// fallback (review M4).
+func dnsInputIptablesArgs(verb, iface, gateway string) []string {
+	args := []string{"-t", "filter", verb}
+	if verb == "-I" {
+		args = append(args, "INPUT", "1")
+	} else {
+		args = append(args, "INPUT")
+	}
+	return append(args,
+		"-i", iface,
+		"-d", gateway+"/32",
+		"-p", "tcp", "--dport", "53",
+		"-j", "ACCEPT",
+	)
+}
+
+// nftDNSInputRules returns the nft command lines for the same accept rule in
+// table ip upn_dns.
+func nftDNSInputRules(iface, gateway string) [][]string {
+	return [][]string{
+		{"add", "table", "ip", "upn_dns"},
+		{"add", "chain", "ip", "upn_dns", "input", "{ type filter hook input priority filter ; }"},
+		{"flush", "chain", "ip", "upn_dns", "input"},
+		{"add", "rule", "ip", "upn_dns", "input", "iifname", strconv.Quote(iface), "ip", "daddr", gateway, "tcp", "dport", "53", "accept"},
+	}
+}
+
+// setupGatewayDNSInput installs the INPUT accept rule for TCP DNS to the
+// gateway and returns the tool that succeeded ("" when none did).
+func (s *RawServer) setupGatewayDNSInput(gateway string) string {
+	iface := s.cfg.Interface
+	if _, err := exec.LookPath("iptables"); err == nil {
+		if err := ensureRule("iptables", dnsInputIptablesArgs("-C", iface, gateway), dnsInputIptablesArgs("-I", iface, gateway)); err == nil {
+			return "iptables"
+		} else {
+			log.Printf("upn: note: iptables TCP DNS input rule unavailable (%v); trying nft", err)
+		}
+	}
+	if _, err := exec.LookPath("nft"); err == nil {
+		ok := true
+		for _, args := range nftDNSInputRules(iface, gateway) {
+			if _, err := runCmd("nft", args...); err != nil {
+				if args[0] == "add" && (args[1] == "table" || args[1] == "chain") {
+					continue
+				}
+				log.Printf("upn: warning: nft TCP DNS input rule failed: %v", err)
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return "nft"
+		}
+	}
+	return ""
+}
+
 // applyHardening runs the M6 hardening steps after the interface is up.
 func (s *RawServer) applyHardening() Hardening {
 	h := Hardening{}
@@ -205,7 +266,10 @@ func (s *RawServer) applyHardening() Hardening {
 	}
 	h.IPv6Guard = s.setupIPv6Guard()
 	h.MSSClamp, h.MSSClampValue = s.setupMSSClamp()
-	log.Printf("upn: hardening on %s: ipv6_disabled=%v (%s), ipv6_guard=%q, mss_clamp=%q (%d)", s.cfg.Interface, h.IPv6Disabled, h.IPv6DisabledNote, h.IPv6Guard, h.MSSClamp, h.MSSClampValue)
+	if s.gatewayDNS != "" {
+		h.DNSInput = s.setupGatewayDNSInput(s.gatewayDNS)
+	}
+	log.Printf("upn: hardening on %s: ipv6_disabled=%v (%s), ipv6_guard=%q, mss_clamp=%q (%d), dns_input=%q", s.cfg.Interface, h.IPv6Disabled, h.IPv6DisabledNote, h.IPv6Guard, h.MSSClamp, h.MSSClampValue, h.DNSInput)
 	return h
 }
 

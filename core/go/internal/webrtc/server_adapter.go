@@ -181,11 +181,47 @@ func exchangeUDP(ctx context.Context, upstream string, query []byte, timeout tim
 		return nil, err
 	}
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return nil, err
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		// A datagram with another ID or question is stray or spoofed: keep
+		// waiting for the real answer until the deadline (review L4).
+		if !dnsResponseMatches(query, buf[:n]) {
+			continue
+		}
+		reply := make([]byte, n)
+		copy(reply, buf[:n])
+		return reply, nil
 	}
-	return buf[:n], nil
+}
+
+// dnsResponseMatches reports whether resp answers query: the same ID, QR set,
+// the same opcode and the same question (name compared case-insensitively,
+// type and class).
+func dnsResponseMatches(query, resp []byte) bool {
+	var qp, rp dnsmessage.Parser
+	qh, err := qp.Start(query)
+	if err != nil {
+		return false
+	}
+	rh, err := rp.Start(resp)
+	if err != nil {
+		return false
+	}
+	if rh.ID != qh.ID || !rh.Response || rh.OpCode != qh.OpCode {
+		return false
+	}
+	qq, err := qp.Question()
+	if err != nil {
+		return false
+	}
+	rq, err := rp.Question()
+	if err != nil {
+		return false
+	}
+	return rq.Type == qq.Type && rq.Class == qq.Class && strings.EqualFold(rq.Name.String(), qq.Name.String())
 }
 
 func exchangeTCP(ctx context.Context, upstream string, query []byte, timeout time.Duration) ([]byte, error) {

@@ -72,6 +72,9 @@ type RawServer struct {
 	gatewayDNS   string
 	dnsUpstreams []string
 	dnsSem       chan struct{}
+	// tcpDNS is the TCP DNS listener bound on the gateway address, nil when
+	// it could not be started (review M4).
+	tcpDNS       atomic.Pointer[dnsTCPListener]
 	dnsTimeout   time.Duration
 	dohTimeout   time.Duration
 	dohEndpoints []string
@@ -96,6 +99,8 @@ type rawClient struct {
 	send     chan []byte
 	done     chan struct{}
 	doneOnce sync.Once
+	// dnsSem bounds this client's in-flight DNS queries (review L2).
+	dnsSem chan struct{}
 }
 
 func New(cfg Config) (*RawServer, error) {
@@ -163,6 +168,7 @@ func New(cfg Config) (*RawServer, error) {
 		_ = tun.Close()
 		return nil, err
 	}
+	s.startTCPDNS()
 	go s.readLoop()
 	return s, nil
 }
@@ -428,8 +434,9 @@ func (s *RawServer) AttachClientKeepLease(ip [4]byte, deliver func([]byte)) func
 
 func (s *RawServer) attachClient(ip [4]byte, deliver func([]byte)) func() {
 	c := &rawClient{
-		send: make(chan []byte, 512),
-		done: make(chan struct{}),
+		send:   make(chan []byte, 512),
+		done:   make(chan struct{}),
+		dnsSem: make(chan struct{}, dnsMaxInflightPerClient),
 	}
 	s.mu.Lock()
 	s.clients[ip] = c
@@ -497,10 +504,40 @@ func (s *RawServer) handleClientPacket(c *rawClient, assigned [4]byte, pkt []byt
 		s.stats.dnsQueries.Add(1)
 		return nil
 	}
+	// TCP DNS to the gateway is served by the listener bound on the gateway
+	// address (review M4): the packet is written to the TUN device so the
+	// host TCP stack answers it. The egress policy is for destinations beyond
+	// the tunnel and does not apply to the gateway itself.
+	if s.isGatewayTCPDNS(pkt, dst) {
+		s.stats.dnsQueries.Add(1)
+		return s.writeTun(pkt)
+	}
 	if !s.acceptsClientPacket(pkt, assigned) {
 		s.stats.rxPolicyDeny.Add(1)
 		return nil
 	}
+	return s.writeTun(pkt)
+}
+
+// isGatewayTCPDNS reports whether pkt is TCP traffic to the gateway on port
+// 53, the TCP DNS listener.
+func (s *RawServer) isGatewayTCPDNS(pkt []byte, dst [4]byte) bool {
+	if s.gatewayDNS == "" || dst != s.gateway || s.tcpDNS.Load() == nil {
+		return false
+	}
+	if len(pkt) < 20 || pkt[0]>>4 != 4 || pkt[9] != 6 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0f) * 4
+	if ihl < 20 || len(pkt) < ihl+4 {
+		return false
+	}
+	return binary.BigEndian.Uint16(pkt[ihl+2:ihl+4]) == 53
+}
+
+// writeTun writes one validated packet to the shared TUN device and keeps the
+// per-hop counters.
+func (s *RawServer) writeTun(pkt []byte) error {
 	s.tunMu.Lock()
 	_, err := s.tun.Write(pkt)
 	s.tunMu.Unlock()
@@ -545,6 +582,9 @@ func (s *RawServer) Info() (int, string) {
 }
 
 func (s *RawServer) Close() error {
+	if l := s.tcpDNS.Load(); l != nil {
+		l.close()
+	}
 	return s.tun.Close()
 }
 
