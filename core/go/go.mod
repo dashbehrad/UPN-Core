@@ -3,6 +3,7 @@ module github.com/upn-network/upn/core/go
 go 1.26.0
 
 require (
+	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/ice/v4 v4.4.11
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/transport/v5 v5.1.7
@@ -15,7 +16,6 @@ require (
 require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
-	github.com/pion/dtls/v3 v3.1.16 // indirect
 	github.com/pion/interceptor v0.1.53 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/mdns/v2 v2.2.2 // indirect

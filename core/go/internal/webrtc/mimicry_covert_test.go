@@ -1,5 +1,3 @@
-//go:build covertdtls
-
 package webrtc
 
 import (
@@ -12,34 +10,42 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Psiphon-Labs/covert-dtls/pkg/fingerprints"
-	"github.com/Psiphon-Labs/covert-dtls/pkg/mimicry"
 	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/upn-network/upn/core/go/internal/clienthello"
+	"github.com/upn-network/upn/core/go/internal/dtlsmimic/fingerprints"
+	"github.com/upn-network/upn/core/go/internal/dtlsmimic/mimicry"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
-// These tests only exist in a build made with
-//
-//	go test -tags covertdtls -modfile=go.covert.mod ./internal/webrtc
-//
-// (see docs/WEBRTC_IMPLEMENTATION_PLAN.md §21). The default build has no
-// covert-dtls dependency at all.
-
+// The DTLS ClientHello mimicry (internal/dtlsmimic, adapted from
+// Psiphon-Labs/covert-dtls) is compiled into every build since UPN 1.0 and
+// is on by default with the "auto" profile; UPN_DTLS_CLIENTHELLO picks the
+// browser family and the legacy UPN_WEBRTC_DTLS_MIMICRY=0 turns it off.
 func TestMimicryEnvEnablesTransport(t *testing.T) {
 	if !MimicryAvailable {
-		t.Fatal("MimicryAvailable is false in a -tags covertdtls build")
+		t.Fatal("MimicryAvailable is false")
 	}
+	t.Setenv(clienthello.Env, "")
 	t.Setenv(MimicryEnv, "")
-	if tr := NewTransport(); tr.Dial.DTLSMimicry {
-		t.Fatal("DTLSMimicry enabled without the environment switch")
+	if tr := NewTransport(); !tr.Dial.DTLSMimicry || tr.ClientHelloProfile != clienthello.Auto {
+		t.Fatalf("default transport: DTLSMimicry=%v profile=%q, want on/auto", tr.Dial.DTLSMimicry, tr.ClientHelloProfile)
 	}
-	t.Setenv(MimicryEnv, "1")
-	if tr := NewTransport(); !tr.Dial.DTLSMimicry {
-		t.Fatalf("%s=1 did not enable DTLSMimicry", MimicryEnv)
+	t.Setenv(clienthello.Env, "chrome")
+	if tr := NewTransport(); !tr.Dial.DTLSMimicry || tr.ClientHelloProfile != clienthello.Chrome {
+		t.Fatalf("%s=chrome: DTLSMimicry=%v profile=%q", clienthello.Env, tr.Dial.DTLSMimicry, tr.ClientHelloProfile)
 	}
+	t.Setenv(clienthello.Env, "firefox")
+	if tr := NewTransport(); !tr.Dial.DTLSMimicry || tr.ClientHelloProfile != clienthello.Firefox {
+		t.Fatalf("%s=firefox: DTLSMimicry=%v profile=%q", clienthello.Env, tr.Dial.DTLSMimicry, tr.ClientHelloProfile)
+	}
+	t.Setenv(clienthello.Env, "off")
+	if tr := NewTransport(); tr.Dial.DTLSMimicry || tr.ClientHelloProfile != clienthello.Off {
+		t.Fatalf("%s=off: DTLSMimicry=%v profile=%q", clienthello.Env, tr.Dial.DTLSMimicry, tr.ClientHelloProfile)
+	}
+	t.Setenv(clienthello.Env, "auto")
 	t.Setenv(MimicryEnv, "0")
-	if tr := NewTransport(); tr.Dial.DTLSMimicry {
-		t.Fatalf("%s=0 enabled DTLSMimicry", MimicryEnv)
+	if tr := NewTransport(); tr.Dial.DTLSMimicry || tr.ClientHelloProfile != clienthello.Off {
+		t.Fatalf("%s=0 did not disable DTLSMimicry", MimicryEnv)
 	}
 }
 

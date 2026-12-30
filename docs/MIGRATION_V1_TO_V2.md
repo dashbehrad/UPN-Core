@@ -4,7 +4,7 @@ UPN 1.0 is WebRTC-only. The old TLS/WebSocket transports and the `upn://v1/...` 
 
 ## What changed
 
-- The server listens on one UDP port (`webrtc_port`, default `3478`; alternates `8443`, `2053`) and speaks WebRTC (DTLS over UDP) instead of TLS/WebSocket over TCP.
+- The server listens on one UDP port (`webrtc_port`, default `443`; alternates `8443`, `2053`) and speaks WebRTC (DTLS over UDP) instead of TLS/WebSocket over TCP.
 - Profiles are `upn://v2/...`: they carry the server's IPv4 address, UDP port and DTLS certificate fingerprint, the server's Ed25519 identity and a signature. They no longer contain `server_pin`, `allowed_transports`, `relay_endpoints` or a client public key.
 - `upnd` no longer creates a legacy TLS certificate or `/etc/upn/certs/server.pin`. It persists its Ed25519 identity, DTLS certificate/key and `/etc/upn/certs/webrtc.pin`.
 - `server.json` needs only the WebRTC keys (`webrtc_port`, optional `webrtc_alt_ports`, `public_endpoint`). Legacy keys (`ws_port`, `tcp_tls_port`, `quic_port`, `relay_port`, `tls_cert_path`, `tls_key_path`) are ignored with a startup warning.

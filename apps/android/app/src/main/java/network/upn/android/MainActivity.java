@@ -105,6 +105,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private EditText vpnMtuInput;
     private CheckBox bypassLanCheck;
     private EditText endpointLockInput;
+    private RadioGroup clientHelloGroup;
+    private RadioButton clientHelloAuto;
+    private RadioButton clientHelloChrome;
+    private RadioButton clientHelloFirefox;
+    private RadioButton clientHelloOff;
     private TextView routesValue;
     private Button tunnelSaveButton;
     private TextView tunnelFeedback;
@@ -180,6 +185,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         vpnMtuInput = findViewById(R.id.vpnMtuInput);
         bypassLanCheck = findViewById(R.id.bypassLanCheck);
         endpointLockInput = findViewById(R.id.endpointLockInput);
+        clientHelloGroup = findViewById(R.id.clientHelloGroup);
+        clientHelloAuto = findViewById(R.id.clientHelloAuto);
+        clientHelloChrome = findViewById(R.id.clientHelloChrome);
+        clientHelloFirefox = findViewById(R.id.clientHelloFirefox);
+        clientHelloOff = findViewById(R.id.clientHelloOff);
         routesValue = findViewById(R.id.routesValue);
         tunnelSaveButton = findViewById(R.id.tunnelSaveButton);
         tunnelFeedback = findViewById(R.id.tunnelFeedback);
@@ -193,6 +203,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         // Manual server-endpoint lock: a port ("8443"), a host or "host:port";
         // empty or "auto" returns to the per-network learned ordering.
         endpointLockInput.setText(tunnelPrefs.getEndpointLock());
+        // DTLS ClientHello mimicry profile: auto (random Chrome/Firefox hello
+        // per connect), chrome, firefox or off (plain pion hello).
+        selectClientHello(tunnelPrefs.getClientHelloProfile());
         updateRoutesDisplay(tunnelPrefs.isBypassLan());
         // Tunnel Defaults are saved only when the user presses Save: nothing is
         // written on a keystroke, so an unfinished or invalid value (MTU 1400,
@@ -229,6 +242,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                 clearTunnelFeedback();
             }
         });
+        clientHelloGroup.setOnCheckedChangeListener((group, checkedId) -> clearTunnelFeedback());
         tunnelSaveButton.setOnClickListener(v -> onTunnelSaveClicked(tunnelPrefs));
         final SplitPrefs splitPrefs = new SplitPrefs(this);
         splitBypassApps.setChecked(splitPrefs.isBypassSelected());
@@ -566,19 +580,51 @@ public class MainActivity extends Activity implements TunnelState.Listener {
      * field is invalid; the first problem is shown under the fields and the
      * saved settings stay as they were.
      */
+    /** Selects the ClientHello radio button matching a stored profile. */
+    private void selectClientHello(String profile) {
+        String p = TunnelPrefs.normalizeClientHello(profile);
+        if (TunnelPrefs.CLIENTHELLO_CHROME.equals(p)) {
+            clientHelloChrome.setChecked(true);
+        } else if (TunnelPrefs.CLIENTHELLO_FIREFOX.equals(p)) {
+            clientHelloFirefox.setChecked(true);
+        } else if (TunnelPrefs.CLIENTHELLO_OFF.equals(p)) {
+            clientHelloOff.setChecked(true);
+        } else {
+            clientHelloAuto.setChecked(true);
+        }
+    }
+
+    /** The ClientHello profile picked in the Tunnel Defaults form. */
+    private String selectedClientHello() {
+        int id = clientHelloGroup.getCheckedRadioButtonId();
+        if (id == R.id.clientHelloChrome) {
+            return TunnelPrefs.CLIENTHELLO_CHROME;
+        }
+        if (id == R.id.clientHelloFirefox) {
+            return TunnelPrefs.CLIENTHELLO_FIREFOX;
+        }
+        if (id == R.id.clientHelloOff) {
+            return TunnelPrefs.CLIENTHELLO_OFF;
+        }
+        return TunnelPrefs.CLIENTHELLO_AUTO;
+    }
+
     private void onTunnelSaveClicked(TunnelPrefs prefs) {
         TunnelSettingsForm.Result result = TunnelSettingsForm.validate(
                 vpnMtuInput.getText().toString(),
                 bypassLanCheck.isChecked(),
-                endpointLockInput.getText().toString());
+                endpointLockInput.getText().toString(),
+                selectedClientHello());
         if (!result.isValid()) {
             showTunnelFeedback(result.error, false);
             return;
         }
-        boolean changed = result.differsFrom(prefs.getMtu(), prefs.isBypassLan(), prefs.getEndpointLock());
+        boolean changed = result.differsFrom(prefs.getMtu(), prefs.isBypassLan(),
+                prefs.getEndpointLock(), prefs.getClientHelloProfile());
         prefs.setMtu(result.mtu);
         prefs.setBypassLan(result.bypassLan);
         prefs.setEndpointLock(result.endpointLock);
+        prefs.setClientHelloProfile(result.clientHello);
         // Show the normalised values back ("auto" becomes empty, spaces trimmed).
         if (!result.mtuText().equals(vpnMtuInput.getText().toString().trim())) {
             vpnMtuInput.setText(result.mtuText());

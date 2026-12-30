@@ -71,8 +71,8 @@ func TestLabDaemonWebRTC(t *testing.T) {
 	}
 	// The lab daemon listens on loopback, so the client must allow loopback
 	// candidates; production uses the default (loopback excluded).
-	// NewTransport() picks up UPN_WEBRTC_DTLS_MIMICRY in a -tags covertdtls
-	// build; loopback is allowed only because the lab daemon runs here.
+	// NewTransport() picks up the ClientHello profile from the environment
+	// (auto by default); loopback is allowed only because the lab daemon runs here.
 	tr := webrtc.NewTransport()
 	tr.Dial.IncludeLoopback = true
 	c.SetWebRTCTransport(tr)

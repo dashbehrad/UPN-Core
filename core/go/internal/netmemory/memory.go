@@ -94,12 +94,16 @@ type networkState struct {
 // fields only exist so an older single-network file still loads (they are
 // merged into the default network and never written again).
 type memoryFile struct {
-	Version    int                      `json:"version"`
-	UpdatedAt  int64                    `json:"updated_at,omitempty"`
-	Lock       string                   `json:"lock,omitempty"`
-	LastWinner string                   `json:"last_winner,omitempty"`
-	Candidates map[string]*Candidate    `json:"candidates,omitempty"`
-	Networks   map[string]*networkState `json:"networks,omitempty"`
+	Version   int    `json:"version"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+	Lock      string `json:"lock,omitempty"`
+	// ClientHello is the user's DTLS ClientHello mimicry profile ("auto",
+	// "chrome", "firefox", "off"), stored next to the endpoint lock so the
+	// daemon keeps it across restarts. Empty means "auto".
+	ClientHello string                   `json:"clienthello,omitempty"`
+	LastWinner  string                   `json:"last_winner,omitempty"`
+	Candidates  map[string]*Candidate    `json:"candidates,omitempty"`
+	Networks    map[string]*networkState `json:"networks,omitempty"`
 }
 
 // CandidateSummary is one endpoint in Summary.Candidates (the get_stats /
@@ -118,20 +122,22 @@ type CandidateSummary struct {
 
 // Summary is the learned state of one network.
 type Summary struct {
-	Network    string             `json:"network"`
-	LastWinner string             `json:"last_winner,omitempty"`
-	Lock       string             `json:"lock,omitempty"`
-	Candidates []CandidateSummary `json:"candidates"`
+	Network     string             `json:"network"`
+	LastWinner  string             `json:"last_winner,omitempty"`
+	Lock        string             `json:"lock,omitempty"`
+	ClientHello string             `json:"clienthello,omitempty"`
+	Candidates  []CandidateSummary `json:"candidates"`
 }
 
 // Memory is the endpoint memory. A nil *Memory is valid: every method is a
 // no-op or returns the default, so callers never need a nil check.
 type Memory struct {
-	mu       sync.Mutex
-	path     string
-	lock     string
-	networks map[string]*networkState
-	now      func() time.Time
+	mu          sync.Mutex
+	path        string
+	lock        string
+	clientHello string
+	networks    map[string]*networkState
+	now         func() time.Time
 }
 
 // Disabled reports whether endpoint memory is turned off through OffEnv.
@@ -175,6 +181,7 @@ func Open(path string) *Memory {
 	if f.Lock != "" {
 		m.lock = f.Lock
 	}
+	m.clientHello = f.ClientHello
 	if len(f.Candidates) > 0 {
 		def := m.networkLocked(DefaultNetworkKey)
 		for k, c := range f.Candidates {
@@ -495,6 +502,7 @@ func (m *Memory) Summary(network string) Summary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out.Lock = m.lock
+	out.ClientHello = m.clientHello
 	net := m.networks[netKey]
 	if net == nil {
 		return out
@@ -570,6 +578,31 @@ func (m *Memory) SetLock(lock string) error {
 	return nil
 }
 
+// ClientHello returns the persisted DTLS ClientHello mimicry profile ("" when
+// none is stored, which means "auto").
+func (m *Memory) ClientHello() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clientHello
+}
+
+// SetClientHello stores the DTLS ClientHello mimicry profile ("auto",
+// "chrome", "firefox", "off"). The value must already be normalised by
+// internal/clienthello.
+func (m *Memory) SetClientHello(profile string) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clientHello = strings.TrimSpace(profile)
+	m.saveLocked()
+	return nil
+}
+
 // NormalizeLock validates an endpoint lock: empty, "auto" and "none" (any
 // case) clear it; a lock may not contain whitespace and may not be longer
 // than 64 characters.
@@ -617,10 +650,11 @@ func (m *Memory) saveLocked() {
 	}
 	m.pruneLocked()
 	f := memoryFile{
-		Version:   memoryVersion,
-		UpdatedAt: m.nowTime().Unix(),
-		Lock:      m.lock,
-		Networks:  m.networks,
+		Version:     memoryVersion,
+		UpdatedAt:   m.nowTime().Unix(),
+		Lock:        m.lock,
+		ClientHello: m.clientHello,
+		Networks:    m.networks,
 	}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {

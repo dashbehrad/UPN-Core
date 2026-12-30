@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
@@ -184,6 +185,18 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 		}
 		s.transport.EndpointLock = lock
 	}
+	// DTLS ClientHello mimicry: the profile from the user's Tunnel Defaults
+	// (empty means "auto", a random captured Chrome or Firefox hello per
+	// session). "off" sends pion's plain hello. An invalid value is ignored
+	// and keeps "auto".
+	if profile, err := clienthello.Normalize(cfg.ClientHelloProfile); err != nil {
+		log.Printf("mobile: ignoring ClientHello profile %q: %v", cfg.ClientHelloProfile, err)
+		s.transport.ClientHelloProfile = clienthello.Auto
+	} else {
+		s.transport.ClientHelloProfile = profile
+	}
+	s.transport.Dial.ClientHelloProfile = s.transport.ClientHelloProfile
+	s.transport.Dial.DTLSMimicry = s.transport.ClientHelloProfile != clienthello.Off
 	if cfg.Protector != nil {
 		protector := cfg.Protector
 		s.protectFn = func(fd int) error {

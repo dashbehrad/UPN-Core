@@ -147,6 +147,7 @@ final class WebrtcBridge {
         cfg.setMemoryPath(new File(service.getFilesDir(), ENDPOINT_MEMORY_FILE).getAbsolutePath());
         cfg.setNetworkKey(networkKey);
         cfg.setEndpointLock(new TunnelPrefs(service).getEndpointLock());
+        cfg.setClientHelloProfile(new TunnelPrefs(service).getClientHelloProfile());
         Session s = Mobile.connect(profileJson, cfg);
         session = s;
         if (closed) {

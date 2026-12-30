@@ -13,6 +13,8 @@ package network.upn.android;
 final class TunnelSettingsForm {
     static final String ERROR_MTU =
             "MTU must be a whole number between 1100 and 1280, or empty to use the server's value.";
+    static final String ERROR_CLIENTHELLO =
+            "ClientHello profile must be auto, chrome, firefox or off.";
     static final String ERROR_ENDPOINT_LOCK =
             "Endpoint lock must be a port (8443), a host, or host:port, with no spaces and at most "
                     + NetworkKeys.MAX_LOCK_LENGTH + " characters. Leave it empty or type auto for automatic.";
@@ -26,12 +28,16 @@ final class TunnelSettingsForm {
         final boolean bypassLan;
         /** Normalised endpoint lock: "" for automatic, otherwise port/host/host:port. */
         final String endpointLock;
+        /** Normalised DTLS ClientHello profile: auto, chrome, firefox or off. */
+        final String clientHello;
 
-        private Result(String error, int mtu, boolean bypassLan, String endpointLock) {
+        private Result(String error, int mtu, boolean bypassLan, String endpointLock,
+                String clientHello) {
             this.error = error;
             this.mtu = mtu;
             this.bypassLan = bypassLan;
             this.endpointLock = endpointLock;
+            this.clientHello = clientHello;
         }
 
         boolean isValid() {
@@ -45,9 +51,16 @@ final class TunnelSettingsForm {
 
         /** True when the valid result differs from the values already stored. */
         boolean differsFrom(int savedMtu, boolean savedBypassLan, String savedLock) {
+            return differsFrom(savedMtu, savedBypassLan, savedLock, TunnelPrefs.CLIENTHELLO_AUTO);
+        }
+
+        /** True when the valid result differs from the values already stored. */
+        boolean differsFrom(int savedMtu, boolean savedBypassLan, String savedLock,
+                String savedClientHello) {
             return mtu != savedMtu
                     || bypassLan != savedBypassLan
-                    || !endpointLock.equals(NetworkKeys.normalizeLock(savedLock));
+                    || !endpointLock.equals(NetworkKeys.normalizeLock(savedLock))
+                    || !clientHello.equals(TunnelPrefs.normalizeClientHello(savedClientHello));
         }
     }
 
@@ -59,6 +72,16 @@ final class TunnelSettingsForm {
      * {@link Result#error}; a valid result carries the normalised values.
      */
     static Result validate(String mtuText, boolean bypassLan, String endpointLockText) {
+        return validate(mtuText, bypassLan, endpointLockText, TunnelPrefs.CLIENTHELLO_AUTO);
+    }
+
+    /**
+     * Validates the four fields (MTU, Bypass LAN, endpoint lock, ClientHello
+     * profile). The first problem found is returned in {@link Result#error}; a
+     * valid result carries the normalised values.
+     */
+    static Result validate(String mtuText, boolean bypassLan, String endpointLockText,
+            String clientHelloText) {
         String mtuError = null;
         int mtu = 0;
         String rawMtu = trim(mtuText);
@@ -71,13 +94,41 @@ final class TunnelSettingsForm {
             }
         }
         String lockError = validateLock(endpointLockText);
+        String hello = normalizeClientHello(clientHelloText);
+        String helloError = hello == null ? ERROR_CLIENTHELLO : null;
         if (mtuError != null) {
-            return new Result(mtuError, 0, bypassLan, "");
+            return new Result(mtuError, 0, bypassLan, "", TunnelPrefs.CLIENTHELLO_AUTO);
         }
         if (lockError != null) {
-            return new Result(lockError, mtu, bypassLan, "");
+            return new Result(lockError, mtu, bypassLan, "", TunnelPrefs.CLIENTHELLO_AUTO);
         }
-        return new Result(null, mtu, bypassLan, NetworkKeys.normalizeLock(endpointLockText));
+        if (helloError != null) {
+            return new Result(helloError, mtu, bypassLan, "", TunnelPrefs.CLIENTHELLO_AUTO);
+        }
+        return new Result(null, mtu, bypassLan, NetworkKeys.normalizeLock(endpointLockText), hello);
+    }
+
+    /**
+     * Returns the normalised profile (auto, chrome, firefox or off), or null
+     * when the text is not one of them. Empty means auto.
+     */
+    static String normalizeClientHello(String text) {
+        String s = trim(text).toLowerCase(java.util.Locale.ROOT);
+        if (s.isEmpty() || s.equals("auto") || s.equals("random") || s.equals("default")
+                || s.equals("both")) {
+            return TunnelPrefs.CLIENTHELLO_AUTO;
+        }
+        if (s.equals("chrome") || s.equals("chromium")) {
+            return TunnelPrefs.CLIENTHELLO_CHROME;
+        }
+        if (s.equals("firefox") || s.equals("mozilla")) {
+            return TunnelPrefs.CLIENTHELLO_FIREFOX;
+        }
+        if (s.equals("off") || s.equals("none") || s.equals("plain") || s.equals("pion")
+                || s.equals("disabled")) {
+            return TunnelPrefs.CLIENTHELLO_OFF;
+        }
+        return null;
     }
 
     /** Returns the MTU value, or null when the text is not a whole number in 1100..1280. */

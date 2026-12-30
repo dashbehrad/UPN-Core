@@ -352,3 +352,40 @@ func TestForgetAndDisabled(t *testing.T) {
 		}
 	}
 }
+
+func TestClientHelloProfilePersistsAcrossOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "endpoint-memory.json")
+	m := Open(path)
+	if got := m.ClientHello(); got != "" {
+		t.Fatalf("fresh ClientHello = %q, want empty", got)
+	}
+	if err := m.SetClientHello("firefox"); err != nil {
+		t.Fatalf("SetClientHello: %v", err)
+	}
+	if got := Open(path).ClientHello(); got != "firefox" {
+		t.Fatalf("ClientHello after reopen = %q, want firefox", got)
+	}
+	if got := Open(path).Summary("home").ClientHello; got != "firefox" {
+		t.Fatalf("summary ClientHello = %q, want firefox", got)
+	}
+	// The profile lives next to the endpoint lock and survives lock changes.
+	if err := m.SetLock("8443"); err != nil {
+		t.Fatalf("SetLock: %v", err)
+	}
+	if got := Open(path).ClientHello(); got != "firefox" {
+		t.Fatalf("ClientHello after SetLock = %q, want firefox", got)
+	}
+	if err := m.SetClientHello("auto"); err != nil {
+		t.Fatalf("SetClientHello(auto): %v", err)
+	}
+	if got := Open(path).ClientHello(); got != "auto" {
+		t.Fatalf("ClientHello after auto = %q, want auto", got)
+	}
+	var nilMem *Memory
+	if err := nilMem.SetClientHello("chrome"); err != nil {
+		t.Fatalf("nil SetClientHello: %v", err)
+	}
+	if got := nilMem.ClientHello(); got != "" {
+		t.Fatalf("nil ClientHello = %q, want empty", got)
+	}
+}

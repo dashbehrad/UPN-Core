@@ -13,6 +13,12 @@ public final class TunnelPrefs {
     private static final String KEY_MTU = "vpn_mtu";
     private static final String KEY_BYPASS_LAN = "bypass_lan";
     private static final String KEY_ENDPOINT_LOCK = "endpoint_lock";
+    private static final String KEY_CLIENTHELLO = "clienthello_profile";
+    /** DTLS ClientHello mimicry profiles accepted by the Go core. */
+    public static final String CLIENTHELLO_AUTO = "auto";
+    public static final String CLIENTHELLO_CHROME = "chrome";
+    public static final String CLIENTHELLO_FIREFOX = "firefox";
+    public static final String CLIENTHELLO_OFF = "off";
 
     private final SharedPreferences prefs;
 
@@ -63,5 +69,40 @@ public final class TunnelPrefs {
     /** Stores the endpoint lock normalized; "auto"/"none"/empty clears it. */
     public void setEndpointLock(String lock) {
         prefs.edit().putString(KEY_ENDPOINT_LOCK, NetworkKeys.normalizeLock(lock)).apply();
+    }
+    /**
+     * The DTLS ClientHello mimicry profile: "auto" (default, a random captured
+     * Chrome or Firefox hello per session), "chrome", "firefox" or "off"
+     * (plain pion hello). Unknown stored values read back as "auto".
+     */
+    public String getClientHelloProfile() {
+        return normalizeClientHello(prefs.getString(KEY_CLIENTHELLO, CLIENTHELLO_AUTO));
+    }
+    /** Stores the ClientHello profile normalized ("auto"/"chrome"/"firefox"/"off"). */
+    public void setClientHelloProfile(String profile) {
+        prefs.edit().putString(KEY_CLIENTHELLO, normalizeClientHello(profile)).apply();
+    }
+    /**
+     * Normalises a ClientHello profile like the Go core's clienthello.Normalize:
+     * empty/random/default/both -> auto, chromium -> chrome, mozilla -> firefox,
+     * none/plain/pion/disabled -> off; anything else falls back to auto.
+     */
+    public static String normalizeClientHello(String profile) {
+        String s = profile == null ? "" : profile.trim().toLowerCase(java.util.Locale.ROOT);
+        if (s.isEmpty() || s.equals("auto") || s.equals("random") || s.equals("default")
+                || s.equals("both")) {
+            return CLIENTHELLO_AUTO;
+        }
+        if (s.equals("chrome") || s.equals("chromium")) {
+            return CLIENTHELLO_CHROME;
+        }
+        if (s.equals("firefox") || s.equals("mozilla")) {
+            return CLIENTHELLO_FIREFOX;
+        }
+        if (s.equals("off") || s.equals("none") || s.equals("plain") || s.equals("pion")
+                || s.equals("disabled")) {
+            return CLIENTHELLO_OFF;
+        }
+        return CLIENTHELLO_AUTO;
     }
 }

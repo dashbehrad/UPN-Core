@@ -32,6 +32,8 @@ pub struct SettingsView<'a> {
     pub dtls_fingerprint: &'a str,
     pub split_mode: &'a str,
     pub split_selected_input: &'a str,
+    /// DTLS ClientHello mimicry profile: "auto", "chrome", "firefox" or "off".
+    pub clienthello: &'a str,
     pub prefs: &'a AppPreferences,
     pub feedback: Option<&'a str>,
 }
@@ -43,6 +45,7 @@ pub struct SettingsCallbacks<'a, Message> {
     pub on_save_split: Message,
     pub on_toggle_tray: Box<dyn Fn(bool) -> Message + 'a>,
     pub on_toggle_reconnect: Box<dyn Fn(bool) -> Message + 'a>,
+    pub on_select_clienthello: Box<dyn Fn(String) -> Message + 'a>,
 }
 
 fn kv_row<'a, Message: 'a>(label: &'a str, value: String) -> Element<'a, Message> {
@@ -262,6 +265,39 @@ pub fn view<'a, Message: Clone + 'a>(
         }).size(12).color(TEXT_MUTED),
     ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(card_style);
 
+    let clienthello_choice = |value: &'a str, key: &'a str| {
+        button(text(settings.loc.t(key)).size(14))
+            .padding([9, 18])
+            .style(if settings.clienthello == value {
+                primary_button_style
+            } else {
+                secondary_button_style
+            })
+            .on_press((callbacks.on_select_clienthello)(value.to_string()))
+    };
+    let clienthello_card = container(
+        column![
+            text(settings.loc.t("settings.clienthello"))
+                .size(16)
+                .color(TEXT_PRIMARY),
+            row![
+                clienthello_choice("auto", "settings.clienthello_auto"),
+                clienthello_choice("chrome", "settings.clienthello_chrome"),
+                clienthello_choice("firefox", "settings.clienthello_firefox"),
+                clienthello_choice("off", "settings.clienthello_off"),
+            ]
+            .spacing(10),
+            text(settings.loc.t("settings.clienthello_note"))
+                .size(12)
+                .color(TEXT_MUTED),
+        ]
+        .align_x(align)
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style);
+
     let dns_card = container(column![
         text(settings.loc.t("settings.dns")).size(16).color(TEXT_PRIMARY),
         text("DNS settings apply to the Android VPN. Desktop apps use system DNS and the local proxy; DNS settings are not configurable here.")
@@ -295,6 +331,7 @@ pub fn view<'a, Message: Clone + 'a>(
         mode_card,
         session_card,
         split_card,
+        clienthello_card,
         dns_card,
         preferences,
     ]

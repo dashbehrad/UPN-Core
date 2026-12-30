@@ -21,9 +21,11 @@ pub const SERVER_STATE_DIR: &str = "/etc/upn";
 const SERVER_CERTS_SUBDIR: &str = "certs";
 pub const DEFAULT_TUNNEL_SUBNET: &str = "10.88.0.0/24";
 pub const DEFAULT_TUNNEL_IPV6_PREFIX: &str = "fd88::";
-/// Default UDP port of the WebRTC Direct listener (not 443, so it is not
-/// mistaken for HTTPS and does not collide with a web server).
-pub const DEFAULT_WEBRTC_PORT: u16 = 3478;
+/// Default UDP port of the WebRTC Direct listener. 443 is the port least
+/// likely to be filtered on restrictive networks; it is UDP only, so it does
+/// not collide with an HTTPS (TCP 443) web server. The daemon binds it through
+/// CAP_NET_BIND_SERVICE (see server/service/upn-server.service).
+pub const DEFAULT_WEBRTC_PORT: u16 = 443;
 /// Default alternate WebRTC UDP ports, offered when the main one is blocked.
 /// 8443 and 2053 are the usual "second choice" ports (8443 is in many
 /// corporate allow-lists; 2053 is Cloudflare's alternate HTTPS port), both
@@ -1238,36 +1240,36 @@ mod tests {
 
     #[test]
     fn firewall_plans_are_backend_specific() {
-        let ufw = super::firewall_plan("ufw", &[3478]);
+        let ufw = super::firewall_plan("ufw", &[443]);
         assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
-        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3478/udp"]));
-        let nft = super::firewall_plan("nft", &[3478]);
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "443/udp"]));
+        let nft = super::firewall_plan("nft", &[443]);
         assert!(nft.iter().any(|cmd| cmd.iter().any(|arg| arg == "delete")));
         assert_eq!(
-            super::firewall_plan("none", &[3478]),
+            super::firewall_plan("none", &[443]),
             Vec::<Vec<String>>::new()
         );
     }
 
     #[test]
     fn firewall_plans_open_only_webrtc_udp_ports() {
-        let ufw = super::firewall_plan("ufw", &[3478, 8443, 2053]);
+        let ufw = super::firewall_plan("ufw", &[443, 8443, 2053]);
         assert_eq!(ufw[0], vec!["ufw", "allow", "OpenSSH"]);
-        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "3478/udp"]));
+        assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "443/udp"]));
         assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "8443/udp"]));
         assert!(ufw.iter().any(|cmd| cmd == &["ufw", "allow", "2053/udp"]));
         assert!(!ufw
             .iter()
             .any(|cmd| cmd.iter().any(|a| a.ends_with("/tcp") && a != "22/tcp")));
 
-        let fwd = super::firewall_plan("firewalld", &[3478]);
+        let fwd = super::firewall_plan("firewalld", &[443]);
         assert!(fwd
             .iter()
-            .any(|cmd| cmd == &["firewall-cmd", "--permanent", "--add-port=3478/udp"]));
+            .any(|cmd| cmd == &["firewall-cmd", "--permanent", "--add-port=443/udp"]));
         assert_eq!(fwd.last().unwrap(), &vec!["firewall-cmd", "--reload"]);
 
-        let nft = super::firewall_plan("nft", &[3478, 8443, 2053]);
-        for port in ["3478", "8443", "2053"] {
+        let nft = super::firewall_plan("nft", &[443, 8443, 2053]);
+        for port in ["443", "8443", "2053"] {
             assert!(nft.iter().any(|cmd| {
                 cmd.windows(4)
                     .any(|w| w == ["udp", "dport", port, "accept"])
@@ -1279,9 +1281,9 @@ mod tests {
 
     #[test]
     fn alternate_udp_port_defaults_and_list_parsing() {
-        // Default policy (M7): 3478 is the primary, 8443 and 2053 are the
+        // Default policy (M7): 443 is the primary, 8443 and 2053 are the
         // alternates offered by the installer.
-        assert_eq!(super::DEFAULT_WEBRTC_PORT, 3478);
+        assert_eq!(super::DEFAULT_WEBRTC_PORT, 443);
         assert_eq!(super::DEFAULT_WEBRTC_ALT_PORTS, [8443, 2053]);
         assert_eq!(
             super::parse_udp_port_list("8443,2053").unwrap(),
@@ -1310,8 +1312,8 @@ mod tests {
 
     #[test]
     fn uninstall_plan_is_idempotent_and_purge_is_scoped() {
-        let normal = super::uninstall_plan(false, "ufw", &[3478]);
-        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(3478)));
+        let normal = super::uninstall_plan(false, "ufw", &[443]);
+        assert!(normal.contains(&super::UninstallAction::RemoveUfwPort(443)));
         assert!(!normal.contains(&super::UninstallAction::RemovePath("/etc/upn")));
         let purge = super::uninstall_plan(true, "nft", &[]);
         assert!(purge.contains(&super::UninstallAction::RemovePath("/etc/upn")));
@@ -1361,7 +1363,7 @@ mod tests {
             "public_endpoint": "203.0.113.5",
             "network_interface": "eth0",
             "role": "gateway",
-            "webrtc_port": 3478,
+            "webrtc_port": 443,
             "webrtc_alt_ports": [8443, 2053],
             "webrtc_dtls_cert_path": "/etc/upn/certs/webrtc_dtls_cert.pem",
             "webrtc_dtls_key_path": "/etc/upn/certs/webrtc_dtls_key.pem",
@@ -1376,12 +1378,12 @@ mod tests {
             "server_peer_id": "peer-1"
         }"#;
         let cfg: super::ServerConfig = serde_json::from_str(v2).unwrap();
-        assert_eq!(cfg.webrtc_port, Some(3478));
+        assert_eq!(cfg.webrtc_port, Some(443));
         assert_eq!(cfg.webrtc_alt_ports, vec![8443, 2053]);
         assert_eq!(cfg.mtu, 1280);
         // Round-trip keeps the Go core's field names and writes no legacy keys.
         let json = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(json["webrtc_port"], 3478);
+        assert_eq!(json["webrtc_port"], 443);
         assert_eq!(json["webrtc_alt_ports"][0], 8443);
         assert_eq!(json["webrtc_alt_ports"][1], 2053);
         assert_eq!(json["mtu"], 1280);

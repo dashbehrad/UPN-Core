@@ -105,4 +105,43 @@ public class TunnelSettingsFormTest {
         TunnelSettingsForm.Result auto = TunnelSettingsForm.validate("", false, "auto");
         assertFalse(auto.differsFrom(0, false, ""));
     }
+
+    @Test
+    public void clientHelloProfileIsNormalisedLikeTheGoCore() {
+        assertEquals("auto", TunnelSettingsForm.normalizeClientHello(""));
+        assertEquals("auto", TunnelSettingsForm.normalizeClientHello(null));
+        assertEquals("auto", TunnelSettingsForm.normalizeClientHello(" random "));
+        assertEquals("chrome", TunnelSettingsForm.normalizeClientHello("Chromium"));
+        assertEquals("firefox", TunnelSettingsForm.normalizeClientHello("mozilla"));
+        assertEquals("off", TunnelSettingsForm.normalizeClientHello("OFF"));
+        assertNull(TunnelSettingsForm.normalizeClientHello("safari"));
+        TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1200", false, "", "Firefox");
+        assertTrue(r.isValid());
+        assertEquals("firefox", r.clientHello);
+        assertEquals("auto", TunnelSettingsForm.validate("", false, "").clientHello);
+    }
+
+    @Test
+    public void unknownClientHelloProfileIsReportedInsteadOfSaved() {
+        TunnelSettingsForm.Result r =
+                TunnelSettingsForm.validate("1200", false, "443", "safari");
+        assertFalse(r.isValid());
+        assertEquals(TunnelSettingsForm.ERROR_CLIENTHELLO, r.error);
+        assertEquals("auto", r.clientHello);
+        assertEquals("", r.endpointLock);
+        assertEquals(TunnelSettingsForm.ERROR_MTU,
+                TunnelSettingsForm.validate("1400", false, "", "safari").error);
+        assertEquals(TunnelSettingsForm.ERROR_ENDPOINT_LOCK,
+                TunnelSettingsForm.validate("", false, "8443 2053", "safari").error);
+    }
+
+    @Test
+    public void clientHelloChangeIsDetected() {
+        TunnelSettingsForm.Result r =
+                TunnelSettingsForm.validate("1200", true, "8443", "chrome");
+        assertFalse(r.differsFrom(1200, true, "8443", "chrome"));
+        assertTrue(r.differsFrom(1200, true, "8443", "auto"));
+        assertFalse(TunnelSettingsForm.validate("", false, "", "auto")
+                .differsFrom(0, false, "", ""));
+    }
 }

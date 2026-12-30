@@ -8,8 +8,9 @@ use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
 use crate::models::{
-    ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState, EndpointMemorySnapshot,
-    MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot,
+    ClientHelloState, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
+    EndpointMemorySnapshot, MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot,
+    StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -380,6 +381,18 @@ impl IpcClient {
             .await
     }
 
+    /// The DTLS ClientHello mimicry profile (`get_clienthello`): "auto"
+    /// (random captured Chrome or Firefox hello per session), "chrome",
+    /// "firefox" or "off" (plain pion hello), plus the accepted profiles.
+    pub async fn get_clienthello(&self) -> Result<ClientHelloState> {
+        self.call("get_clienthello", json!({})).await
+    }
+    /// Set the DTLS ClientHello mimicry profile (`set_clienthello`). Returns
+    /// the stored profile and the accepted profiles.
+    pub async fn set_clienthello(&self, profile: &str) -> Result<ClientHelloState> {
+        self.call("set_clienthello", json!({ "profile": profile }))
+            .await
+    }
     pub async fn set_split(&self, mode: &str, selected: &[String]) -> Result<StatusSnapshot> {
         self.call("set_split", json!({ "mode": mode, "selected": selected }))
             .await

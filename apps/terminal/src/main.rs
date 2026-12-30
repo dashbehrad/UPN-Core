@@ -57,6 +57,8 @@ enum Commands {
     Endpoints,
     /// Force one server endpoint (a port such as 8443, a host, or host:port); "auto" clears it
     EndpointLock { value: Option<String> },
+    /// Show or set the DTLS ClientHello mimicry profile: auto, chrome, firefox or off
+    ClientHello { value: Option<String> },
     /// Print application and Core versions
     Version,
     /// Server administration commands
@@ -256,6 +258,22 @@ async fn main() {
                 }
                 Err(e) => {
                     eprintln!("Endpoint lock failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Commands::ClientHello { value }) => {
+            let res = match value {
+                Some(v) => ipc.set_clienthello(&v).await,
+                None => ipc.get_clienthello().await,
+            };
+            match res {
+                Ok(state) => {
+                    println!("ClientHello profile: {}", state.clienthello);
+                    println!("Available profiles: {}", state.profiles.join(", "));
+                }
+                Err(e) => {
+                    eprintln!("ClientHello profile failed: {e}");
                     std::process::exit(1);
                 }
             }

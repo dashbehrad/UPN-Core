@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
@@ -125,6 +126,37 @@ func (c *Controller) SetEndpointLock(lock string) error {
 	return nil
 }
 
+// ClientHello returns the user's DTLS ClientHello mimicry profile ("auto",
+// "chrome", "firefox" or "off"). Empty stored settings mean "auto".
+func (c *Controller) ClientHello() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.clientHello == "" {
+		return clienthello.Auto
+	}
+	return c.clientHello
+}
+
+// SetClientHello sets the DTLS ClientHello mimicry profile: "auto" (random
+// Chrome or Firefox hello per session), "chrome", "firefox" or "off" (plain
+// pion hello). The value is validated, persisted in the endpoint memory file
+// and used by every later connect.
+func (c *Controller) SetClientHello(profile string) error {
+	norm, err := clienthello.Normalize(profile)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.memory != nil {
+		if err := c.memory.SetClientHello(norm); err != nil {
+			return err
+		}
+	}
+	c.clientHello = norm
+	return nil
+}
+
 // transportForDial returns the transport a connect attempt should use: a copy
 // of the WebRTC transport with the endpoint memory and the endpoint lock
 // attached, so the per-network learning applies to every dial.
@@ -133,6 +165,7 @@ func (c *Controller) transportForDial() transportiface.Transport {
 	tr := c.webrtcTransport
 	mem := c.memory
 	lock := c.endpointLock
+	hello := c.clientHello
 	c.mu.RUnlock()
 	if tr == nil {
 		return nil
@@ -142,6 +175,9 @@ func (c *Controller) transportForDial() transportiface.Transport {
 		cp.Memory = mem
 		if lock != "" {
 			cp.EndpointLock = lock
+		}
+		if hello != "" {
+			cp.ClientHelloProfile = hello
 		}
 		return &cp
 	}

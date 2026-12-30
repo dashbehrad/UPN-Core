@@ -118,6 +118,11 @@ type Config struct {
 	// "203.0.113.5:8443"). Empty or "auto"/"none" means automatic ordering.
 	// An invalid value is logged and ignored.
 	EndpointLock string
+	// ClientHelloProfile selects the browser family of the mimicked DTLS
+	// ClientHello: "auto" (default: Chrome or Firefox, random per session),
+	// "chrome", "firefox" or "off" (plain pion hello). Empty means "auto".
+	// An invalid value is logged and ignored.
+	ClientHelloProfile string
 
 	// Test hooks (not visible to gomobile).
 	includeLoopback bool

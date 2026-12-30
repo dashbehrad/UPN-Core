@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/controller"
 	"github.com/upn-network/upn/core/go/internal/dns"
@@ -392,6 +393,25 @@ func (s *Server) dispatch(req Request) Response {
 			return errResp("InvalidRequest", "error.invalid_request", err.Error())
 		}
 		return okResp(s.ctrl.EndpointMemory())
+	case "set_clienthello":
+		var p struct {
+			Profile string `json:"profile"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		if err := s.ctrl.SetClientHello(p.Profile); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		return okResp(map[string]any{
+			"clienthello": s.ctrl.ClientHello(),
+			"profiles":    clienthello.Profiles(),
+		})
+	case "get_clienthello":
+		return okResp(map[string]any{
+			"clienthello": s.ctrl.ClientHello(),
+			"profiles":    clienthello.Profiles(),
+		})
 	case "connect":
 		var p struct {
 			ProfileID string `json:"profile_id"`

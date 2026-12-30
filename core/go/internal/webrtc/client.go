@@ -16,6 +16,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 )
 
 // AuthOK is the server's answer to a successful AUTH.
@@ -75,13 +76,17 @@ type DialConfig struct {
 	// session it is taking over from, so its ufrag is new to the listener.
 	Slot int
 	// DTLSMimicry, when true, replaces the DTLS ClientHello with a captured
-	// browser ClientHello (github.com/Psiphon-Labs/covert-dtls), so a DPI box
-	// that fingerprints the handshake sees a Chrome/Firefox DTLS 1.2 hello
-	// instead of pion's. Only builds made with -tags covertdtls
-	// -modfile=go.covert.mod have it; other builds reject the flag (see
-	// MimicryAvailable). The server side is unchanged: only the client's
+	// browser ClientHello (internal/dtlsmimic, adapted from
+	// Psiphon-Labs/covert-dtls), so a DPI box that fingerprints the handshake
+	// sees a Chrome/Firefox DTLS 1.2 hello instead of pion's. The family is
+	// chosen by ClientHelloProfile ("auto", "chrome", "firefox"); "off"
+	// disables it. The server side is unchanged: only the client's
 	// ClientHello is mimicked.
 	DTLSMimicry bool
+	// ClientHelloProfile selects the browser family of the mimicked
+	// ClientHello: "auto" (default: Chrome or Firefox, random per session),
+	// "chrome", "firefox" or "off". Only used when DTLSMimicry is true.
+	ClientHelloProfile string
 	// ClientHelloHook, when set, replaces the DTLS ClientHello message before
 	// it is sent. DTLSMimicry sets it; tests and experiments can set it
 	// directly.
@@ -185,11 +190,17 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	}
 	creds := DeriveCredentialsSlot(cfg.ClientID, cfg.Key, WindowFor(now), cfg.Slot)
 	if cfg.DTLSMimicry && cfg.ClientHelloHook == nil {
-		hook, err := newMimicryHook()
+		profile, err := clienthello.Normalize(cfg.ClientHelloProfile)
 		if err != nil {
 			return nil, err
 		}
-		cfg.ClientHelloHook = hook
+		if profile != clienthello.Off {
+			hook, err := newMimicryHook(profile)
+			if err != nil {
+				return nil, err
+			}
+			cfg.ClientHelloHook = hook
+		}
 	}
 	// The client owns its UDP socket so it can size the kernel buffers: the
 	// default ~208 KiB receive buffer overflows under a tun burst (measured in

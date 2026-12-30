@@ -242,6 +242,17 @@ pub struct EndpointMemorySnapshot {
     pub candidates: Vec<EndpointCandidateSummary>,
 }
 
+/// `get_clienthello` / `set_clienthello` payload: the active DTLS ClientHello
+/// mimicry profile ("auto", "chrome", "firefox" or "off") and the accepted
+/// profiles.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClientHelloState {
+    #[serde(default)]
+    pub clienthello: String,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+}
+
 /// `get_stats` payload: controller session state plus the active session's
 /// per-hop counters.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -209,6 +209,7 @@ struct UpnDesktopApp {
     last_core_launch: Instant,
     split_selected_input: String,
     split_input_touched: bool,
+    clienthello: String,
     retry_requested: bool,
     retry_pending: bool,
     retry_attempts: u32,
@@ -231,6 +232,8 @@ enum Message {
     SelectSplitMode(String),
     SplitSelectedChanged(String),
     SaveSplit,
+    SelectClientHello(String),
+    ClientHelloResult(Result<upn_shared::ClientHelloState, String>),
     RunDiagnostics,
     SearchChanged(String),
     UriChanged(String),
@@ -249,6 +252,7 @@ enum Message {
         Result<MetricsSnapshot, String>,
         Result<Vec<ProfileSummary>, String>,
         Result<StatsSnapshot, String>,
+        Option<upn_shared::ClientHelloState>,
     ),
     ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
@@ -279,6 +283,7 @@ impl UpnDesktopApp {
             last_core_launch: Instant::now(),
             split_selected_input: String::new(),
             split_input_touched: false,
+            clienthello: "auto".to_string(),
             retry_requested: false,
             retry_pending: false,
             retry_attempts: 0,
@@ -342,17 +347,19 @@ impl UpnDesktopApp {
                                 Err(msg.clone()),
                                 Err(msg.clone()),
                                 Err(msg),
+                                None,
                             );
                         }
                         let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
                         let stt = ipc.get_stats().await.map_err(|e| e.to_string());
-                        (st, mt, pr, stt)
+                        let ch = ipc.get_clienthello().await.ok();
+                        (st, mt, pr, stt, ch)
                     },
-                    |(st, mt, pr, stt)| Message::Polled(st, mt, pr, stt),
+                    |(st, mt, pr, stt, ch)| Message::Polled(st, mt, pr, stt, ch),
                 );
             }
-            Message::Polled(st, mt, pr, stt) => {
+            Message::Polled(st, mt, pr, stt, ch) => {
                 let core_ok = st.is_ok();
                 let status_err = st.as_ref().err().cloned();
                 let was_connected = self.status.state.is_operational();
@@ -396,6 +403,11 @@ impl UpnDesktopApp {
                 }
                 if let Ok(s) = stt {
                     self.stats = s;
+                }
+                if let Some(c) = ch {
+                    if !c.clienthello.is_empty() {
+                        self.clienthello = c.clienthello;
+                    }
                 }
                 if core_ok {
                     if self
@@ -537,6 +549,31 @@ impl UpnDesktopApp {
                 self.split_selected_input = value;
                 self.split_input_touched = true;
             }
+            Message::SelectClientHello(profile) => {
+                self.clienthello = profile.clone();
+                self.feedback = None;
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.set_clienthello(&profile)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ClientHelloResult,
+                );
+            }
+            Message::ClientHelloResult(res) => match res {
+                Ok(state) => {
+                    if !state.clienthello.is_empty() {
+                        self.clienthello = state.clienthello;
+                    }
+                    self.feedback = None;
+                }
+                Err(err) => {
+                    self.feedback = Some(err);
+                    return Task::done(Message::Tick);
+                }
+            },
             Message::SaveSplit => {
                 let mode = self.status.split_mode.clone();
                 let selected = parse_split_selected(&self.split_selected_input);
@@ -706,6 +743,7 @@ impl UpnDesktopApp {
                         .unwrap_or(""),
                     split_mode: &self.status.split_mode,
                     split_selected_input: &self.split_selected_input,
+                    clienthello: &self.clienthello,
                     prefs: &self.prefs,
                     feedback: self.feedback.as_deref(),
                 },
@@ -716,6 +754,7 @@ impl UpnDesktopApp {
                     on_save_split: Message::SaveSplit,
                     on_toggle_tray: Box::new(Message::ToggleTray),
                     on_toggle_reconnect: Box::new(Message::ToggleReconnect),
+                    on_select_clienthello: Box::new(Message::SelectClientHello),
                 },
             ),
         };

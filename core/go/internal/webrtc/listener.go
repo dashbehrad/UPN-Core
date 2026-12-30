@@ -38,7 +38,7 @@ const (
 
 // ListenerConfig configures the server side.
 type ListenerConfig struct {
-	Addr            string // UDP4 listen address; default "0.0.0.0:3478"
+	Addr            string // UDP4 listen address; default "0.0.0.0:443"
 	Registry        *Registry
 	Identity        *Identity // optional; generated when nil
 	MTU             int
@@ -119,7 +119,7 @@ func Listen(cfg ListenerConfig) (*Listener, error) {
 		return nil, errors.New("webrtc: listener needs a registry")
 	}
 	if cfg.Addr == "" {
-		cfg.Addr = "0.0.0.0:3478"
+		cfg.Addr = "0.0.0.0:443"
 	}
 	if cfg.AuthTimeout <= 0 {
 		cfg.AuthTimeout = 10 * time.Second

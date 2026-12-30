@@ -81,7 +81,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
                     }
                     Some(port) => format!("WebRTC UDP: {port}"),
                     None => {
-                        "WebRTC UDP: not configured (set webrtc_port, e.g. 3478, in server.json)"
+                        "WebRTC UDP: not configured (set webrtc_port, e.g. 443, in server.json)"
                             .to_string()
                     }
                 }),

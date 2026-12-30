@@ -24,10 +24,18 @@ Third-party components
 ----------------------
 
 UPN-Core depends on third-party modules listed in core/go/go.mod and
-Cargo.toml (at the repository root) and, for the optional covert-dtls build,
-in core/go/go.covert.mod. They keep their own licenses. In particular, the
-WebRTC stack is built on Pion (github.com/pion/webrtc/v4 and its
-dependencies, MIT), the optional DTLS ClientHello mimicry uses
-Psiphon-Labs/covert-dtls (go.covert.mod, not part of the default build), and
-the Android app uses Bouncy Castle (bcprov-jdk18on, MIT-style Bouncy Castle
-license).
+Cargo.toml (at the repository root). They keep their own licenses. In
+particular, the WebRTC stack is built on Pion (github.com/pion/webrtc/v4 and
+its dependencies, MIT), and the Android app uses Bouncy Castle
+(bcprov-jdk18on, MIT-style Bouncy Castle license).
+
+Vendored source
+---------------
+
+core/go/internal/dtlsmimic is vendored from Psiphon-Labs/covert-dtls
+(https://github.com/Psiphon-Labs/covert-dtls, MIT). Its license is kept at
+core/go/internal/dtlsmimic/LICENSE. The code is compiled into every build and
+is used to shape the client's DTLS ClientHello. Local changes: import paths
+rewritten to this module, a local xorshift128+ generator replaces the GPL
+PRNG from Psiphon, and the Chrome/Firefox fingerprint family lists were added
+(fingerprints/families.go).

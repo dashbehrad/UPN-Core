@@ -41,10 +41,8 @@ jobs:
           python -m pip install --quiet pillow
           python -c "from PIL import Image; img = Image.open('assets/upn-logo.png'); sizes = [(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)]; img.save('assets/upn-logo.ico', format='ICO', sizes=sizes); img.save('packaging/windows/dist/upn-logo.ico', format='ICO', sizes=sizes)"
       # WebRTC-only daemon (M8): no legacy WSS/TCP listeners and no TLS cert or
-      # server.pin are generated. The release binary uses standard pion DTLS;
-      # the optional covert-dtls ClientHello mimicry is an opt-in build
-      # (`go build -tags covertdtls -modfile=go.covert.mod ./cmd/upnd`) and is
-      # intentionally not shipped in the default installer.
+      # server.pin are generated. The DTLS ClientHello mimicry is vendored in
+      # internal/dtlsmimic and always compiled in (default profile "auto").
       - name: Build Go Core Daemon (upnd.exe)
         working-directory: core/go
         shell: pwsh
@@ -124,9 +122,9 @@ jobs:
             libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
             libwayland-dev libudev-dev
       # WebRTC-only daemon (M8): the only tunnel transport is WebRTC over UDP
-      # (webrtc_port in server.json, default 3478, alternates 8443/2053). The
-      # release binary uses standard pion DTLS; covert-dtls is opt-in and built
-      # separately with `-tags covertdtls -modfile=go.covert.mod`.
+      # (webrtc_port in server.json, default 443, alternates 8443/2053). The
+      # DTLS ClientHello mimicry is vendored in internal/dtlsmimic and always
+      # compiled in (default profile "auto").
       - name: Build upnd (Go Core)
         working-directory: core/go
         run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} go build -ldflags="-s -w" -o "../../upnd-linux-${{ matrix.arch }}" ./cmd/upnd

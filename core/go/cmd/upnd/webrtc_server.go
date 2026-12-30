@@ -140,7 +140,7 @@ var webrtcListeners struct {
 // transport, so a config without webrtc_port is an error, not a no-op.
 func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnelGetter, policy netpolicy.Policy, upstreams []string, clients *clientStore, limiter *ipLimiter, maxPeers int) {
 	if cfg.WebrtcPort == nil || *cfg.WebrtcPort == 0 {
-		log.Printf("error: %s has no webrtc_port; WebRTC is the only tunnel transport (set webrtc_port, e.g. 3478)", cfgPath)
+		log.Printf("error: %s has no webrtc_port; WebRTC is the only tunnel transport (set webrtc_port, e.g. 443)", cfgPath)
 		return
 	}
 	certPath := strings.TrimSpace(cfg.WebrtcDTLSCertPath)

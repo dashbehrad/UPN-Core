@@ -66,7 +66,7 @@ sha256sum --ignore-missing -c checksums.txt
 sudo bash install.sh
 ```
 
-The wizard configures the server, applies firewall rules using the available supported backend (ufw, firewalld, or nftables) for the server's UDP port (default `3478`, alternates `8443` and `2053`), lets `upnd` generate its WebRTC identity and DTLS certificate under `/etc/upn/certs`, and prints the enrollment profile. Protect the printed profile while transferring it to clients.
+The wizard configures the server, applies firewall rules using the available supported backend (ufw, firewalld, or nftables) for the server's UDP port (default `443`, alternates `8443` and `2053`), lets `upnd` generate its WebRTC identity and DTLS certificate under `/etc/upn/certs`, and prints the enrollment profile. Protect the printed profile while transferring it to clients.
 
 The installer also raises the kernel UDP socket buffer limits that the WebRTC sockets use: it writes `/etc/sysctl.d/99-upn.conf` with `net.core.rmem_max=4194304` and `net.core.wmem_max=4194304` (4 MiB, matching the core's `SetReadBuffer` 4 MiB / `SetWriteBuffer` 1 MiB in `core/go/internal/webrtc/settings.go`) and applies it with `sysctl -p`. This is idempotent and runs on every install and update. Where `/etc/sysctl.d` is absent, or `sysctl` cannot write `/proc/sys` (containers, read-only `/proc/sys`), the installer prints a warning and continues; `upnd` still runs with the kernel's default buffer limits.
 
@@ -132,15 +132,15 @@ Download `UPN-Android-v1.0.apk` from the [latest release](https://github.com/das
 
 ## Transport
 
-UPN is WebRTC-only. The server listens on a single UDP port (`webrtc_port`, default `3478`; alternates `8443` and `2053` are supported by config, installer and profiles) and accepts WebRTC Direct-style sessions: the client synthesizes the server's SDP from the `upn://v2` profile (server IPv4 address, UDP port and DTLS certificate fingerprint), sends a STUN binding request whose ICE credentials are derived from the client's auth token, and the server creates the session on that first STUN request. No traffic is forwarded until the client authenticates on the control channel, bound to both DTLS fingerprints. The server verifies the STUN request's `MESSAGE-INTEGRITY` against the token-derived password before it creates a session object, and each client can hold at most 4 live sessions on the server (the oldest is evicted beyond that); revoking a client closes its live sessions.
+UPN is WebRTC-only. The server listens on a single UDP port (`webrtc_port`, default `443`; alternates `8443` and `2053` are supported by config, installer and profiles) and accepts WebRTC Direct-style sessions: the client synthesizes the server's SDP from the `upn://v2` profile (server IPv4 address, UDP port and DTLS certificate fingerprint), sends a STUN binding request whose ICE credentials are derived from the client's auth token, and the server creates the session on that first STUN request. No traffic is forwarded until the client authenticates on the control channel, bound to both DTLS fingerprints. The server verifies the STUN request's `MESSAGE-INTEGRITY` against the token-derived password before it creates a session object, and each client can hold at most 4 live sessions on the server (the oldest is evicted beyond that); revoking a client closes its live sessions.
 
 Inside the session, data travels over four kinds of data channels: `ctrl` (control and authentication), `tun` (unreliable, unordered IP packets for TUN mode), `dns` (DNS queries) and `s-N` streams (TCP streams used by the local SOCKS5/HTTP proxy and Android's stream path). The tunnel MTU is 1100–1280 bytes (default 1280, the IPv6 minimum link MTU) with MSS clamping at MTU − 40 (1240 at 1280); IPv6 on the tunnel interface is disabled (the server writes `disable_ipv6=1` on the tunnel interface before bringing it up and its firewall rules drop IPv6 tunnel traffic; Android has no IPv6 address or route). A full-size 1280-byte packet is split into two SCTP chunks by pion's fixed 1191-byte SCTP outbound MTU.
 
-There is no TCP, TLS or WebSocket listener in `upnd`, no hidden TCP fallback, and no DPI transport controls. An optional build tag (`covertdtls`, using `go.covert.mod`) enables covert-dtls ClientHello mimicry for the DTLS handshake; the default release binaries use standard DTLS and do not depend on it.
+There is no TCP, TLS or WebSocket listener in `upnd`, no hidden TCP fallback, and no DPI transport controls. The client's first DTLS flight is a captured browser DTLS 1.2 ClientHello: the mimicry code is vendored in `core/go/internal/dtlsmimic` (adapted from Psiphon-Labs/covert-dtls, MIT) and compiled into every build. The **ClientHello profile** setting picks which browser family the hello pretends to be: `auto` (default, a random captured Chrome or Firefox hello on every connect), `chrome`, `firefox`, or `off` (pion's plain hello). Only the client's first flight changes; the certificate, key exchange, fingerprint pinning and AUTH are pion's and the server side is unchanged. On Android the profile is in the Tunnel Defaults card, on desktop in Settings, and on the CLI with `upn clienthello [auto|chrome|firefox|off]`. The stored profile is kept in `endpoint-memory.json` next to the endpoint lock; `UPN_DTLS_CLIENTHELLO` sets it for a process with no stored setting and the legacy `UPN_WEBRTC_DTLS_MIMICRY=0` forces it off.
 
 ## Endpoint memory
 
-Port `3478` can be blocked on some networks while the alternate ports (`8443`, `2053`) work, or the other way round. UPN therefore remembers, **per network**, which of the profile's server endpoints works and how fast it was. The memory is kept by the Go core, so the Windows desktop client, the Linux CLI/core and the Android app (through the gomobile bindings) all share the same logic.
+Port `443` can be blocked on some networks while the alternate ports (`8443`, `2053`) work, or the other way round. UPN therefore remembers, **per network**, which of the profile's server endpoints works and how fast it was. The memory is kept by the Go core, so the Windows desktop client, the Linux CLI/core and the Android app (through the gomobile bindings) all share the same logic.
 
 - **What is recorded.** For each endpoint of the profile (address:port) on the current network: attempts, successes, failures, a success rate, an exponential moving average of the connect latency (EMA, weight 0.30 on the newest sample) and the time of the last success.
 - **Ordering.** On the next connect the endpoint that succeeded on this network is tried first, then the others by success rate and EMA. An endpoint that keeps failing is put in a cooldown (15 s after one failure, doubling with each consecutive failure up to 2 min) and moved behind the healthy ones, but it is never removed from the profile. An endpoint with no history keeps the profile's order.
@@ -159,7 +159,7 @@ Split tunneling controls which applications use the tunnel where supported by th
 
 ## Server administration
 
-The server wizard applies firewall rules (UDP only) through the available ufw, firewalld, or nftables backend. `server.json` needs only the WebRTC settings: `webrtc_port` (default 3478), optional `webrtc_alt_ports`, `public_endpoint`, and optionally `webrtc_dtls_cert_path`/`webrtc_dtls_key_path`. Legacy keys (`ws_port`, `tcp_tls_port`, `quic_port`, `relay_port`, `tls_cert_path`, `tls_key_path`) are ignored with a startup warning; no legacy TLS certificate or `server.pin` is generated anymore. The tunnel subnet is `10.88.0.0/24`. `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened. `/etc/upn` and the files the wizard writes belong to `root:upn` (`0750` directories, `0640` files, `0770` for `/etc/upn/certs`) so the unprivileged `upn` service account can read its config and write its WebRTC identity, DTLS certificate and pin (`/etc/upn/certs/webrtc.pin`). `upnd` also answers DNS inside the tunnel on the tunnel gateway address (`10.88.0.1`), forwarding queries to the public resolvers in `dns_resolvers` (default `9.9.9.9` (Quad9) with `1.1.1.1` as the second entry and fallback, and DNS-over-HTTPS as a last resort), so clients do not depend on their carrier's DNS. Client records may carry `expires_at` (`upnd -add-client <name> -client-expires-days N`); an expired client cannot authenticate and the controller stops with stage `auth_rejected` on a permanent auth error. `upnd -add-client` updates `clients.json` under a lock with an atomic replace that keeps the file's owner and mode. Server forwarding rules are scoped to the tunnel interface and subnet with connection tracking.
+The server wizard applies firewall rules (UDP only) through the available ufw, firewalld, or nftables backend. `server.json` needs only the WebRTC settings: `webrtc_port` (default 443), optional `webrtc_alt_ports`, `public_endpoint`, and optionally `webrtc_dtls_cert_path`/`webrtc_dtls_key_path`. Legacy keys (`ws_port`, `tcp_tls_port`, `quic_port`, `relay_port`, `tls_cert_path`, `tls_key_path`) are ignored with a startup warning; no legacy TLS certificate or `server.pin` is generated anymore. The tunnel subnet is `10.88.0.0/24`. `/dev/net/tun` is managed as `0660 root:upn` through tmpfiles.d rather than made world-writable, and the systemd unit is hardened. `/etc/upn` and the files the wizard writes belong to `root:upn` (`0750` directories, `0640` files, `0770` for `/etc/upn/certs`) so the unprivileged `upn` service account can read its config and write its WebRTC identity, DTLS certificate and pin (`/etc/upn/certs/webrtc.pin`). `upnd` also answers DNS inside the tunnel on the tunnel gateway address (`10.88.0.1`), forwarding queries to the public resolvers in `dns_resolvers` (default `9.9.9.9` (Quad9) with `1.1.1.1` as the second entry and fallback, and DNS-over-HTTPS as a last resort), so clients do not depend on their carrier's DNS. Client records may carry `expires_at` (`upnd -add-client <name> -client-expires-days N`); an expired client cannot authenticate and the controller stops with stage `auth_rejected` on a permanent auth error. `upnd -add-client` updates `clients.json` under a lock with an atomic replace that keeps the file's owner and mode. Server forwarding rules are scoped to the tunnel interface and subnet with connection tracking.
 
 Common commands:
 
@@ -196,9 +196,6 @@ cd core/go
 go test ./...
 go build -o ../../bin/upnd ./cmd/upnd
 
-# Optional covert-dtls variant (separate module file)
-go build -tags covertdtls -modfile=go.covert.mod -o ../../bin/upnd-covert ./cmd/upnd
-
 # Rust workspace (from repository root)
 cargo build --release
 cargo test --workspace
@@ -214,7 +211,7 @@ The Linux distribution provides the CLI and core, not the GUI. Windows desktop f
 
 ## Testing and CI
 
-On every push and pull request, CI runs Go tests with the race detector, `go vet` and `gofmt` checks, builds and tests the covert-dtls tagged variant; Rust formatting, clippy and tests; Android unit tests and a debug build (after `gomobile bind`); and shell checks. These are automated checks, not substitutes for testing on physical Android devices, Windows hosts, and real networks.
+On every push and pull request, CI runs Go tests with the race detector (including the DTLS ClientHello mimicry tests in `internal/webrtc`), `go vet` and `gofmt` checks; Rust formatting, clippy and tests; Android unit tests and a debug build (after `gomobile bind`); and shell checks. These are automated checks, not substitutes for testing on physical Android devices, Windows hosts, and real networks.
 
 ## Android release signing and upgrade note
 
@@ -247,12 +244,12 @@ Create the keystore once with `keytool -genkeypair -keystore upn-release.jks -al
 - Profile DNS settings are applied on Android only; desktop DNS editing is not available.
 - Client authentication is token-based inside the DTLS session; mutual client key authentication is not implemented.
 - Old `upn://v1/...` profiles are rejected and must be reissued as `upn://v2/...` from the server.
-- Traffic shape is not hidden by padding; only the optional covert-dtls build changes the DTLS ClientHello.
+- Traffic shape is not hidden by padding; the DTLS ClientHello mimicry changes only the client's first DTLS flight (Chrome and Firefox DTLS 1.2 fingerprints; there is no iOS/Safari hello).
 - Android always asks for confirmation before installing an APK that did not come from Google Play; see [Installing the APK on Android](#installing-the-apk-on-android).
 
 ## Acknowledgements
 
-Thanks to [Psiphon-Labs/covert-dtls](https://github.com/Psiphon-Labs/covert-dtls) for the optional DTLS ClientHello mimicry.
+Thanks to [Psiphon-Labs/covert-dtls](https://github.com/Psiphon-Labs/covert-dtls) (MIT) for the DTLS ClientHello mimicry and browser fingerprints vendored in `core/go/internal/dtlsmimic`.
 
 Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for Android VPN/tunnel settings design.
 

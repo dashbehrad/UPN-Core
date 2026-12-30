@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
@@ -148,6 +149,10 @@ type Controller struct {
 	// endpointLock is the user's endpoint lock ("8443", "203.0.113.5:8443"),
 	// "" for automatic ordering. It is persisted in the memory file.
 	endpointLock string
+	// clientHello is the user's DTLS ClientHello mimicry profile ("auto",
+	// "chrome", "firefox", "off"); "" means "auto". It is persisted in the
+	// memory file next to the endpoint lock.
+	clientHello string
 
 	// tunPump is set while TUN mode is active: it moves packets between the
 	// OS TUN adapter (owned by c.tun) and c.session's tun channel.
@@ -188,6 +193,16 @@ func NewController() *Controller {
 	}
 	if !netmemory.Disabled() {
 		c.memory = netmemory.Open(netmemory.DefaultPath())
+		if stored := c.memory.ClientHello(); stored != "" {
+			if norm, err := clienthello.Normalize(stored); err == nil {
+				c.clientHello = norm
+				if wt, ok := c.webrtcTransport.(*webrtc.Transport); ok {
+					wt.ClientHelloProfile = norm
+				}
+			} else {
+				log.Printf("controller: ignoring stored ClientHello profile %q: %v", stored, err)
+			}
+		}
 	}
 	return c
 }

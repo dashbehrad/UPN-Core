@@ -10,16 +10,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
-// MimicryEnv is the environment variable that turns on the covert-dtls DTLS
-// ClientHello mimicry for transports built with -tags covertdtls
-// -modfile=go.covert.mod: "1" enables it. In a default build the variable is
-// ignored with a log line, because the code is not compiled in (see
-// mimicry_disabled.go).
-const MimicryEnv = "UPN_WEBRTC_DTLS_MIMICRY"
+// MimicryEnv is the legacy on/off switch of the DTLS ClientHello mimicry
+// (see clienthello.LegacyMimicryEnv): "0", "off", "false" or "no" forces the
+// profile "off". New code sets the family with clienthello.Env
+// (UPN_DTLS_CLIENTHELLO) or Transport.ClientHelloProfile.
+const MimicryEnv = clienthello.LegacyMimicryEnv
 
 // Transport implements transportiface.Transport on top of Dial: the controller
 // and LocalProxy only see the interface, the WebRTC Direct session setup stays
@@ -35,7 +35,7 @@ type Transport struct {
 	// EndpointStagger is how long Connect waits for one endpoint before it
 	// starts the next endpoint alongside it (M7). A filtered port (packets
 	// dropped, no ICMP error) never fails fast: without staggering, a blocked
-	// 3478 costs a full AuthTimeout before the alternate 8443 is tried. With
+	// 443 costs a full AuthTimeout before the alternate 8443 is tried. With
 	// staggering, the next endpoint starts after EndpointStagger and the first
 	// session that authenticates wins; the others are cancelled. Zero means
 	// the default (2 s); a negative value disables staggering (the next
@@ -61,20 +61,25 @@ type Transport struct {
 	// NewTransport fills it from UPN_ENDPOINT_LOCK; the controller sets it
 	// from the user's setting.
 	EndpointLock string
+	// ClientHelloProfile selects the browser family of the mimicked DTLS
+	// ClientHello ("auto", "chrome", "firefox", "off"; see
+	// internal/clienthello). Empty means auto. NewTransport fills it from the
+	// environment (UPN_DTLS_CLIENTHELLO, or the legacy UPN_WEBRTC_DTLS_MIMICRY
+	// switch); the controller, mobile and tests set it from the user's
+	// setting. It is applied to Dial in Connect.
+	ClientHelloProfile string
 }
 
 // NewTransport returns a Transport with the production defaults (loopback
-// candidates excluded, default ICE timeouts, DTLS ClientHello mimicry on when
-// UPN_WEBRTC_DTLS_MIMICRY=1 and the binary was built with -tags covertdtls).
+// candidates excluded, default ICE timeouts, DTLS ClientHello mimicry on with
+// the profile from UPN_DTLS_CLIENTHELLO / UPN_WEBRTC_DTLS_MIMICRY, default
+// "auto": a random captured Chrome or Firefox hello per session).
 func NewTransport() *Transport {
 	t := &Transport{}
-	if v := os.Getenv(MimicryEnv); v != "" && v != "0" {
-		if MimicryAvailable {
-			t.Dial.DTLSMimicry = true
-		} else {
-			log.Printf("webrtc: %s is set but this binary was built without -tags covertdtls; DTLS ClientHello mimicry stays off", MimicryEnv)
-		}
-	}
+	profile := clienthello.FromEnv()
+	t.ClientHelloProfile = profile
+	t.Dial.ClientHelloProfile = profile
+	t.Dial.DTLSMimicry = profile != clienthello.Off
 	if v := strings.TrimSpace(os.Getenv(netmemory.LockEnv)); v != "" {
 		if norm, err := netmemory.NormalizeLock(v); err == nil {
 			t.EndpointLock = norm
@@ -174,6 +179,12 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 	start := func(i int) {
 		ep := endpoints[i]
 		dcfg := t.Dial
+		if p := t.ClientHelloProfile; p != "" {
+			// The transport's profile is authoritative: "off" disables the
+			// mimicry even when the Dial template was built with it on.
+			dcfg.ClientHelloProfile = p
+			dcfg.DTLSMimicry = p != clienthello.Off
+		}
 		dcfg.Endpoint = Endpoint{Addr: ep.Address, Port: ep.Port, Fingerprint: ep.Fingerprint}
 		dcfg.ClientID = cfg.ClientID
 		dcfg.Key = key
