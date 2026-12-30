@@ -91,6 +91,16 @@ func enrollClient(cfgPath, name, password string, expiresDays int, out io.Writer
 	}
 
 	clientsPath := filepath.Join(dir, "clients.json")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	// Review M15: serialize the read-modify-write so two concurrent
+	// `upnd -add-client` runs cannot drop each other's client record.
+	unlock, err := lockFile(clientsPath + ".lock")
+	if err != nil {
+		return fmt.Errorf("lock %s: %w", clientsPath, err)
+	}
+	defer unlock()
 	records, err := readClientRecordMaps(clientsPath)
 	if err != nil {
 		return err
@@ -165,9 +175,6 @@ func enrollClient(cfgPath, name, password string, expiresDays int, out io.Writer
 		return err
 	}
 	encoded = append(encoded, '\n')
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	if err := writeFileAtomic(clientsPath, encoded, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", clientsPath, err)
 	}

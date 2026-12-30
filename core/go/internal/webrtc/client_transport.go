@@ -117,13 +117,19 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 	if n == 1 {
 		stagger = -1
 	}
-
-	type attemptResult struct {
-		idx int
-		s   *Session
-		err error
+	// M7: exactly one attempt at a time may present the resume token. The
+	// server rotates the token on the first claim, so two staggered attempts
+	// carrying the same token would race: one claims the old lease and the
+	// other misses and allocates a fresh one, and whichever authenticates
+	// first wins. With a resume token the endpoints are therefore tried
+	// sequentially (the token is still valid for the next endpoint when an
+	// attempt never reached the server). A fresh connect, with no token to
+	// protect, keeps the staggered failover.
+	if cfg.ResumeToken != "" {
+		stagger = -1
 	}
-	results := make(chan attemptResult, n)
+
+	results := make(chan dialAttemptResult, n)
 	cancels := make([]context.CancelFunc, n)
 	start := func(i int) {
 		ep := cfg.Endpoints[i]
@@ -149,7 +155,7 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 		cancels[i] = cancel
 		go func() {
 			s, err := Dial(actx, dcfg)
-			results <- attemptResult{idx: i, s: s, err: err}
+			results <- dialAttemptResult{idx: i, s: s, err: err}
 		}()
 	}
 	cancelAll := func() {
@@ -193,20 +199,17 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 			active--
 			if r.err == nil {
 				// First session that authenticated wins; cancel the rest and
-				// close any other session that finished in the meantime.
+				// close every other session that finished or finishes now:
+				// a live loser would keep an ICE/DTLS session and a lease on
+				// the server that nobody uses (M7).
 				cancelAll()
-				for completed < started {
-					o := <-results
-					completed++
-					if o.s != nil {
-						_ = o.s.Close()
-					}
-				}
+				drainAttempts(results, started-completed)
 				return &clientSession{s: r.s}, nil
 			}
 			lastErr = r.err
 			if err := ctx.Err(); err != nil {
 				cancelAll()
+				drainAttempts(results, started-completed)
 				return nil, err
 			}
 			// A failed attempt frees its slot: start the next endpoint at once.
@@ -228,8 +231,32 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 			}
 			arm(started, active)
 		case <-ctx.Done():
+			// Cancel every attempt and drain the results: an attempt that
+			// authenticated just before the cancel arrived still hands back
+			// a live session, which must be closed, not dropped (M7).
 			cancelAll()
+			drainAttempts(results, started-completed)
 			return nil, ctx.Err()
+		}
+	}
+}
+
+// dialAttemptResult is the outcome of one endpoint attempt.
+type dialAttemptResult struct {
+	idx int
+	s   *Session
+	err error
+}
+
+// drainAttempts reads pending attempt results and closes every session that
+// succeeded. The winner of a race, or a session that authenticated while the
+// connect was being cancelled, would otherwise stay alive with its ICE/DTLS
+// state and server lease (M7). All attempts are already cancelled when this
+// is called, so each pending Dial returns promptly.
+func drainAttempts(results <-chan dialAttemptResult, pending int) {
+	for i := 0; i < pending; i++ {
+		if r := <-results; r.s != nil {
+			_ = r.s.Close()
 		}
 	}
 }

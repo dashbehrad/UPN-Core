@@ -2,7 +2,11 @@ package ipc
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +66,12 @@ type Server struct {
 	// passes the invoking user's path so the desktop app still finds the
 	// port when the elevated daemon runs as another administrator (M21).
 	portPath string
+	// loopback / loopbackPort / loopbackPortFile track the Windows loopback
+	// TCP IPC listener so Close can stop it and remove the advertised port
+	// file (review M14).
+	loopback         net.Listener
+	loopbackPort     int
+	loopbackPortFile string
 }
 
 // SetLoopbackPortPath overrides the loopback IPC port file location. It must
@@ -156,10 +168,107 @@ func (s *Server) ListenAndServeUnix(socketPath string) error {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.listener != nil {
-		return s.listener.Close()
+	var firstErr error
+	if s.loopback != nil {
+		if err := s.loopback.Close(); err != nil {
+			firstErr = err
+		}
+		s.loopback = nil
 	}
-	return nil
+	// Review M14: remove the advertised port file on shutdown, but only when it
+	// still names our port (another instance may have replaced it already).
+	if s.loopbackPortFile != "" {
+		if raw, err := os.ReadFile(s.loopbackPortFile); err == nil && strings.TrimSpace(string(raw)) == strconv.Itoa(s.loopbackPort) {
+			_ = os.Remove(s.loopbackPortFile)
+		}
+		s.loopbackPortFile = ""
+	}
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.listener = nil
+	}
+	return firstErr
+}
+
+// loopbackHello is the first line the server writes on the loopback TCP IPC
+// transport, and loopbackAuth is the client's answer (review M14).
+type loopbackHello struct {
+	Hello int    `json:"upn_ipc_hello"`
+	Nonce string `json:"nonce"`
+}
+
+type loopbackAuth struct {
+	Auth string `json:"upn_ipc_auth"`
+}
+
+type loopbackAuthResult struct {
+	OK bool `json:"upn_ipc_ok"`
+}
+
+const loopbackHandshakeTimeout = 5 * time.Second
+
+// LoopbackAuthMAC is the HMAC-SHA256 (hex) a loopback IPC client must return
+// for a server nonce. The token is the HMAC key, so a local process that grabs
+// a stale loopback port cannot answer the challenge and never receives the
+// token.
+func LoopbackAuthMAC(token, nonceHex string) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(nonceHex))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// readLineByteBounded reads one '\n'-terminated line without buffering past
+// it, so bytes of the following request are never swallowed.
+func readLineByteBounded(r io.Reader, max int) ([]byte, error) {
+	buf := make([]byte, 0, 128)
+	var b [1]byte
+	for len(buf) < max {
+		n, err := r.Read(b[:])
+		if n == 1 {
+			buf = append(buf, b[0])
+			if b[0] == '\n' {
+				return buf, nil
+			}
+		}
+		if err != nil {
+			return buf, err
+		}
+	}
+	return buf, errors.New("loopback IPC line too long")
+}
+
+// loopbackHandshake makes the server prove knowledge of the IPC token before
+// the client sends any authenticated request (review M14). A squatter on a
+// stale loopback port cannot produce HMAC(token, nonce), so the client aborts
+// without disclosing the token.
+func loopbackHandshake(conn net.Conn, authToken string) error {
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	nonceHex := hex.EncodeToString(nonce)
+	_ = conn.SetDeadline(time.Now().Add(loopbackHandshakeTimeout))
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	enc := json.NewEncoder(conn)
+	if err := enc.Encode(loopbackHello{Hello: 1, Nonce: nonceHex}); err != nil {
+		return err
+	}
+	line, err := readLineByteBounded(conn, 4096)
+	if err != nil {
+		return err
+	}
+	var a loopbackAuth
+	if err := json.Unmarshal(line, &a); err != nil {
+		_ = enc.Encode(loopbackAuthResult{OK: false})
+		return errors.New("invalid loopback auth line")
+	}
+	if subtle.ConstantTimeCompare([]byte(a.Auth), []byte(LoopbackAuthMAC(authToken, nonceHex))) != 1 {
+		_ = enc.Encode(loopbackAuthResult{OK: false})
+		return errors.New("loopback client failed the token challenge")
+	}
+	return enc.Encode(loopbackAuthResult{OK: true})
 }
 
 func (s *Server) handleConn(conn io.ReadWriteCloser) {
@@ -204,19 +313,42 @@ func (s *Server) handleConn(conn io.ReadWriteCloser) {
 
 		if req.Operation == "subscribe_events" {
 			ch := s.ctrl.Subscribe()
-			_ = enc.Encode(Response{
+			defer s.ctrl.Unsubscribe(ch)
+			if err := enc.Encode(Response{
 				RequestID:       req.RequestID,
 				ProtocolVersion: ProtocolVersion,
 				Success:         true,
 				Result:          map[string]string{"subscribed": "ok"},
-			})
-			for ev := range ch {
-				if err := enc.Encode(ev); err != nil {
-					break
+			}); err != nil {
+				return
+			}
+			// The connection is now a one-way event stream. Watch its read
+			// side too (L6): before this the goroutine only noticed a dead
+			// client when a write failed, so idle subscribers whose process
+			// had exited held their connection slots until an event happened.
+			// scanner.Scan returns on EOF or a read error (client gone) and
+			// this handler returns, releasing the slot.
+			gone := make(chan struct{})
+			go func() {
+				defer close(gone)
+				for scanner.Scan() {
+					// A subscriber sends nothing after subscribing; stray
+					// lines are ignored, EOF ends the subscription.
+				}
+			}()
+			for {
+				select {
+				case <-gone:
+					return
+				case ev, ok := <-ch:
+					if !ok {
+						return
+					}
+					if err := enc.Encode(ev); err != nil {
+						return
+					}
 				}
 			}
-			s.ctrl.Unsubscribe(ch)
-			return
 		}
 
 		resp := s.dispatch(req)

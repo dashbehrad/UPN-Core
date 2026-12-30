@@ -3,11 +3,14 @@ package profile
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
 )
@@ -57,6 +60,10 @@ type Store struct {
 	profiles map[string]*entry
 	activeID string
 	filePath string
+
+	// loadErr records why the profile store could not be read (review L7), so
+	// diagnostics can report it instead of the store silently looking empty.
+	loadErr error
 }
 
 func defaultStorePath() string {
@@ -87,16 +94,38 @@ func NewStore() *Store {
 	return s
 }
 
+// LoadError reports a problem reading the profile store at startup (for
+// example a corrupt or unreadable profiles.json). It is cleared by the next
+// successful save.
+func (s *Store) LoadError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadErr
+}
+
 func (s *Store) loadFromDisk() {
 	if s.filePath == "" {
 		return
 	}
 	raw, err := os.ReadFile(s.filePath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("warning: cannot read profile store %s: %v", s.filePath, err)
+			s.loadErr = err
+		}
 		return
 	}
 	var data persistedStore
 	if err := json.Unmarshal(raw, &data); err != nil {
+		// Review L7: a corrupt store must not look like "no profiles" without
+		// a trace. Keep the bytes for recovery and report the error.
+		backup := fmt.Sprintf("%s.corrupt-%d", s.filePath, time.Now().Unix())
+		if rerr := os.Rename(s.filePath, backup); rerr == nil {
+			log.Printf("warning: profile store %s is corrupt (%v); moved to %s", s.filePath, err, backup)
+		} else {
+			log.Printf("warning: profile store %s is corrupt (%v); backup to %s failed: %v", s.filePath, err, backup, rerr)
+		}
+		s.loadErr = err
 		return
 	}
 	for _, pe := range data.Entries {
@@ -122,9 +151,9 @@ func (s *Store) loadFromDisk() {
 	}
 }
 
-func (s *Store) saveToDiskLocked() {
+func (s *Store) saveToDiskLocked() error {
 	if s.filePath == "" {
-		return
+		return nil
 	}
 	entries := make([]persistedEntry, 0, len(s.profiles))
 	for _, e := range s.profiles {
@@ -144,12 +173,55 @@ func (s *Store) saveToDiskLocked() {
 		Entries:  entries,
 	}, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-		return
+	// Review L7: write to a temp file, fsync and rename so a crash or power
+	// loss never leaves a half-written profiles.json, and return the error
+	// instead of dropping it.
+	if err := writeStoreFileAtomic(s.filePath, payload, 0o600); err != nil {
+		return err
 	}
-	_ = os.WriteFile(s.filePath, payload, 0o600)
+	s.loadErr = nil
+	return nil
+}
+
+// writeStoreFileAtomic replaces path with data via a synced temp file and a
+// rename in the same directory.
+func writeStoreFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".profiles-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// Best effort: persist the rename itself.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (s *Store) Import(p config.CanonicalProfile) (Summary, error) {
@@ -176,7 +248,9 @@ func (s *Store) Import(p config.CanonicalProfile) (Summary, error) {
 	if s.activeID == "" {
 		s.activeID = p.ProfileID
 	}
-	s.saveToDiskLocked()
+	if err := s.saveToDiskLocked(); err != nil {
+		return Summary{}, fmt.Errorf("save profile store: %w", err)
+	}
 	return s.toSummary(s.profiles[p.ProfileID]), nil
 }
 
@@ -203,7 +277,9 @@ func (s *Store) Select(profileID string) error {
 		return ErrProfileNotFound
 	}
 	s.activeID = profileID
-	s.saveToDiskLocked()
+	if err := s.saveToDiskLocked(); err != nil {
+		return fmt.Errorf("save profile store: %w", err)
+	}
 	return nil
 }
 
@@ -223,7 +299,9 @@ func (s *Store) Remove(profileID string) error {
 		}
 	}
 	delete(s.profiles, profileID)
-	s.saveToDiskLocked()
+	if err := s.saveToDiskLocked(); err != nil {
+		return fmt.Errorf("save profile store: %w", err)
+	}
 	return nil
 }
 
@@ -245,7 +323,9 @@ func (s *Store) MarkConnected(profileID string, ts int64) {
 	defer s.mu.Unlock()
 	if e, ok := s.profiles[profileID]; ok {
 		e.lastConnectedAt = ts
-		s.saveToDiskLocked()
+		if err := s.saveToDiskLocked(); err != nil {
+			log.Printf("warning: save profile store: %v", err)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -681,6 +682,28 @@ func TestReconnectAfterServerSessionKilled(t *testing.T) {
 	}
 	if err := sessions[0].Close(); err != nil {
 		t.Fatalf("close server session: %v", err)
+	}
+	// Review L11: as soon as the session dies the client must stop reporting
+	// it as connected and refuse packets with errNoSession until the
+	// reconnect completes.
+	probePkt := ipv4Packet([4]byte{10, 88, 0, 1}, [4]byte{1, 1, 1, 1}, 0x4242, []byte("l11"))
+	sawDisconnected := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var cur statsPayload
+		_ = json.Unmarshal([]byte(s.Stats()), &cur)
+		if cur.Connected {
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		sawDisconnected = true
+		if err := s.SendTun(probePkt); !errors.Is(err, errNoSession) {
+			t.Fatalf("SendTun during reconnect = %v, want errNoSession", err)
+		}
+		break
+	}
+	if !sawDisconnected {
+		t.Fatal("Stats kept reporting connected=true after the server session was closed (L11)")
 	}
 	events.waitFor(t, "reconnect to data_plane_operational", 25*time.Second, func(ev []stateEvent) bool {
 		n := 0

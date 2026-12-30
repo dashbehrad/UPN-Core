@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"log"
@@ -115,6 +116,12 @@ type clientStore struct {
 	size int64
 	recs []clientRecord
 	ok   bool
+
+	// Review M15: remember the version of clients.json that failed to load so
+	// the last good list keeps being served and the warning is logged once.
+	failed  bool
+	badMod  time.Time
+	badSize int64
 }
 
 func newClientStore(path string) *clientStore {
@@ -124,10 +131,19 @@ func newClientStore(path string) *clientStore {
 func (s *clientStore) snapshot() []clientRecord {
 	info, err := os.Stat(s.path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.mu.Lock()
+			s.recs = nil
+			s.ok = false
+			s.failed = false
+			s.mu.Unlock()
+			return nil
+		}
 		s.mu.Lock()
-		s.recs = nil
-		s.ok = false
-		s.mu.Unlock()
+		defer s.mu.Unlock()
+		if s.ok {
+			return s.recs
+		}
 		return nil
 	}
 	s.mu.Lock()
@@ -135,15 +151,20 @@ func (s *clientStore) snapshot() []clientRecord {
 	if s.ok && info.ModTime().Equal(s.mod) && info.Size() == s.size {
 		return s.recs
 	}
+	if s.failed && info.ModTime().Equal(s.badMod) && info.Size() == s.badSize {
+		return s.recs
+	}
 	recs, err := loadClientRecords(s.path)
 	if err != nil {
-		log.Printf("warning: cannot load clients file %s: %v", s.path, err)
-		s.recs = nil
-		s.ok = false
-		return nil
+		log.Printf("warning: cannot load clients file %s: %v (keeping %d previously loaded client(s))", s.path, err, len(s.recs))
+		s.failed = true
+		s.badMod = info.ModTime()
+		s.badSize = info.Size()
+		return s.recs
 	}
 	s.recs = recs
 	s.ok = true
+	s.failed = false
 	s.mod = info.ModTime()
 	s.size = info.Size()
 	return recs
@@ -336,6 +357,14 @@ func startServerListeners(cfgPath string) {
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	// Review M15: replacing the file with a root-owned temp file would leave
+	// clients.json unreadable to the unprivileged upn service after
+	// `sudo upnd -add-client`. Keep the existing file's mode and owner.
+	uid, gid := -1, -1
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+		uid, gid = fileOwner(fi)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".upn-tmp-*")
 	if err != nil {
 		return err
@@ -343,6 +372,10 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := chownFile(tmp, uid, gid); err != nil {
 		_ = tmp.Close()
 		return err
 	}

@@ -236,24 +236,91 @@ func (p *LocalProxy) handleSOCKS5(ctx context.Context, client net.Conn, br *bufi
 	p.relay(client, br, upstream)
 }
 
+const (
+	// maxHTTPLine bounds one request or header line read from a local client
+	// (L5): bufio.ReadString grows without limit, so a local process could
+	// make the proxy allocate gigabytes with one unterminated header line.
+	maxHTTPLine = 16 << 10
+	// maxHTTPHeaderBytes bounds the whole header block of one request.
+	maxHTTPHeaderBytes = 64 << 10
+)
+
+var errLineTooLong = errors.New("header line too long")
+
+// readLine reads one line (up to and including '\n') from br, refusing lines
+// longer than max bytes.
+func readLine(br *bufio.Reader, max int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if len(buf) > max {
+			return "", errLineTooLong
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return string(buf), nil
+	}
+}
+
+// readHeaderBlock reads header lines up to the empty line. The number of
+// bytes is bounded by maxHTTPHeaderBytes.
+func readHeaderBlock(br *bufio.Reader) ([]string, error) {
+	var lines []string
+	total := 0
+	for {
+		line, err := readLine(br, maxHTTPLine)
+		if err != nil {
+			return nil, err
+		}
+		total += len(line)
+		if total > maxHTTPHeaderBytes {
+			return nil, errLineTooLong
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			return lines, nil
+		}
+		lines = append(lines, trimmed)
+	}
+}
+
+func writeHTTPError(client net.Conn, err error) {
+	if errors.Is(err, errLineTooLong) {
+		_, _ = client.Write([]byte("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"))
+	} else {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"))
+	}
+	// Half-close and discard a bounded amount of what the client is still
+	// sending, so the error response is delivered instead of being lost to a
+	// TCP reset when the connection closes with unread data queued.
+	if cw, ok := client.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _ = io.CopyN(io.Discard, client, 1<<20)
+}
+
 func (p *LocalProxy) handleHTTPConnect(ctx context.Context, client net.Conn, br *bufio.Reader) {
-	line, err := br.ReadString('\n')
+	line, err := readLine(br, maxHTTPLine)
 	if err != nil {
+		writeHTTPError(client, err)
 		return
 	}
 	parts := strings.Fields(strings.TrimSpace(line))
 	if len(parts) < 2 {
-		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"))
 		return
 	}
-
 	method := strings.ToUpper(parts[0])
 	if method == "CONNECT" {
-		for {
-			hdr, err := br.ReadString('\n')
-			if err != nil || hdr == "\r\n" || hdr == "\n" {
-				break
-			}
+		if _, err := readHeaderBlock(br); err != nil {
+			writeHTTPError(client, err)
+			return
 		}
 		upstream, err := p.dialUpstream(ctx, parts[1])
 		if err != nil {
@@ -267,53 +334,66 @@ func (p *LocalProxy) handleHTTPConnect(ctx context.Context, client net.Conn, br 
 		p.relay(client, br, upstream)
 		return
 	}
-
-	// Support plain HTTP requests (GET/POST/etc.) sent via Windows System Proxy.
+	// Plain HTTP request (GET/POST/...) sent through the system proxy.
+	//
+	// Every request is routed by the host in its own request line and the
+	// connection is closed after it (Connection: close to the origin, and
+	// the proxy closes the client socket when the exchange ends). Before
+	// this the first request picked the upstream and everything after it on
+	// the same client connection was relayed blindly to that upstream: a
+	// browser reusing its proxy connection for http://b.example after
+	// http://a.example sent b's path, cookies and Authorization header to a
+	// (H16).
 	rawURL := parts[1]
-	targetHost := ""
-	pathPart := rawURL
-	if rest, ok := strings.CutPrefix(rawURL, "http://"); ok {
-		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-			targetHost = rest[:idx]
-			pathPart = rest[idx:]
-		} else {
-			targetHost = rest
-			pathPart = "/"
-		}
-	}
-	var headers []string
-	for {
-		hdr, err := br.ReadString('\n')
-		if err != nil || hdr == "\r\n" || hdr == "\n" {
-			break
-		}
-		trimmed := strings.TrimRight(hdr, "\r\n")
-		if strings.HasPrefix(strings.ToLower(trimmed), "proxy-connection:") {
-			continue
-		}
-		if targetHost == "" && strings.HasPrefix(strings.ToLower(trimmed), "host:") {
-			targetHost = strings.TrimSpace(trimmed[5:])
-		}
-		headers = append(headers, trimmed)
-	}
-	if targetHost == "" {
-		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+	rest, ok := strings.CutPrefix(rawURL, "http://")
+	if !ok || rest == "" {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"))
 		return
 	}
-	if !strings.Contains(targetHost, ":") {
-		targetHost = net.JoinHostPort(targetHost, "80")
+	targetHost := rest
+	pathPart := "/"
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		targetHost = rest[:idx]
+		pathPart = rest[idx:]
 	}
-	upstream, err := p.dialUpstream(ctx, targetHost)
+	if targetHost == "" {
+		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"))
+		return
+	}
+	lines, err := readHeaderBlock(br)
 	if err != nil {
-		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		writeHTTPError(client, err)
+		return
+	}
+	headers := make([]string, 0, len(lines)+1)
+	for _, trimmed := range lines {
+		lower := strings.ToLower(trimmed)
+		switch {
+		case strings.HasPrefix(lower, "proxy-connection:"):
+			// Hop-by-hop, not for the origin.
+		case strings.HasPrefix(lower, "connection:"):
+			// Replaced with Connection: close below.
+		case strings.HasPrefix(lower, "proxy-authorization:"):
+			// Credentials for the proxy itself, never forwarded.
+		default:
+			headers = append(headers, trimmed)
+		}
+	}
+	upstreamHost := targetHost
+	if !strings.Contains(upstreamHost, ":") {
+		upstreamHost = net.JoinHostPort(upstreamHost, "80")
+	}
+	upstream, err := p.dialUpstream(ctx, upstreamHost)
+	if err != nil {
+		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
 	}
 	defer upstream.Close()
-
 	proto := "HTTP/1.1"
 	if len(parts) >= 3 {
 		proto = parts[2]
 	}
+	headers = append(headers, "Connection: close")
 	reqHead := fmt.Sprintf("%s %s %s\r\n%s\r\n\r\n", parts[0], pathPart, proto, strings.Join(headers, "\r\n"))
 	if _, err := upstream.Write([]byte(reqHead)); err != nil {
 		return

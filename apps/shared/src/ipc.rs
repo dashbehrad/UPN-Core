@@ -40,13 +40,96 @@ where
     Ok(line)
 }
 
-#[cfg(windows)]
-async fn loopback_exchange(port: u16, encoded: &[u8]) -> Result<String> {
+/// HMAC-SHA256(key = token, msg = nonce) as lowercase hex. The core's loopback
+/// IPC listener (review M14) sends a random nonce and expects this answer
+/// before it accepts any request, so a local process that grabbed a stale
+/// loopback port cannot obtain the token.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hmac_sha256_hex(key: &str, msg: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    let kb = key.as_bytes();
+    if kb.len() > BLOCK {
+        let d = Sha256::digest(kb);
+        k[..d.len()].copy_from_slice(&d);
+    } else {
+        k[..kb.len()].copy_from_slice(kb);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg.as_bytes());
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Performs the loopback IPC handshake and then one request/response exchange.
+///
+/// The server speaks first: `{"upn_ipc_hello":1,"nonce":"<hex>"}`. The client
+/// answers `{"upn_ipc_auth":"<hmac>"}` and only sends the request (which carries
+/// the bearer token) after the server proves it knows the token with
+/// `{"upn_ipc_ok":true}`.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn loopback_exchange(port: u16, token: &str, encoded: &[u8]) -> Result<String> {
     use tokio::net::TcpStream;
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|_| UpnError::CoreNotRunning)?;
-    exchange(stream, encoded).await
+    let mut reader = BufReader::new(stream);
+
+    let mut hello = String::new();
+    reader
+        .read_line(&mut hello)
+        .await
+        .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+    let hello: Value = serde_json::from_str(&hello).map_err(|_| UpnError::CoreNotRunning)?;
+    if hello.get("upn_ipc_hello").and_then(Value::as_u64) != Some(1) {
+        return Err(UpnError::CoreNotRunning);
+    }
+    let nonce = hello
+        .get("nonce")
+        .and_then(Value::as_str)
+        .ok_or(UpnError::CoreNotRunning)?;
+    let mut auth = serde_json::to_vec(&json!({ "upn_ipc_auth": hmac_sha256_hex(token, nonce) }))
+        .map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
+    auth.push(b'\n');
+    let io_err = |e: std::io::Error| UpnError::IPCConnectionFailed(e.to_string());
+    reader.get_mut().write_all(&auth).await.map_err(io_err)?;
+    reader.get_mut().flush().await.map_err(io_err)?;
+
+    let mut verdict = String::new();
+    reader.read_line(&mut verdict).await.map_err(io_err)?;
+    let verdict: Value = serde_json::from_str(&verdict)
+        .map_err(|_| UpnError::IPCConnectionFailed("invalid IPC handshake reply".into()))?;
+    if verdict.get("upn_ipc_ok").and_then(Value::as_bool) != Some(true) {
+        // Not the core (or not the core holding our token): stop before the
+        // request, which carries the bearer token, is written.
+        return Err(UpnError::PermissionDenied(
+            "IPC endpoint could not prove it holds the UPN IPC token".into(),
+        ));
+    }
+
+    reader.get_mut().write_all(encoded).await.map_err(io_err)?;
+    reader.get_mut().flush().await.map_err(io_err)?;
+    let mut line = String::new();
+    reader.read_line(&mut line).await.map_err(io_err)?;
+    if line.is_empty() {
+        return Err(UpnError::CoreNotRunning);
+    }
+    Ok(line)
 }
 
 #[derive(Debug, Serialize)]
@@ -155,7 +238,7 @@ impl IpcClient {
             serde_json::to_vec(&req).map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
         encoded.push(b'\n');
 
-        let line = timeout(DEFAULT_TIMEOUT, self.send_and_recv(encoded))
+        let line = timeout(DEFAULT_TIMEOUT, self.send_and_recv(&token, encoded))
             .await
             .map_err(|_| UpnError::IPCConnectionFailed("IPC request timed out".into()))??;
 
@@ -174,7 +257,7 @@ impl IpcClient {
     }
 
     #[cfg(not(windows))]
-    async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
+    async fn send_and_recv(&self, _token: &str, encoded: Vec<u8>) -> Result<String> {
         use tokio::net::UnixStream;
         let stream = UnixStream::connect(&self.socket_path)
             .await
@@ -183,12 +266,12 @@ impl IpcClient {
     }
 
     #[cfg(windows)]
-    async fn send_and_recv(&self, encoded: Vec<u8>) -> Result<String> {
+    async fn send_and_recv(&self, token: &str, encoded: Vec<u8>) -> Result<String> {
         // Prefer the loopback TCP endpoint the core advertises next to the
         // token: it is unaffected by named-pipe integrity/ACL problems. Fall
         // back to the named pipe when the port file is absent or stale.
         if let Some(port) = self.loopback_port() {
-            if let Ok(line) = loopback_exchange(port, &encoded).await {
+            if let Ok(line) = loopback_exchange(port, token, &encoded).await {
                 return Ok(line);
             }
         }
@@ -297,5 +380,90 @@ impl IpcClient {
 
     pub async fn get_core_version(&self) -> Result<CoreVersionInfo> {
         self.call("get_core_version", json!({})).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn hmac_matches_rfc4231_case_2() {
+        // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?"
+        let mac = hmac_sha256_hex("Jefe", "what do ya want for nothing?");
+        assert_eq!(
+            mac,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    /// A fake core on a loopback port. `allow` decides whether it proves
+    /// knowledge of the token. Returns the port and the request line it saw
+    /// after the handshake (None when the client stopped after a refusal).
+    async fn fake_core(token: &str, allow: bool) -> (u16, tokio::task::JoinHandle<Option<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = token.to_string();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut hello =
+                serde_json::to_vec(&json!({"upn_ipc_hello": 1, "nonce": "00ff"})).unwrap();
+            hello.push(b'\n');
+            reader.get_mut().write_all(&hello).await.unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let got: Value = serde_json::from_str(&line).unwrap();
+            let expected = hmac_sha256_hex(&token, "00ff");
+            let matched =
+                got.get("upn_ipc_auth").and_then(Value::as_str) == Some(expected.as_str());
+            let mut reply = serde_json::to_vec(&json!({"upn_ipc_ok": allow && matched})).unwrap();
+            reply.push(b'\n');
+            reader.get_mut().write_all(&reply).await.unwrap();
+            if !(allow && matched) {
+                let mut rest = String::new();
+                // Either the client closes (Ok(0)) or it leaks the request.
+                let _ = reader.read_line(&mut rest).await;
+                return if rest.is_empty() { None } else { Some(rest) };
+            }
+            let mut req = String::new();
+            reader.read_line(&mut req).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"{\"success\":true}\n")
+                .await
+                .unwrap();
+            Some(req)
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn loopback_exchange_answers_challenge_then_sends_request() {
+        let token = "a".repeat(64);
+        let (port, handle) = fake_core(&token, true).await;
+        let line = loopback_exchange(port, &token, b"{\"op\":\"get_status\"}\n")
+            .await
+            .unwrap();
+        assert!(line.contains("\"success\":true"));
+        let req = handle.await.unwrap();
+        assert_eq!(req.as_deref(), Some("{\"op\":\"get_status\"}\n"));
+    }
+
+    #[tokio::test]
+    async fn loopback_exchange_never_sends_token_to_a_squatter() {
+        let token = "a".repeat(64);
+        let (port, handle) = fake_core(&token, false).await;
+        let err = loopback_exchange(port, &token, b"{\"auth_token\":\"secret\"}\n")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UpnError::PermissionDenied(_)), "got {err:?}");
+        let req = handle.await.unwrap();
+        assert!(
+            req.is_none(),
+            "client sent the request after a refused handshake: {req:?}"
+        );
     }
 }

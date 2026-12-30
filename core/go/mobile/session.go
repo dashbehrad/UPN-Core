@@ -272,7 +272,7 @@ func (s *Session) dial(ctx context.Context, resume string, slot int, reconnectin
 	sess, err := s.transport.Connect(ctx, cfg)
 	if err != nil {
 		stage := StageConnectFailed
-		if strings.Contains(err.Error(), "auth rejected") {
+		if errors.Is(err, webrtc.ErrAuthRejected) || strings.Contains(err.Error(), "auth rejected") {
 			stage = StageAuthFailed
 		}
 		return nil, transportiface.ProbeResult{}, stage, err
@@ -325,11 +325,26 @@ func (s *Session) watch() {
 		case <-s.stop:
 			return
 		case <-s.redial:
-			if cur != nil {
-				_ = cur.Close()
+			// Review L11: drop the current session before reconnecting so
+			// SendTun does not keep feeding a socket that is being replaced
+			// and Stats does not report the old session as connected.
+			s.mu.Lock()
+			old := s.sess
+			s.sess = nil
+			s.mu.Unlock()
+			if old != nil {
+				_ = old.Close()
 			}
 			s.reconnect("network changed")
 		case <-done:
+			// Review L11: the session is dead; clear it so SendTun returns
+			// errNoSession and Stats reports connected=false while the
+			// reconnect is in flight.
+			s.mu.Lock()
+			if s.sess == cur {
+				s.sess = nil
+			}
+			s.mu.Unlock()
 			s.reconnect("session lost")
 		}
 	}
