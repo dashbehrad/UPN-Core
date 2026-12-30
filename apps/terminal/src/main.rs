@@ -79,6 +79,13 @@ enum ServerCommands {
         #[arg(long)]
         purge: bool,
     },
+    /// Download the latest release installer and checksums, verify them and update the server in place
+    #[command(alias = "upgrade")]
+    Update {
+        /// Release tag to install instead of the latest release (e.g. v1.0)
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -305,6 +312,12 @@ fn handle_server_command(action: ServerCommands) {
             println!("Revoked client {client_id}");
         }
         ServerCommands::Uninstall { purge } => server_mgmt::uninstall_server(purge),
+        ServerCommands::Update { version } => {
+            if let Err(e) = server_mgmt::run_server_update(version.as_deref()) {
+                eprintln!("Server update failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 

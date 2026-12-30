@@ -68,7 +68,7 @@ public class UpnVpnService extends VpnService {
     private static final int NOTIFICATION_ID = 1001;
     private static final String CHANNEL_ID = "upn_tunnel";
     private static final int DEFAULT_MTU = WebrtcInterfacePolicy.DEFAULT_MTU;
-    private static final String FALLBACK_DNS = "1.1.1.1";
+    private static final String FALLBACK_DNS = "9.9.9.9";
     private static final Pattern IPV4_PATTERN = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
     // IPv6 traffic is captured into the VPN with a black-hole route: UPN2 only
     // carries IPv4, so this stops IPv6 traffic and IPv6 DNS from leaking out of

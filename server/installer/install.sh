@@ -424,5 +424,12 @@ if [[ -t 0 ]]; then
 else
   echo ""
   echo "UPN binaries installed to ${INSTALL_BIN_DIR}."
-  echo "Next step: run 'sudo upn server install' to complete the 3-step setup."
+  if [[ -f /etc/upn/server.json ]]; then
+    # Non-interactive run on an already configured server (e.g.
+    # `upn server update`): the existing configuration is kept and the
+    # wizard is not started, so the server does not need to be re-enrolled.
+    echo "Existing server configuration kept (/etc/upn/server.json); the upn-server service was restarted if it was running."
+  else
+    echo "Next step: run 'sudo upn server install' to complete the 3-step setup."
+  fi
 fi

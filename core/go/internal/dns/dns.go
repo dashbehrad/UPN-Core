@@ -29,10 +29,14 @@ type Manager struct {
 	savedOrig  *Config
 }
 
+// DefaultPrimaryV4 is the built-in fallback resolver (Quad9) used when neither
+// the profile nor the server provides one.
+const DefaultPrimaryV4 = "9.9.9.9"
+
 func NewManager() *Manager {
 	def := Config{
 		Mode:      "auto",
-		PrimaryV4: "1.1.1.1",
+		PrimaryV4: DefaultPrimaryV4,
 	}
 	return &Manager{
 		configured: def,

@@ -249,13 +249,13 @@ func serverDNSResolver(resolvers []string) string {
 		}
 		log.Printf("warning: ignoring unusable DNS resolver %q advertised to tunnel clients", r)
 	}
-	return "1.1.1.1"
+	return "9.9.9.9"
 }
 
 // usableDNSResolvers returns every usable public resolver in configured order.
 // These are the upstreams of the in-tunnel DNS proxy that upnd runs on the
 // tunnel gateway address. When fewer than two are configured, public fallbacks
-// (1.1.1.1, 9.9.9.9) are appended so one dead resolver cannot break DNS for
+// (9.9.9.9, 1.1.1.1) are appended so one dead resolver cannot break DNS for
 // every client.
 func usableDNSResolvers(resolvers []string) []string {
 	seen := make(map[string]bool)
@@ -273,7 +273,7 @@ func usableDNSResolvers(resolvers []string) []string {
 			out = append(out, valid)
 		}
 	}
-	for _, fallback := range []string{"1.1.1.1", "9.9.9.9"} {
+	for _, fallback := range []string{"9.9.9.9", "1.1.1.1"} {
 		if len(out) >= 2 {
 			break
 		}

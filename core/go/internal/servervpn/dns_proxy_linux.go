@@ -33,8 +33,8 @@ import (
 //     host happens to use, which breaks when the host is behind a filtered or
 //     non-forwarding network.
 const (
-	dnsDefaultUpstream   = "1.1.1.1"
-	dnsFallbackUpstream  = "9.9.9.9"
+	dnsDefaultUpstream   = "9.9.9.9"
+	dnsFallbackUpstream  = "1.1.1.1"
 	dnsDefaultTimeout    = 3 * time.Second
 	dnsDefaultDoHTimeout = 4 * time.Second
 	dnsMaxInflight       = 64
@@ -49,6 +49,7 @@ const (
 
 // defaultDoHEndpoints are tried in order when every plain resolver fails.
 var defaultDoHEndpoints = []string{
+	"https://dns.quad9.net/dns-query",
 	"https://cloudflare-dns.com/dns-query",
 	"https://dns.google/dns-query",
 }

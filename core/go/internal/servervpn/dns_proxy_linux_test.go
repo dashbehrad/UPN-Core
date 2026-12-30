@@ -207,8 +207,8 @@ func TestNormalizeDNSUpstreams(t *testing.T) {
 	}
 	// Empty list and unusable legacy value fall back to public resolvers.
 	got = normalizeDNSUpstreams(nil, "127.0.0.1")
-	if len(got) != 2 || got[0] != "1.1.1.1" || got[1] != "9.9.9.9" {
-		t.Fatalf("normalizeDNSUpstreams fallback = %v, want [1.1.1.1 9.9.9.9]", got)
+	if len(got) != 2 || got[0] != "9.9.9.9" || got[1] != "1.1.1.1" {
+		t.Fatalf("normalizeDNSUpstreams fallback = %v, want [9.9.9.9 1.1.1.1]", got)
 	}
 	// host:port entries are preserved (local resolvers, tests).
 	got = normalizeDNSUpstreams([]string{"127.0.0.1:5353"}, "")

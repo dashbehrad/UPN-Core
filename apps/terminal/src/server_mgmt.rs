@@ -486,7 +486,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         domain: public_endpoint,
         ipv4_subnet: DEFAULT_TUNNEL_SUBNET.to_string(),
         ipv6_subnet: format!("{DEFAULT_TUNNEL_IPV6_PREFIX}/64"),
-        dns_resolvers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+        dns_resolvers: vec!["9.9.9.9".to_string(), "1.1.1.1".to_string()],
         mtu: DEFAULT_WEBRTC_MTU,
         max_peers: 250,
         exit_node_enabled: true,
@@ -958,6 +958,164 @@ pub fn uninstall_server(purge: bool) {
     }
 }
 
+/// GitHub repository that publishes the server release assets.
+pub const RELEASE_REPO_SLUG: &str = "dashbehrad/UPN-Core";
+/// Release installer asset. `upn server update` downloads it together with the
+/// checksum manifest, verifies it and runs it non-interactively; it is the
+/// same script the initial installation uses (atomic binary replace, rollback
+/// on failure, service restart, existing `/etc/upn` config kept).
+pub const UPDATE_INSTALLER_ASSET: &str = "install.sh";
+/// Release checksum manifest (`<sha256>  <name>` per line).
+pub const UPDATE_MANIFEST_ASSET: &str = "checksums.txt";
+
+/// Base URL of the release assets for `tag` (`None` = the latest release).
+/// Mirrors server/installer/install.sh: `UPN_RELEASE_BASE_URL` overrides the
+/// GitHub URL, and `UPN_RELEASE_TAG` (or the `--version` argument, which wins)
+/// pins a specific release tag instead of `latest`.
+pub fn release_asset_base(
+    tag: Option<&str>,
+    env_base: Option<&str>,
+    env_tag: Option<&str>,
+) -> String {
+    if let Some(base) = env_base.map(str::trim).filter(|s| !s.is_empty()) {
+        return base.trim_end_matches('/').to_string();
+    }
+    let chosen = tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_tag.map(str::trim).filter(|s| !s.is_empty()));
+    match chosen {
+        Some(t) => format!("https://github.com/{RELEASE_REPO_SLUG}/releases/download/{t}"),
+        None => format!("https://github.com/{RELEASE_REPO_SLUG}/releases/latest/download"),
+    }
+}
+
+/// Looks up the sha256 of `name` in a `checksums.txt` manifest, using the same
+/// whitespace-separated format as install.sh's `verify_asset`.
+pub fn manifest_sha256(manifest: &str, name: &str) -> Option<String> {
+    manifest.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let hash = fields.next()?;
+        let file = fields.next()?;
+        let looks_like_sha256 =
+            hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        if file == name && looks_like_sha256 {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+/// Download `url` to `dest` with curl (the installer requires curl anyway).
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| format!("invalid destination path {}", dest.display()))?;
+    let output = Command::new("curl")
+        .args(["-fsSL", url, "-o", dest_str])
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "could not download {url}: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// sha256 of a local file, computed with sha256sum.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let output = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run sha256sum: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("sha256sum failed for {}", path.display()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hash = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("sha256sum printed an unexpected digest: {text:?}"));
+    }
+    Ok(hash)
+}
+
+/// `upn server update`: fetch the latest release installer and checksum
+/// manifest, verify the installer's sha256, then run it non-interactively
+/// (stdin is /dev/null, so install.sh replaces `upnd`/`upn`/the systemd unit,
+/// restarts the service and keeps `/etc/upn/server.json` and `clients.json`
+/// untouched; it does not launch the setup wizard). `tag` pins a release tag
+/// (`--version v1.0`) instead of the latest release.
+pub fn run_server_update(tag: Option<&str>) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err(
+            "server updates are supported on Linux servers only (Ubuntu/Debian); on Windows update the desktop app from a new release installer".to_string(),
+        );
+    }
+    if unsafe_euid() != 0 {
+        return Err("updating the server requires root: run `sudo upn server update`".to_string());
+    }
+    for tool in ["curl", "sha256sum", "bash"] {
+        if !executable_exists(tool) {
+            return Err(format!("required tool '{tool}' was not found in PATH"));
+        }
+    }
+    let env_base = std::env::var("UPN_RELEASE_BASE_URL").ok();
+    let env_tag = std::env::var("UPN_RELEASE_TAG").ok();
+    let base = release_asset_base(tag, env_base.as_deref(), env_tag.as_deref());
+    let dir = std::env::temp_dir().join(format!("upn-update-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let result = (|| -> Result<(), String> {
+        let manifest_path = dir.join(UPDATE_MANIFEST_ASSET);
+        let installer_path = dir.join(UPDATE_INSTALLER_ASSET);
+        println!("Fetching {base}/{UPDATE_MANIFEST_ASSET} ...");
+        download_file(&format!("{base}/{UPDATE_MANIFEST_ASSET}"), &manifest_path)?;
+        println!("Fetching {base}/{UPDATE_INSTALLER_ASSET} ...");
+        download_file(&format!("{base}/{UPDATE_INSTALLER_ASSET}"), &installer_path)?;
+        let manifest = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
+        let expected = manifest_sha256(&manifest, UPDATE_INSTALLER_ASSET).ok_or_else(|| {
+            format!("{UPDATE_INSTALLER_ASSET} is not listed in the release checksums manifest")
+        })?;
+        let actual = sha256_file(&installer_path)?;
+        if actual != expected {
+            return Err(format!(
+                "checksum mismatch for {UPDATE_INSTALLER_ASSET} (expected {expected}, got {actual}); refusing to run it"
+            ));
+        }
+        println!("Verified {UPDATE_INSTALLER_ASSET} (sha256 {}...)", &actual[..16]);
+        println!("Running the installer non-interactively (server.json and clients.json are kept) ...");
+        let mut installer = Command::new("bash");
+        installer
+            .arg(&installer_path)
+            .current_dir(&dir)
+            // stdin from /dev/null: install.sh skips the setup wizard when
+            // stdin is not a terminal, so an update never rewrites the config.
+            .stdin(std::process::Stdio::null());
+        // install.sh picks the release assets from UPN_RELEASE_TAG, so an
+        // explicit `--version` must be forwarded or the installer would fetch
+        // the binaries of the latest release instead of the requested tag.
+        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            installer.env("UPN_RELEASE_TAG", t);
+        }
+        let status = installer
+            .status()
+            .map_err(|e| format!("failed to run the installer: {e}"))?;
+        if !status.success() {
+            return Err(format!("installer exited with {status}"));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result?;
+    println!("UPN server updated. Existing configuration was kept; the upn-server service was restarted.");
+    println!("Check the server with: sudo upn server status");
+    Ok(())
+}
+
 fn unsafe_euid() -> u32 {
     #[cfg(unix)]
     {
@@ -979,6 +1137,54 @@ fn unsafe_euid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{validate_ubuntu_or_debian, ClientRecord};
+
+    #[test]
+    fn update_release_base_prefers_tag_then_env_then_latest() {
+        use super::{release_asset_base, RELEASE_REPO_SLUG};
+        assert_eq!(
+            release_asset_base(None, None, None),
+            format!("https://github.com/{RELEASE_REPO_SLUG}/releases/latest/download")
+        );
+        // UPN_RELEASE_TAG selects a tag when --version is not given.
+        assert_eq!(
+            release_asset_base(None, None, Some("v1.0")),
+            format!("https://github.com/{RELEASE_REPO_SLUG}/releases/download/v1.0")
+        );
+        // --version wins over UPN_RELEASE_TAG.
+        assert_eq!(
+            release_asset_base(Some("v1.1"), None, Some("v1.0")),
+            format!("https://github.com/{RELEASE_REPO_SLUG}/releases/download/v1.1")
+        );
+        // UPN_RELEASE_BASE_URL overrides everything (mirror / lab) and loses
+        // a trailing slash.
+        assert_eq!(
+            release_asset_base(Some("v1.1"), Some("https://mirror.example/upn/"), Some("v1.0")),
+            "https://mirror.example/upn"
+        );
+        // Blank values are ignored.
+        assert_eq!(
+            release_asset_base(Some("  "), Some(" "), Some("")),
+            format!("https://github.com/{RELEASE_REPO_SLUG}/releases/latest/download")
+        );
+    }
+
+    #[test]
+    fn update_manifest_lookup_matches_install_sh_format() {
+        use super::{manifest_sha256, UPDATE_INSTALLER_ASSET};
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let manifest = format!(
+            "{other}  upnd-linux-amd64\n{hash}  install.sh\n{other}  upn-linux-amd64\n"
+        );
+        assert_eq!(manifest_sha256(&manifest, UPDATE_INSTALLER_ASSET), Some(hash.clone()));
+        // Uppercase hex is normalized.
+        let upper = format!("{}  install.sh\n", "A".repeat(64));
+        assert_eq!(manifest_sha256(&upper, "install.sh"), Some(hash));
+        // A missing entry or a malformed digest is refused.
+        assert_eq!(manifest_sha256(&format!("{other}  upnd-linux-amd64\n"), "install.sh"), None);
+        assert_eq!(manifest_sha256("nothex  install.sh\n", "install.sh"), None);
+        assert_eq!(manifest_sha256("", "install.sh"), None);
+    }
 
     #[test]
     fn legacy_client_record_without_credential_key_deserializes() {
@@ -1139,7 +1345,7 @@ mod tests {
             "domain": "203.0.113.5",
             "ipv4_subnet": "10.88.0.0/24",
             "ipv6_subnet": "fd88::/64",
-            "dns_resolvers": ["1.1.1.1", "9.9.9.9"],
+            "dns_resolvers": ["9.9.9.9", "1.1.1.1"],
             "mtu": 1280,
             "max_peers": 250,
             "exit_node_enabled": true,

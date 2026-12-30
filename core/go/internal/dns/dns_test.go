@@ -63,10 +63,12 @@ func TestPrecedenceCustomAppOverServerAndRestoreOnDisconnect(t *testing.T) {
 		t.Fatalf("effective primary = %q, want application custom 1.1.1.1", got)
 	}
 
-	// Restoring on disconnect clears the session override.
+	// Restoring on disconnect clears the session override and returns to the
+	// application default (Quad9 9.9.9.9), not to the application custom DNS
+	// that was set while connected.
 	m.RestoreOnDisconnect()
-	if got := m.Get().Effective.PrimaryV4; got != "1.1.1.1" {
-		t.Fatalf("after disconnect effective primary = %q, want 1.1.1.1", got)
+	if got := m.Get().Effective.PrimaryV4; got != DefaultPrimaryV4 {
+		t.Fatalf("after disconnect effective primary = %q, want default %s", got, DefaultPrimaryV4)
 	}
 }
 
@@ -89,7 +91,7 @@ func TestSetWhileConnectedKeepsPreviousForRollback(t *testing.T) {
 		t.Fatalf("rejected config changed effective DNS to %q", got)
 	}
 	m.RestoreOnDisconnect()
-	if got := m.Get().Effective.PrimaryV4; got != "1.1.1.1" {
-		t.Fatalf("disconnect did not restore pre-session DNS: %q", got)
+	if got := m.Get().Effective.PrimaryV4; got != DefaultPrimaryV4 {
+		t.Fatalf("disconnect did not restore pre-session DNS: %q, want %s", got, DefaultPrimaryV4)
 	}
 }

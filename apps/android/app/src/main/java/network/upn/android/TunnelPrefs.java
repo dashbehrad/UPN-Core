@@ -32,9 +32,13 @@ public final class TunnelPrefs {
         prefs.edit().putInt(KEY_MTU, mtu).apply();
     }
 
-    /** Default: bypass LAN (route only public ranges through VPN), like v2rayNG. */
+    /**
+     * Default: off. Every IPv4 destination (including LAN ranges) goes through
+     * the VPN unless the user explicitly enables Bypass LAN, which routes only
+     * public IPv4 ranges through the VPN, like v2rayNG.
+     */
     public boolean isBypassLan() {
-        return prefs.getBoolean(KEY_BYPASS_LAN, true);
+        return prefs.getBoolean(KEY_BYPASS_LAN, false);
     }
 
     public void setBypassLan(boolean enabled) {

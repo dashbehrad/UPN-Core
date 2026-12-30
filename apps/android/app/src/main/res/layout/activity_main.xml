@@ -736,7 +736,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:buttonTint="@color/accent_cyan"
-                    android:text="Bypass LAN (keep local network direct)"
+                    android:text="Bypass LAN (keep local network direct, off by default)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
@@ -745,7 +745,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:lineSpacingMultiplier="1.3"
-                    android:text="MTU override applies on next connect (1100–1280, clamped to the server MTU). Bypass LAN routes only public IPv4 ranges through the VPN, like v2rayNG."
+                    android:text="MTU override applies on next connect (1100–1280, clamped to the server MTU). Bypass LAN (off by default) routes only public IPv4 ranges through the VPN, like v2rayNG."
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -934,7 +934,7 @@
                     android:autofillHints=""
                     android:background="@drawable/bg_input"
                     android:fontFamily="monospace"
-                    android:hint="Primary IPv4 DNS (e.g. 1.1.1.1)"
+                    android:hint="Primary IPv4 DNS (e.g. 9.9.9.9)"
                     android:importantForAutofill="no"
                     android:inputType="textNoSuggestions|textVisiblePassword"
                     android:padding="12dp"

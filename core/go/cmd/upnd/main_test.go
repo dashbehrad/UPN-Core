@@ -181,8 +181,8 @@ func TestUsableDNSResolversForInTunnelProxy(t *testing.T) {
 	if got := serverDNSResolver([]string{"10.0.0.53", "8.8.8.8"}); got != "8.8.8.8" {
 		t.Fatalf("serverDNSResolver = %q, want 8.8.8.8", got)
 	}
-	if got := serverDNSResolver(nil); got != "1.1.1.1" {
-		t.Fatalf("serverDNSResolver(nil) = %q, want 1.1.1.1", got)
+	if got := serverDNSResolver(nil); got != "9.9.9.9" {
+		t.Fatalf("serverDNSResolver(nil) = %q, want 9.9.9.9", got)
 	}
 }
 

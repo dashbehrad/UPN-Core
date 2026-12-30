@@ -114,7 +114,7 @@ func New(cfg Config) (*RawServer, error) {
 		cfg.MTU = 1280
 	}
 	if cfg.DNS == "" {
-		cfg.DNS = "1.1.1.1"
+		cfg.DNS = "9.9.9.9"
 	}
 	cfg.DNSUpstreams = normalizeDNSUpstreams(cfg.DNSUpstreams, cfg.DNS)
 	if cfg.Subnet == "" {
