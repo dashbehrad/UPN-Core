@@ -106,6 +106,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private CheckBox bypassLanCheck;
     private EditText endpointLockInput;
     private TextView routesValue;
+    private Button tunnelSaveButton;
+    private TextView tunnelFeedback;
 
     private int activeTab = 0;
     private boolean pendingConnect = false;
@@ -179,6 +181,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         bypassLanCheck = findViewById(R.id.bypassLanCheck);
         endpointLockInput = findViewById(R.id.endpointLockInput);
         routesValue = findViewById(R.id.routesValue);
+        tunnelSaveButton = findViewById(R.id.tunnelSaveButton);
+        tunnelFeedback = findViewById(R.id.tunnelFeedback);
 
         final TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
         int storedMtu = tunnelPrefs.getMtu();
@@ -186,7 +190,17 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             vpnMtuInput.setText(String.valueOf(storedMtu));
         }
         bypassLanCheck.setChecked(tunnelPrefs.isBypassLan());
-        updateRoutesDisplay(tunnelPrefs);
+        // Manual server-endpoint lock: a port ("8443"), a host or "host:port";
+        // empty or "auto" returns to the per-network learned ordering.
+        endpointLockInput.setText(tunnelPrefs.getEndpointLock());
+        updateRoutesDisplay(tunnelPrefs.isBypassLan());
+        // Tunnel Defaults are saved only when the user presses Save: nothing is
+        // written on a keystroke, so an unfinished or invalid value (MTU 1400,
+        // an endpoint lock with a space) never silently replaces the saved one.
+        bypassLanCheck.setOnCheckedChangeListener((buttonView, checked) -> {
+            updateRoutesDisplay(checked);
+            clearTunnelFeedback();
+        });
         vpnMtuInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -198,28 +212,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
             @Override
             public void afterTextChanged(Editable s) {
-                String raw = s.toString().trim();
-                if (raw.isEmpty()) {
-                    tunnelPrefs.setMtu(0);
-                    return;
-                }
-                try {
-                    int value = Integer.parseInt(raw);
-                    if (value >= WebrtcInterfacePolicy.MIN_MTU && value <= WebrtcInterfacePolicy.MAX_MTU) {
-                        tunnelPrefs.setMtu(value);
-                    }
-                } catch (NumberFormatException ignored) {
-                }
+                clearTunnelFeedback();
             }
         });
-        bypassLanCheck.setOnCheckedChangeListener((buttonView, checked) -> {
-            tunnelPrefs.setBypassLan(checked);
-            updateRoutesDisplay(tunnelPrefs);
-            notifyTunnelSettingsChanged();
-        });
-        // Manual server-endpoint lock: a port ("8443"), a host or "host:port";
-        // empty or "auto" returns to the per-network learned ordering.
-        endpointLockInput.setText(tunnelPrefs.getEndpointLock());
         endpointLockInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -231,13 +226,10 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
             @Override
             public void afterTextChanged(Editable s) {
-                String normalized = NetworkKeys.normalizeLock(s.toString());
-                if (!normalized.equals(tunnelPrefs.getEndpointLock())) {
-                    tunnelPrefs.setEndpointLock(normalized);
-                    notifyTunnelSettingsChanged();
-                }
+                clearTunnelFeedback();
             }
         });
+        tunnelSaveButton.setOnClickListener(v -> onTunnelSaveClicked(tunnelPrefs));
         final SplitPrefs splitPrefs = new SplitPrefs(this);
         splitBypassApps.setChecked(splitPrefs.isBypassSelected());
         splitBypassApps.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -543,13 +535,70 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
     }
 
-    private void updateRoutesDisplay(TunnelPrefs prefs) {
+    private void updateRoutesDisplay(boolean bypassLan) {
         if (routesValue == null) {
             return;
         }
-        routesValue.setText(prefs.isBypassLan()
+        routesValue.setText(bypassLan
                 ? "Public IPv4 ranges only (LAN bypassed); IPv4-only interface"
                 : "0.0.0.0/0 via VPN; IPv4-only interface (no IPv6 route)");
+    }
+
+    /** Shows the Save result under the Tunnel Defaults fields (green or red). */
+    private void showTunnelFeedback(String message, boolean success) {
+        if (tunnelFeedback == null) {
+            return;
+        }
+        tunnelFeedback.setText(message);
+        tunnelFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
+        tunnelFeedback.setVisibility(View.VISIBLE);
+    }
+
+    /** A new edit makes the previous Save result stale. */
+    private void clearTunnelFeedback() {
+        if (tunnelFeedback != null) {
+            tunnelFeedback.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * Validates and stores the Tunnel Defaults form. Nothing is saved when a
+     * field is invalid; the first problem is shown under the fields and the
+     * saved settings stay as they were.
+     */
+    private void onTunnelSaveClicked(TunnelPrefs prefs) {
+        TunnelSettingsForm.Result result = TunnelSettingsForm.validate(
+                vpnMtuInput.getText().toString(),
+                bypassLanCheck.isChecked(),
+                endpointLockInput.getText().toString());
+        if (!result.isValid()) {
+            showTunnelFeedback(result.error, false);
+            return;
+        }
+        boolean changed = result.differsFrom(prefs.getMtu(), prefs.isBypassLan(), prefs.getEndpointLock());
+        prefs.setMtu(result.mtu);
+        prefs.setBypassLan(result.bypassLan);
+        prefs.setEndpointLock(result.endpointLock);
+        // Show the normalised values back ("auto" becomes empty, spaces trimmed).
+        if (!result.mtuText().equals(vpnMtuInput.getText().toString().trim())) {
+            vpnMtuInput.setText(result.mtuText());
+        }
+        if (!result.endpointLock.equals(endpointLockInput.getText().toString().trim())) {
+            endpointLockInput.setText(result.endpointLock);
+        }
+        updateRoutesDisplay(result.bypassLan);
+        TunnelState.Status state = TunnelState.get().status;
+        String message;
+        if (TunnelState.isActive(state)) {
+            message = changed
+                    ? "Saved. Disconnect and reconnect to apply."
+                    : "Saved. No changes to apply.";
+        } else {
+            message = changed
+                    ? "Saved. Applies on the next connect."
+                    : "Saved. No changes to apply.";
+        }
+        showTunnelFeedback(message, true);
     }
 
     private void updateSplitSelectionUi(SplitPrefs prefs) {
