@@ -274,6 +274,48 @@ apply_upn_permissions() {
   chmod 0770 /etc/upn/certs
 }
 
+# WebRTC carries all tunnel traffic over UDP, and the Go core sizes its
+# sockets for it: the listener and client call SetReadBuffer(4 MiB) and
+# SetWriteBuffer(1 MiB) (core/go/internal/webrtc/settings.go, values 4 MiB /
+# 1 MiB). Linux caps SO_RCVBUF/SO_SNDBUF at net.core.rmem_max/wmem_max (and
+# doubles the requested value), so both limits are raised to 4 MiB in a
+# sysctl drop-in. Idempotent: the file is replaced atomically with the same
+# content on every install/update, then applied with sysctl -p. Where
+# /etc/sysctl.d is missing, or sysctl cannot write /proc/sys (containers,
+# read-only /proc/sys), it warns and the install continues with the kernel's
+# default buffer limits; SetReadBuffer/SetWriteBuffer failures are not fatal
+# to upnd either.
+ensure_udp_socket_buffers() {
+  local dropin="/etc/sysctl.d/99-upn.conf"
+  local src
+  if [[ ! -d /etc/sysctl.d ]]; then
+    echo "Note: /etc/sysctl.d not found; skipping UDP socket buffer tuning (net.core.rmem_max/wmem_max)."
+    return 0
+  fi
+  if [[ -z "${WORK_DIR:-}" || ! -d "${WORK_DIR}" ]]; then
+    WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
+  fi
+  src="${WORK_DIR}/upn-sysctl.conf"
+  printf '%s\n' \
+    '# UPN: WebRTC UDP socket buffers (SetReadBuffer 4 MiB, SetWriteBuffer 1 MiB).' \
+    'net.core.rmem_max=4194304' \
+    'net.core.wmem_max=4194304' > "${src}"
+  install_file_atomic "${src}" "${dropin}" 0644 || true
+  # install_file_atomic does not report a failed install/mv itself, so check
+  # the drop-in really carries both limits before applying it.
+  if ! grep -q '^net.core.rmem_max=4194304$' "${dropin}" 2>/dev/null ||
+     ! grep -q '^net.core.wmem_max=4194304$' "${dropin}" 2>/dev/null; then
+    echo "Warning: could not write ${dropin}; UDP socket buffer limits were not raised." >&2
+    return 0
+  fi
+  if command -v sysctl >/dev/null 2>&1 && sysctl -p "${dropin}" >/dev/null 2>&1; then
+    echo "UDP socket buffers: ${dropin} applied (net.core.rmem_max=4194304, net.core.wmem_max=4194304)."
+  else
+    echo "Warning: ${dropin} was written but sysctl could not apply it (read-only /proc/sys or missing sysctl); UDP socket buffer limits may stay at the kernel default." >&2
+  fi
+  return 0
+}
+
 ensure_runtime_tools() {
   # UPN2 raw tunnel mode needs the ip tool and a NAT backend on the server.
   if ! command -v ip >/dev/null 2>&1; then
@@ -297,6 +339,7 @@ ensure_runtime_tools() {
     echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-upn-forward.conf
   fi
   sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+  ensure_udp_socket_buffers
 }
 
 install_native_release() {

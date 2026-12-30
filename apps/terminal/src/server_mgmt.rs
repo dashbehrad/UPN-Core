@@ -852,6 +852,7 @@ pub fn uninstall_plan(purge: bool, backend: &str, udp_ports: &[u16]) -> Vec<Unin
         UninstallAction::RemovePath("/usr/local/bin/upnd"),
         UninstallAction::RemovePath("/usr/local/bin/upn"),
         UninstallAction::RemovePath("/etc/sysctl.d/99-upn-forward.conf"),
+        UninstallAction::RemovePath("/etc/sysctl.d/99-upn.conf"),
         UninstallAction::RemovePath("/etc/tmpfiles.d/upn.conf"),
         UninstallAction::RemovePath("/etc/modules-load.d/upn-tun.conf"),
         UninstallAction::DeleteNftTable,
@@ -1315,6 +1316,10 @@ mod tests {
         let purge = super::uninstall_plan(true, "nft", &[]);
         assert!(purge.contains(&super::UninstallAction::RemovePath("/etc/upn")));
         assert!(purge.contains(&super::UninstallAction::RemoveUser));
+        // The installer's sysctl drop-ins (IPv4 forwarding and the UDP
+        // socket buffer limits) are both removed by a normal uninstall.
+        assert!(normal.contains(&super::UninstallAction::RemovePath("/etc/sysctl.d/99-upn-forward.conf")));
+        assert!(normal.contains(&super::UninstallAction::RemovePath("/etc/sysctl.d/99-upn.conf")));
     }
 
     #[test]
