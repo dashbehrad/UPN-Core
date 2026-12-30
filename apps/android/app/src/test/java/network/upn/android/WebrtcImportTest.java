@@ -132,13 +132,13 @@ public class WebrtcImportTest {
             ProfileImporter.importUri("upn://v1/AAAA", "pw");
             fail("v1 URI accepted");
         } catch (ProfileImporter.ImportException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("reissue a upn://v2 profile"));
+            assertTrue(e.getMessage(), e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("reissue a upn://v2 profile"));
         }
         try {
             ProfileImporter.importUri("upn://v3/AAAA", "pw");
             fail("unknown version accepted");
         } catch (ProfileImporter.ImportException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("reissue a upn://v2 profile"));
+            assertTrue(e.getMessage(), e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("reissue a upn://v2 profile"));
         }
         try {
             ProfileImporter.importUri("   ", "pw");

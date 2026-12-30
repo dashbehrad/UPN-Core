@@ -236,6 +236,44 @@ pub struct StatsSnapshot {
     pub session: Option<SessionStats>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MetricsSnapshot {
+    pub rtt_ms: Option<i64>,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub session_duration_secs: i64,
+    pub packet_loss_pct: f64,
+    pub active_transport: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+    pub latency_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreVersionInfo {
+    pub core_version: String,
+    pub protocol_version: u32,
+    pub go_version: String,
+    pub os: String,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeInfo {
+    pub mode: ConnectionMode,
+    pub local_proxy_addr: String,
+    pub tun_adapter: String,
+    pub is_admin: bool,
+    pub wintun_available: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,42 +454,4 @@ mod tests {
         assert!(idle.session.is_none());
         assert!(idle.last_probe_rtt_ms.is_none());
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct MetricsSnapshot {
-    pub rtt_ms: Option<i64>,
-    pub download_bps: u64,
-    pub upload_bps: u64,
-    pub session_duration_secs: i64,
-    pub packet_loss_pct: f64,
-    pub active_transport: String,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiagnosticCheck {
-    pub name: String,
-    pub passed: bool,
-    pub detail: String,
-    pub latency_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoreVersionInfo {
-    pub core_version: String,
-    pub protocol_version: u32,
-    pub go_version: String,
-    pub os: String,
-    pub arch: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModeInfo {
-    pub mode: ConnectionMode,
-    pub local_proxy_addr: String,
-    pub tun_adapter: String,
-    pub is_admin: bool,
-    pub wintun_available: bool,
 }
