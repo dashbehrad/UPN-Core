@@ -337,6 +337,40 @@ func (d *windowsDevice) Close() error {
 	return d.closeErr
 }
 
+// RefreshBypass reinstalls the server endpoint host routes for the current
+// physical default route. The controller calls it before every reconnect
+// attempt: after a network change the bypass routes still point at the old
+// gateway and the new session could not reach the server (M16).
+func (d *windowsDevice) RefreshBypass(ips []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed.Load() {
+		return errClosed
+	}
+	if !d.plan.DefaultRoute {
+		return nil
+	}
+	v4 := IPv4Hosts(ips)
+	if len(v4) == 0 {
+		return nil
+	}
+	nh, idx, ok := windowsDefaultRoute(d.name)
+	if !ok {
+		return fmt.Errorf("no IPv4 default route found to bypass for server endpoints %v", v4)
+	}
+	for _, ip := range d.bypass {
+		_ = runCommand(BypassRouteDelete(ip))
+	}
+	d.bypass = nil
+	for _, ip := range v4 {
+		if err := runCommand(BypassRouteAdd(ip, nh, idx)); err != nil {
+			return fmt.Errorf("bypass route for %s via %s (ifIndex %d): %v", ip, nh, idx, err)
+		}
+		d.bypass = append(d.bypass, ip)
+	}
+	return nil
+}
+
 // windowsDefaultRoute returns the next hop and interface index of the
 // pre-existing IPv4 default route (the physical uplink). The Wintun adapter
 // never owns 0.0.0.0/0 (it gets the two /1 halves), so the 0/0 route is the
@@ -426,3 +460,4 @@ func platformActivate(cfg Config) (Device, error) {
 }
 
 var _ Device = (*windowsDevice)(nil)
+var _ BypassRefresher = (*windowsDevice)(nil)

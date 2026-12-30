@@ -9,7 +9,7 @@ type noopBackend struct{}
 func newPlatformBackend() backend { return noopBackend{} }
 
 func (noopBackend) Read() (snapshot, error)     { return snapshot{}, nil }
-func (noopBackend) Apply(string) error          { return nil }
+func (noopBackend) Apply(string) error          { return ErrUnsupported }
 func (noopBackend) Restore(snapshot) error      { return nil }
 func (noopBackend) Notify()                     {}
 func (noopBackend) ReadBackup() ([]byte, error) { return nil, errNoBackup }

@@ -74,18 +74,31 @@ type Device interface {
 	Reconfigure(ipv4CIDR string) error
 }
 
+// BypassRefresher is implemented by devices whose bypass host routes depend
+// on the host's current default route. The controller calls RefreshBypass
+// before every reconnect attempt so a network change (new Wi-Fi, Ethernet,
+// hotspot, PPPoE) cannot leave the bypass pointing at the old gateway (M16).
+type BypassRefresher interface {
+	RefreshBypass(ips []string) error
+}
+
 // Status is the TUN readiness snapshot exposed through the IPC (get_mode,
 // get_status) and the tun_readiness diagnostic.
 type Status struct {
-	Active          bool   `json:"active"`
-	AdapterName     string `json:"adapter_name"`
-	IPv4CIDR        string `json:"ipv4_cidr"`
-	IPv6CIDR        string `json:"ipv6_cidr"`
-	MTU             uint16 `json:"mtu"`
-	KillSwitch      bool   `json:"kill_switch"`
-	DefaultRoute    bool   `json:"default_route"`
-	IsAdmin         bool   `json:"is_admin"`
-	WintunAvailable bool   `json:"wintun_available"`
+	Active      bool   `json:"active"`
+	AdapterName string `json:"adapter_name"`
+	IPv4CIDR    string `json:"ipv4_cidr"`
+	IPv6CIDR    string `json:"ipv6_cidr"`
+	MTU         uint16 `json:"mtu"`
+	// KillSwitch is kept for the IPC schema but is always false: the tunnel
+	// no longer claims a firewall kill switch (M10). Linux black-holes IPv6
+	// with unreachable routes and removes the catch-all routes on close;
+	// Windows removes the block rule and the routes in Cleanup. Traffic that
+	// is not routed into the tunnel is not blocked by the client.
+	KillSwitch      bool `json:"kill_switch"`
+	DefaultRoute    bool `json:"default_route"`
+	IsAdmin         bool `json:"is_admin"`
+	WintunAvailable bool `json:"wintun_available"`
 }
 
 // Factory creates a Device for a Config. The platform implementation is used
@@ -219,7 +232,7 @@ func (m *Manager) Activate(cfg Config) (Device, error) {
 		IPv4CIDR:        cfg.IPv4CIDR,
 		IPv6CIDR:        cfg.IPv6CIDR,
 		MTU:             cfg.MTU,
-		KillSwitch:      cfg.DefaultRoute,
+		KillSwitch:      false,
 		DefaultRoute:    cfg.DefaultRoute,
 		IsAdmin:         isAdmin,
 		WintunAvailable: drvOK,

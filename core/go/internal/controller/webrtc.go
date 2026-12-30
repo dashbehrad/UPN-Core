@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -22,9 +23,14 @@ const (
 	StageEndpointUnreachable = "endpoint_unreachable"
 	StageSessionFailed       = "session_failed"
 	StageAuthFailed          = "auth_failed"
-	StageProfileInvalid      = "profile_invalid"
-	StageDataPlaneFailed     = "data_plane_failed"
-	StageProbeFailed         = transportiface.StageProbeFailed
+	// StageAuthRejected is the reconnect failure stage for a permanent AUTH
+	// rejection (unknown, revoked or expired client, changed credentials):
+	// retrying cannot succeed, so the reconnect loop stops instead of
+	// redialling forever (M9).
+	StageAuthRejected    = "auth_rejected"
+	StageProfileInvalid  = "profile_invalid"
+	StageDataPlaneFailed = "data_plane_failed"
+	StageProbeFailed     = transportiface.StageProbeFailed
 )
 
 // defaultProbeTimeout bounds the in-tunnel probe before a session is declared
@@ -291,9 +297,24 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 			return
 		}
 		if err := sysproxy.Enable(proxyAddr); err != nil {
-			_ = sess.Close()
-			c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
-			return
+			// Platforms where UPN does not manage the system proxy (Linux,
+			// Android, macOS) report ErrUnsupported: the session and the local
+			// proxy are fine, so keep the connection and say in the status that
+			// only applications pointed at the local proxy are tunnelled
+			// (M12). Any other error is a real failure.
+			if errors.Is(err, sysproxy.ErrUnsupported) {
+				log.Printf("upn: system proxy is not available here (%v); the local proxy at %s stays up", err, proxyAddr)
+				reason := "system_proxy_unsupported: local proxy only at " + proxyAddr
+				if fallbackReason == "" {
+					fallbackReason = reason
+				} else {
+					fallbackReason += "; " + reason
+				}
+			} else {
+				_ = sess.Close()
+				c.failConnect(gen, StageDataPlaneFailed, fmt.Sprintf("failed to set system proxy: %v", err))
+				return
+			}
 		}
 		// System Proxy mode resolves through the LocalProxy's DNS path; TUN
 		// mode configures DNS on the TUN adapter itself (tunnel.Config.DNS)
@@ -404,12 +425,32 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 			return
 		}
 		resume := c.resumeToken
-		slot := c.resumeSlot
+		baseSlot := int(c.resumeSlot)
 		c.mu.RUnlock()
+		// Walk the credential slots on every attempt (M9): the server demuxes
+		// STUN by ufrag and keeps a session whose client vanished until ICE
+		// declares it failed, so redialling with the same slot would talk to
+		// the dead session's ICE/DTLS state and time out again.
+		slot := uint8((baseSlot + attempt) % webrtc.CredentialSlots)
+		// A network change (new Wi-Fi, Ethernet, hotspot) leaves the server
+		// endpoint bypass routes pointing at the old gateway; move them to
+		// the current default route before dialling (M16).
+		if pump != nil {
+			c.refreshTUNBypass(pump, p)
+		}
 
 		newSess, probe, _, err := c.dialWebRTC(ctx, gen, p, resume, slot, true)
 		if err != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			// A permanent AUTH rejection (revoked/expired client, changed
+			// credentials) will not succeed on any slot: stop retrying and
+			// report it instead of looping forever (M9).
+			var ae *webrtc.AuthRejectedError
+			if errors.As(err, &ae) && ae.Permanent() {
+				log.Printf("upn: webrtc reconnect rejected permanently: %v", err)
+				c.failReconnect(gen, StageAuthRejected, err.Error())
 				return
 			}
 			log.Printf("upn: webrtc reconnect attempt %d failed: %v", attempt+1, err)

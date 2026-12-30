@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/upn-network/upn/core/go/internal/config"
@@ -114,4 +115,30 @@ func (c *Controller) reconfigureTUNLease(pump *tunPump, p config.CanonicalProfil
 	c.vpnIP = strings.TrimSpace(info.VPNIP)
 	c.mu.Unlock()
 	return nil
+}
+
+// refreshTUNBypass moves the server endpoint host routes onto the host's
+// current IPv4 default route. The controller calls it before every reconnect
+// dial: after a network change the old bypass routes point at the previous
+// gateway and the new session's UDP could not reach the server (M16).
+func (c *Controller) refreshTUNBypass(pump *tunPump, p config.CanonicalProfile) {
+	if pump == nil || pump.dev == nil || p.WebRTC == nil {
+		return
+	}
+	ref, ok := pump.dev.(tunnel.BypassRefresher)
+	if !ok {
+		return
+	}
+	var ips []string
+	for _, ep := range p.WebRTC.Endpoints {
+		if ep.Address != "" {
+			ips = append(ips, ep.Address)
+		}
+	}
+	if len(ips) == 0 {
+		return
+	}
+	if err := ref.RefreshBypass(ips); err != nil {
+		log.Printf("upn: webrtc reconnect: refreshing server bypass routes failed: %v", err)
+	}
 }

@@ -407,6 +407,55 @@ func (c *Controller) failConnect(gen uint64, stage, reason string) {
 	c.emit(Event{Type: "state_changed", Payload: c.Status()})
 }
 
+// failReconnect ends the reconnect loop when retrying cannot succeed (a
+// permanent AUTH rejection: unknown, revoked or expired client, changed
+// credentials). It tears down the TUN pump, adapter, proxy and DNS exactly
+// like failConnect, but starts from StateReconnecting, which failConnect
+// deliberately ignores (M9).
+func (c *Controller) failReconnect(gen uint64, stage, reason string) {
+	c.mu.Lock()
+	if c.connectGen != gen || c.state != StateReconnecting {
+		c.mu.Unlock()
+		return
+	}
+	stale := c.session
+	c.session = nil
+	c.mu.Unlock()
+
+	if stale != nil {
+		c.proxy.SetSession(nil)
+		_ = stale.Close()
+	}
+	if err := sysproxy.Disable(); err != nil {
+		log.Printf("sysproxy restore: %v", err)
+	}
+	_ = c.proxy.Stop()
+	c.stopTunPump()
+	c.tun.Deactivate()
+	c.dns.RestoreOnDisconnect()
+
+	c.mu.Lock()
+	if c.connectGen != gen || c.state != StateReconnecting {
+		c.mu.Unlock()
+		return
+	}
+	c.state = StateError
+	c.stage = stage
+	c.lastError = reason
+	c.activeTransport = ""
+	c.exitNode = ""
+	c.sessionStartedAt = 0
+	c.sessionVerified = false
+	c.resumeToken = ""
+	c.vpnIP = ""
+	c.fallbackReason = ""
+	c.connectCancel = nil
+	c.connectDone = nil
+	c.mu.Unlock()
+
+	c.emit(Event{Type: "state_changed", Payload: c.Status()})
+}
+
 // Disconnect safely cancels any in-flight attempt, waits for it to stop, then
 // tears down the data plane. It is safe to call from any state.
 func (c *Controller) Disconnect() error {

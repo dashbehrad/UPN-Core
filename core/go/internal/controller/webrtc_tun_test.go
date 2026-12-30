@@ -31,6 +31,7 @@ type fakeTunDevice struct {
 	readCh    chan []byte
 	writeCh   chan []byte
 	closedCh  chan struct{}
+	refreshed [][]string
 }
 
 func newFakeTunDevice(name string) *fakeTunDevice {
@@ -101,6 +102,27 @@ func (f *fakeTunDevice) isClosed() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.closed
+}
+
+// RefreshBypass implements tunnel.BypassRefresher so the reconnect tests can
+// see the controller move the server endpoint routes before each dial (M16).
+func (f *fakeTunDevice) RefreshBypass(ips []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshed = append(f.refreshed, append([]string(nil), ips...))
+	return nil
+}
+
+func (f *fakeTunDevice) refreshCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.refreshed)
+}
+
+func (f *fakeTunDevice) refreshedIPs() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.refreshed...)
 }
 
 func (f *fakeTunDevice) reconfigured() []string {

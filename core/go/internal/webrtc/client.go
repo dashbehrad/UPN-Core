@@ -299,7 +299,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 			var e authErr
 			_ = json.Unmarshal(m.Data, &e)
 			select {
-			case authErrCh <- fmt.Errorf("webrtc: auth rejected: %s (%s)", e.Code, e.Message):
+			case authErrCh <- &AuthRejectedError{Code: e.Code, Message: e.Message}:
 			default:
 			}
 		case "pong":

@@ -13,6 +13,12 @@ import (
 
 var errNoBackup = errors.New("no system proxy transaction")
 
+// ErrUnsupported is returned by Enable on platforms where UPN does not
+// manage the system proxy (everything except Windows). The controller treats
+// it as "System Proxy mode is not available here" and keeps the session up
+// with the local proxy only, instead of failing the connection (M12).
+var ErrUnsupported = errors.New("system proxy is not supported on this platform")
+
 // snapshot is the user's proxy configuration before UPN changed it.
 type snapshot struct {
 	ProxyEnable    uint32 `json:"proxy_enable"`

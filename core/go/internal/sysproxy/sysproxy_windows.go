@@ -77,6 +77,14 @@ func (b *windowsBackend) Apply(proxyAddr string) error {
 	if err := k.SetStringValue("ProxyOverride", defaultProxyOverride); err != nil {
 		return err
 	}
+	// WinINet prefers a PAC script over the manual proxy: with AutoConfigURL
+	// still set (WPAD or a corporate PAC) Windows would keep sending traffic
+	// to the PAC's proxy and bypass UPN completely (M11). Clear it while the
+	// session is up; Restore puts the original value back (the snapshot keeps
+	// it). DeleteValue reports ErrNotExist when there was no PAC.
+	if err := k.DeleteValue("AutoConfigURL"); err != nil && err != registry.ErrNotExist {
+		return err
+	}
 	return nil
 }
 

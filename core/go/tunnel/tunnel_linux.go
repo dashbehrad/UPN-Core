@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -38,12 +39,15 @@ func ipPath() (string, error) {
 	return "", fmt.Errorf("iproute2 'ip' binary not found")
 }
 
+// runIP runs iproute2 with a fixed C locale so error messages are stable
+// (blockIPv6 matches "Address family not supported").
 func runIP(args ...string) error {
 	bin, err := ipPath()
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -53,18 +57,12 @@ func runIP(args ...string) error {
 	return nil
 }
 
-// ipDefaultRoute returns the gateway and device of the existing IPv4 default
-// route (the physical uplink). Empty strings when there is none.
-func ipDefaultRoute() (gw, dev string) {
-	bin, err := ipPath()
-	if err != nil {
-		return "", ""
-	}
-	out, err := exec.Command(bin, "-4", "route", "show", "default").Output()
-	if err != nil {
-		return "", ""
-	}
-	for _, line := range strings.Split(string(out), "\n") {
+// parseIPRouteDefault parses the output of "ip -4 route show default" and
+// returns the gateway ("" for an on-link default, which PPPoE and mobile
+// broadband links use) and the device of the first usable default route. The
+// tunnel adapter itself and loopback are skipped.
+func parseIPRouteDefault(out, skipIface string) (gw, dev string, ok bool) {
+	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 || f[0] != "default" {
 			continue
@@ -78,12 +76,130 @@ func ipDefaultRoute() (gw, dev string) {
 				d = f[i+1]
 			}
 		}
-		if d == "" || d == "lo" {
+		if d == "" || d == "lo" || d == skipIface {
 			continue
 		}
-		return g, d
+		return g, d, true
 	}
-	return "", ""
+	return "", "", false
+}
+
+// parseProcNetRoute parses /proc/net/route and returns the gateway ("" for an
+// on-link route) and device of the lowest-metric IPv4 default route, skipping
+// skipIface and loopback.
+//
+// Columns: Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window
+// IRTT. Destination and Mask are zero for a default route, Flags is
+// hexadecimal (RTF_UP=0x1, RTF_GATEWAY=0x2) and Metric is decimal. The old
+// fallback compared the Mask column with the flag value 3, so it never
+// matched an on-link default and threw away the device the "ip" output had
+// already found (H12).
+func parseProcNetRoute(data, skipIface string) (gw, dev string, ok bool) {
+	bestMetric := -1
+	for i, line := range strings.Split(data, "\n") {
+		if i == 0 {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		iface, dest, gwHex, flagsHex, metricField, mask := f[0], f[1], f[2], f[3], f[6], f[7]
+		if dest != "00000000" || mask != "00000000" {
+			continue
+		}
+		if iface == "lo" || iface == skipIface {
+			continue
+		}
+		flags, err := strconv.ParseUint(flagsHex, 16, 32)
+		if err != nil || flags&0x1 == 0 { // RTF_UP
+			continue
+		}
+		metric, err := strconv.Atoi(metricField)
+		if err != nil {
+			metric = 0
+		}
+		g := ""
+		if flags&0x2 != 0 { // RTF_GATEWAY: via a next hop; without it on-link
+			v, err := strconv.ParseUint(gwHex, 16, 32)
+			if err != nil {
+				continue
+			}
+			// The kernel prints the address in host byte order (little endian).
+			b := [4]byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)}
+			if ip := net.IP(b[:]).String(); ip != "0.0.0.0" {
+				g = ip
+			}
+		}
+		if bestMetric < 0 || metric < bestMetric {
+			bestMetric, gw, dev, ok = metric, g, iface, true
+		}
+	}
+	return gw, dev, ok
+}
+
+// ipDefaultRoute returns the gateway ("" for an on-link default) and device of
+// the physical IPv4 default route, skipping skipIface and loopback. It asks
+// iproute2 first and falls back to /proc/net/route when the command output has
+// no usable line (minimal environments without iproute2).
+func ipDefaultRoute(skipIface string) (gw, dev string, ok bool) {
+	if bin, err := ipPath(); err == nil {
+		if out, err := exec.Command(bin, "-4", "route", "show", "default").Output(); err == nil {
+			if gw, dev, ok := parseIPRouteDefault(string(out), skipIface); ok {
+				return gw, dev, true
+			}
+		}
+	}
+	raw, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return "", "", false
+	}
+	return parseProcNetRoute(string(raw), skipIface)
+}
+
+// bypassRouteArgs returns the iproute2 arguments of the host route that keeps
+// one server endpoint on the physical uplink (gw "" means on-link).
+func bypassRouteArgs(ip, gw, dev string) []string {
+	args := []string{"route", "replace", ip + "/32"}
+	if gw != "" {
+		args = append(args, "via", gw)
+	}
+	return append(args, "dev", dev)
+}
+
+// tunnelRouteHalves are the two /1 routes that take over the IPv4 default
+// without replacing it: they are more specific than 0.0.0.0/0, so every
+// destination uses the tunnel, while the host's own default route (and its
+// metric, gateway and device) stays in the table untouched. Closing the
+// adapter removes them with the interface, so a crash or a disconnect never
+// leaves the machine without a default route (H11).
+var tunnelRouteHalves = []string{"0.0.0.0/1", "128.0.0.0/1"}
+
+// ipv6BlockHalves are the two /1 unreachable routes that black-hole IPv6
+// while the tunnel is up (H9).
+var ipv6BlockHalves = []string{"::/1", "8000::/1"}
+
+// blockIPv6 black-holes IPv6 while the tunnel is connected: the tunnel
+// carries IPv4 only, and a dual-stack host would otherwise send IPv6 straight
+// out of the physical interface with the user's real address. Unreachable
+// routes make applications fail over to IPv4 immediately. A kernel without
+// IPv6 support is not an error.
+func blockIPv6() error {
+	for _, half := range ipv6BlockHalves {
+		if err := runIP("-6", "route", "replace", "unreachable", half, "metric", "1"); err != nil {
+			if strings.Contains(err.Error(), "Address family not supported") {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func unblockIPv6() {
+	for _, half := range ipv6BlockHalves {
+		_ = runIP("-6", "route", "del", "unreachable", half)
+	}
 }
 
 type bypassRoute struct {
@@ -100,6 +216,8 @@ type linuxDevice struct {
 	mtu          uint16
 	gateway      string
 	bypass       []bypassRoute
+	dns          *systemDNS
+	v6Blocked    bool
 	mu           sync.Mutex
 	closed       bool
 	closeOnce    sync.Once
@@ -171,16 +289,63 @@ func (d *linuxDevice) Reconfigure(ipv4CIDR string) error {
 	return nil
 }
 
+// RefreshBypass reinstalls the server endpoint host routes for the current
+// physical default route. The controller calls it before every reconnect
+// attempt: after a network change (Wi-Fi to Ethernet, a hotspot, PPPoE) the
+// bypass routes still point at the old gateway and the new session could not
+// reach the server (M16).
+func (d *linuxDevice) RefreshBypass(ips []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errClosed
+	}
+	if !d.defaultRoute {
+		return nil
+	}
+	v4 := IPv4Hosts(ips)
+	if len(v4) == 0 {
+		return nil
+	}
+	gw, dev, ok := ipDefaultRoute(d.name)
+	if !ok {
+		return fmt.Errorf("no IPv4 default route to reach the server endpoints %v", v4)
+	}
+	for _, b := range d.bypass {
+		args := []string{"route", "del", b.ip + "/32"}
+		if b.gw != "" {
+			args = append(args, "via", b.gw)
+		}
+		args = append(args, "dev", b.dev)
+		_ = runIP(args...)
+	}
+	var next []bypassRoute
+	for _, ip := range v4 {
+		if err := runIP(bypassRouteArgs(ip, gw, dev)...); err != nil {
+			return err
+		}
+		next = append(next, bypassRoute{ip: ip, gw: gw, dev: dev})
+	}
+	d.bypass = next
+	return nil
+}
+
 func (d *linuxDevice) Close() error {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
 		d.closed = true
 		d.mu.Unlock()
 		// Routes that point at this device vanish with the interface; the
-		// default route we replaced and the bypass host routes are removed
-		// explicitly first so a half-closed state is never left behind.
+		// catch-all /1 halves, the IPv6 block and the bypass host routes are
+		// removed explicitly first so a half-closed state is never left
+		// behind. The host's own default route was never touched (H11).
 		if d.defaultRoute {
-			_ = runIP("route", "del", "default", "dev", d.name)
+			for _, half := range tunnelRouteHalves {
+				_ = runIP("route", "del", half, "dev", d.name)
+			}
+		}
+		if d.v6Blocked {
+			unblockIPv6()
 		}
 		for _, b := range d.bypass {
 			args := []string{"route", "del", b.ip + "/32"}
@@ -189,6 +354,9 @@ func (d *linuxDevice) Close() error {
 			}
 			args = append(args, "dev", b.dev)
 			_ = runIP(args...)
+		}
+		if d.dns != nil {
+			d.dns.restore()
 		}
 		if !d.defaultRoute && d.gateway != "" {
 			_ = runIP("route", "del", d.gateway+"/32", "dev", d.name)
@@ -276,34 +444,41 @@ func platformActivate(cfg Config) (Device, error) {
 
 	if cfg.DefaultRoute {
 		// Bypass host routes first so the server endpoint stays reachable via
-		// the physical uplink while the default route points at the tunnel.
-		physGW, physDev := ipDefaultRoute()
-		if physGW == "" {
-			physGW, physDev = ipDefaultRouteFromTable()
+		// the physical uplink while the catch-all routes point at the tunnel.
+		// A missing uplink or a failed bypass route aborts activation: without
+		// the bypass the tunnel's own UDP would be routed into the tunnel and
+		// the connection would die (H12).
+		v4 := IPv4Hosts(cfg.BypassIPs)
+		physGW, physDev, ok := "", "", false
+		if len(v4) > 0 {
+			physGW, physDev, ok = ipDefaultRoute(name)
+			if !ok {
+				return fail("bypass route", fmt.Errorf("no IPv4 default route found to reach the server endpoints %v", v4))
+			}
 		}
-		for _, bip := range cfg.BypassIPs {
-			bip = strings.TrimSpace(bip)
-			if net.ParseIP(bip) == nil || net.ParseIP(bip).To4() == nil {
-				continue
-			}
-			if physDev == "" {
-				continue
-			}
-			args := []string{"route", "replace", bip + "/32"}
-			if physGW != "" {
-				args = append(args, "via", physGW)
-			}
-			args = append(args, "dev", physDev)
-			if err := runIP(args...); err != nil {
-				// Not fatal: the bypass only matters when the server is
-				// reached over the same uplink the default route used.
-				d.bypass = append(d.bypass, bypassRoute{ip: bip, gw: physGW, dev: physDev})
-				continue
+		for _, bip := range v4 {
+			if err := runIP(bypassRouteArgs(bip, physGW, physDev)...); err != nil {
+				return fail("bypass route "+bip, err)
 			}
 			d.bypass = append(d.bypass, bypassRoute{ip: bip, gw: physGW, dev: physDev})
 		}
-		if err := runIP("route", "replace", "default", "dev", name); err != nil {
-			return fail("default route", err)
+		// DNS (H10): point the system resolver at the tunnel resolvers.
+		st, err := applySystemDNS(cfg.DNS, name)
+		if err != nil {
+			return fail("dns", err)
+		}
+		d.dns = st
+		// IPv6 (H9): black-hole IPv6 while the tunnel carries IPv4 only.
+		if err := blockIPv6(); err != nil {
+			return fail("ipv6 block", err)
+		}
+		d.v6Blocked = true
+		// Catch-all as two /1 halves (H11): more specific than the physical
+		// default route, which stays in place.
+		for _, half := range tunnelRouteHalves {
+			if err := runIP("route", "replace", half, "dev", name); err != nil {
+				return fail("tunnel route "+half, err)
+			}
 		}
 	} else if gw != "" {
 		// Host-only mode (lab/tests): route the tunnel gateway itself through
@@ -315,41 +490,6 @@ func platformActivate(cfg Config) (Device, error) {
 	return d, nil
 }
 
-// ipDefaultRouteFromTable is a fallback for hosts whose default route has no
-// "via" (point-to-point uplinks such as cloud DHCP networks): it reads
-// /proc/net/route.
-func ipDefaultRouteFromTable() (gw, dev string) {
-	raw, err := os.ReadFile("/proc/net/route")
-	if err != nil {
-		return "", ""
-	}
-	for i, line := range strings.Split(string(raw), "\n") {
-		if i == 0 {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) < 4 {
-			continue
-		}
-		if f[1] == "00000000" && f[7] == "00000003" {
-			var g [4]byte
-			var v uint32
-			if _, err := fmt.Sscanf(f[2], "%X", &v); err != nil {
-				continue
-			}
-			g[0] = byte(v)
-			g[1] = byte(v >> 8)
-			g[2] = byte(v >> 16)
-			g[3] = byte(v >> 24)
-			gwStr := net.IP(g[:]).String()
-			if gwStr == "0.0.0.0" {
-				gwStr = ""
-			}
-			return gwStr, f[0]
-		}
-	}
-	return "", ""
-}
-
 var _ Device = (*linuxDevice)(nil)
+var _ BypassRefresher = (*linuxDevice)(nil)
 var _ io.ReadWriteCloser = (*linuxDevice)(nil)

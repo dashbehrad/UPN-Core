@@ -95,7 +95,7 @@ func TestManagerActivateDeactivateWithFactory(t *testing.T) {
 		t.Errorf("default adapter name = %q", gotCfg.AdapterName)
 	}
 	st := m.Status()
-	if !st.Active || st.AdapterName != "faketun0" || st.IPv4CIDR != "10.88.0.3/24" || st.MTU != 1100 || !st.DefaultRoute || !st.KillSwitch {
+	if !st.Active || st.AdapterName != "faketun0" || st.IPv4CIDR != "10.88.0.3/24" || st.MTU != 1100 || !st.DefaultRoute || st.KillSwitch {
 		t.Errorf("unexpected status: %+v", st)
 	}
 	if !st.WintunAvailable {
