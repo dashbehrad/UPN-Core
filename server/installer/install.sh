@@ -3,7 +3,12 @@ set -Eeuo pipefail
 
 REPO_SLUG="${UPN_REPO_SLUG:-dashbehrad/UPN-Core}"
 REPO_URL="${UPN_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
-REPO_BRANCH="${UPN_REPO_BRANCH:-main}"
+# Review M19: there is no default branch for source builds. A source build is
+# opt-in (UPN_ALLOW_SOURCE_BUILD=1) and must be pinned with UPN_SOURCE_REF to a
+# release tag (e.g. v1.0) or a full 40-character commit hash; moving branch
+# names such as "main" are refused.
+ALLOW_SOURCE_BUILD="${UPN_ALLOW_SOURCE_BUILD:-0}"
+SOURCE_REF="${UPN_SOURCE_REF:-}"
 INSTALL_BIN_DIR="/usr/local/bin"
 SERVICE_PATH="/etc/systemd/system/upn-server.service"
 WORK_DIR=""
@@ -88,9 +93,25 @@ verify_asset() {
   echo "Verified ${name} (sha256 ${actual:0:16}...)"
 }
 
+# A source build must be pinned: a release tag (vX.Y or vX.Y.Z) or a full
+# 40-character commit hash. Anything else (a branch name, "HEAD", a short
+# hash) is refused because it would build whatever the branch points at today.
+validate_source_ref() {
+  local ref="$1"
+  if [[ -z "${ref}" ]]; then
+    echo "Error: source builds require UPN_SOURCE_REF to be pinned to a release tag (e.g. v1.0) or a full 40-character commit hash." >&2
+    return 1
+  fi
+  if [[ "${ref}" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.]+)?$ || "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
+    return 0
+  fi
+  echo "Error: UPN_SOURCE_REF='${ref}' is not a pinned release tag (vX.Y[.Z]) or a full 40-character commit hash; branch names and moving refs are refused for source builds." >&2
+  return 1
+}
 # Optional detached signature over checksums.txt. Enable by providing a URL to
 # an armored public key in UPN_RELEASE_GPG_KEY; the release asset must include
-# checksums.txt.sig.
+# checksums.txt.sig (the release workflow signs it when the repository secret
+# UPN_RELEASE_GPG_PRIVATE_KEY is configured).
 verify_manifest_signature() {
   local manifest="$1"
   if [[ -z "${UPN_RELEASE_GPG_KEY:-}" ]]; then
@@ -284,9 +305,18 @@ install_native_release() {
 
   echo "Fetching release checksum manifest..."
   if ! curl -fsSL "${RELEASE_ASSET_BASE}/checksums.txt" -o "${manifest}"; then
-    echo "No published checksum manifest found; falling back to building from source." >&2
-    SOURCE_BUILD_REQUIRED=1
-    return 0
+    # Review M19: fail closed. A blocked or missing manifest must never turn
+    # into an unverified build from a moving branch running as root.
+    if [[ "${ALLOW_SOURCE_BUILD}" == "1" ]]; then
+      echo "No published checksum manifest found; UPN_ALLOW_SOURCE_BUILD=1 is set, so a pinned source build will be attempted." >&2
+      SOURCE_BUILD_REQUIRED=1
+      return 0
+    fi
+    echo "Error: could not download the release checksum manifest (${RELEASE_ASSET_BASE}/checksums.txt)." >&2
+    echo "Refusing to install an unverified build. Check the network or proxy and retry, or opt in" >&2
+    echo "to a source build pinned to a release tag or commit:" >&2
+    echo "  sudo UPN_ALLOW_SOURCE_BUILD=1 UPN_SOURCE_REF=v1.0 bash install.sh" >&2
+    return 1
   fi
   verify_manifest_signature "${manifest}"
 
@@ -335,8 +365,30 @@ install_from_source() {
   apt-get update -qq
   apt-get install -y -qq curl git ca-certificates build-essential pkg-config libssl-dev golang-go cargo rustc >/dev/null
 
-  echo "Cloning UPN-Core (${REPO_BRANCH})..."
-  git clone --depth=1 --single-branch --branch "${REPO_BRANCH}" "${REPO_URL}" "${WORK_DIR}/src"
+  validate_source_ref "${SOURCE_REF}" || return 1
+  echo "Fetching UPN-Core at pinned ref ${SOURCE_REF}..."
+  git init -q "${WORK_DIR}/src"
+  git -C "${WORK_DIR}/src" remote add origin "${REPO_URL}"
+  if ! git -C "${WORK_DIR}/src" fetch --depth=1 origin "${SOURCE_REF}"; then
+    echo "Error: could not fetch pinned ref '${SOURCE_REF}' from ${REPO_URL}." >&2
+    return 1
+  fi
+  git -C "${WORK_DIR}/src" checkout -q --detach FETCH_HEAD
+  echo "Source build commit: $(git -C "${WORK_DIR}/src" rev-parse HEAD)"
+  # The distro Go may be older than go.mod requires (currently go 1.26); say so
+  # clearly instead of failing halfway through the build.
+  local want_go have_go
+  want_go="$(awk '/^go / { print $2; exit }' "${WORK_DIR}/src/core/go/go.mod")"
+  have_go="$(go version | awk '{ print $3 }' | sed 's/^go//')"
+  case "${have_go}" in
+    *.*.*) ;;
+    *) have_go="${have_go}.0" ;;
+  esac
+  if [[ -n "${want_go}" && "$(printf '%s\n%s\n' "${want_go}" "${have_go}" | sort -V | head -n1)" != "${want_go}" ]]; then
+    echo "Error: the installed Go (${have_go}) is older than core/go/go.mod requires (${want_go})." >&2
+    echo "Install Go ${want_go} or newer and rerun the installer with UPN_ALLOW_SOURCE_BUILD=1 UPN_SOURCE_REF=${SOURCE_REF}." >&2
+    return 1
+  fi
 
   ensure_service_identity_and_paths
 

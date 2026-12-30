@@ -20,7 +20,7 @@ Android, the desktop app, the CLI and `upnd -import-profile` all show this messa
 
 ## Steps on the server
 
-1. Update the server to this build (`install.sh` from the release, or rebuild). On first start `upnd` generates the WebRTC identity and DTLS certificate in `/etc/upn/certs` and writes `webrtc.pin`.
+1. Update the server to this build (`install.sh` from the release, or rebuild). The installer fails closed if it cannot download `checksums.txt`; to verify a signed manifest set `UPN_RELEASE_GPG_KEY` to the URL or path of the release public key. A source build is opt-in and pinned: `sudo UPN_ALLOW_SOURCE_BUILD=1 UPN_SOURCE_REF=v1.0 bash install.sh` (a release tag or a full 40-hex commit; the installer no longer falls back to `main`). On first start `upnd` generates the WebRTC identity and DTLS certificate in `/etc/upn/certs` and writes `webrtc.pin`.
 2. Make sure UDP is open for the chosen port(s). The setup wizard (`sudo upn server install`) or `upn server` firewall handling opens `webrtc_port` and `webrtc_alt_ports` (UDP only).
 3. Reissue a profile for every client:
    ```bash
@@ -33,7 +33,7 @@ Android, the desktop app, the CLI and `upnd -import-profile` all show this messa
 
 1. Update the client (Windows installer, Linux binaries, Android APK).
 2. Import the new `upn://v2/...` profile (`upn import <uri-or-file>`, the desktop app, or Android → Configurations). Remove the old v1 profile.
-3. Connect. Windows uses TUN mode by default; if the TUN adapter cannot start, the client falls back to System Proxy and shows the reason. Linux CLI/core keep the local SOCKS5/HTTP proxy (`upn connect --proxy-env`).
+3. Connect. Windows uses TUN mode by default; if the TUN adapter cannot start, the client falls back to System Proxy and shows the reason. `upnd` asks for administrator rights through UAC when it is started unelevated; declining keeps System Proxy mode working. On Android, if the tunnel fails, the app points to Android's "Block connections without VPN" setting (UPN has no built-in kill switch), and a no-traffic stall keeps the VPN interface up instead of dropping it. Linux CLI/core use the same core (TUN mode when the process can create a TUN interface, otherwise the local SOCKS5/HTTP proxy, `upn connect --proxy-env`).
 
 ## Rolling back
 

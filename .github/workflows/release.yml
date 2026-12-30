@@ -279,6 +279,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          UPN_RELEASE_GPG_PRIVATE_KEY: ${{ secrets.UPN_RELEASE_GPG_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "$TAG" || ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
@@ -290,8 +291,26 @@ jobs:
               --title "UPN Core $TAG" \
               --notes "Release assets for **$TAG** are being built — downloads, checksums and full notes appear here automatically when the build finishes."
           fi
-          # checksums.txt provides integrity checks only; it is not cryptographically signed.
           (cd dist && sha256sum * > checksums.txt)
+          # Review M19: sign the checksum manifest when the release signing key
+          # is configured (repository secret UPN_RELEASE_GPG_PRIVATE_KEY, an
+          # armored private key). The installer verifies checksums.txt against
+          # checksums.txt.sig when UPN_RELEASE_GPG_KEY points at the public key.
+          # Without the secret the manifest is published unsigned and the
+          # installer says so; it never falls back to an unverified source build.
+          if [[ -n "${UPN_RELEASE_GPG_PRIVATE_KEY:-}" ]]; then
+            printf '%s\n' "$UPN_RELEASE_GPG_PRIVATE_KEY" | gpg --batch --yes --import
+            KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ { print $5; exit }')"
+            if [[ -z "$KEY_ID" ]]; then
+              echo "Error: UPN_RELEASE_GPG_PRIVATE_KEY did not import a usable secret key." >&2
+              exit 1
+            fi
+            gpg --batch --yes --local-user "$KEY_ID" --armor --detach-sign \
+              --output dist/checksums.txt.sig dist/checksums.txt
+            echo "Signed checksums.txt -> checksums.txt.sig"
+          else
+            echo "Note: UPN_RELEASE_GPG_PRIVATE_KEY is not configured; checksums.txt is published unsigned (integrity only)." >&2
+          fi
           gh release upload "$TAG" dist/* --repo "$REPO" --clobber
       - name: Generate changelog notes
         env:
