@@ -14,6 +14,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -140,6 +141,8 @@ public class UpnVpnService extends VpnService {
     private volatile String webrtcIfaceName = "";
     private volatile int webrtcIfaceIndex = 0;
     private volatile int webrtcIfaceMtu = 0;
+    /** Endpoint-memory key of the physical network the session is bound to. */
+    private volatile String webrtcNetworkKey = "";
     private volatile long rttMs = -1;
     private volatile long webrtcReconnects = 0;
     private volatile ConnectivityManager.NetworkCallback networkCallback;
@@ -229,6 +232,7 @@ public class UpnVpnService extends VpnService {
         webrtcIfaceName = "";
         webrtcIfaceIndex = 0;
         webrtcIfaceMtu = 0;
+        webrtcNetworkKey = "";
         rttMs = -1;
         webrtcReconnects = 0;
         firstTxLogged = false;
@@ -308,6 +312,8 @@ public class UpnVpnService extends VpnService {
         String ifaceName = "";
         int ifaceIndex = 0;
         int ifaceMtu = 0;
+        /** IPv4 default gateway of the network, empty when it has none. */
+        String gateway = "";
     }
 
     /**
@@ -348,6 +354,9 @@ public class UpnVpnService extends VpnService {
                 webrtcIfaceName = net.ifaceName;
                 webrtcIfaceIndex = net.ifaceIndex;
                 webrtcIfaceMtu = net.ifaceMtu;
+                // Endpoint memory bucket: the network the session starts on.
+                webrtcNetworkKey = NetworkKeys.of(net.ifaceName, net.gateway, net.localIp);
+                b.setNetworkKey(webrtcNetworkKey);
             } else {
                 Log.w(TAG, "No physical IPv4 network found; the OS will choose the outer socket address");
             }
@@ -819,18 +828,21 @@ public class UpnVpnService extends VpnService {
             Log.i(TAG, "No usable physical IPv4 network right now; keeping the current session");
             return;
         }
+        String newNetworkKey = NetworkKeys.of(info.ifaceName, info.gateway, info.localIp);
         if (info.localIp.equals(webrtcLocalIp) && info.ifaceIndex == webrtcIfaceIndex
-                && info.ifaceName.equals(webrtcIfaceName)) {
+                && info.ifaceName.equals(webrtcIfaceName) && newNetworkKey.equals(webrtcNetworkKey)) {
             return;
         }
         webrtcLocalIp = info.localIp;
         webrtcIfaceName = info.ifaceName;
         webrtcIfaceIndex = info.ifaceIndex;
         webrtcIfaceMtu = info.ifaceMtu;
+        webrtcNetworkKey = newNetworkKey;
         Log.i(TAG, "Underlying network changed: local=" + info.localIp + " iface=" + info.ifaceName
-                + " index=" + info.ifaceIndex + " mtu=" + info.ifaceMtu + "; redialing WebRTC session");
+                + " index=" + info.ifaceIndex + " mtu=" + info.ifaceMtu + " network=" + newNetworkKey
+                + "; redialing WebRTC session");
         try {
-            b.redial(info.localIp, info.ifaceName, info.ifaceIndex, info.ifaceMtu);
+            b.redialOnNetwork(info.localIp, info.ifaceName, info.ifaceIndex, info.ifaceMtu, newNetworkKey);
         } catch (Exception e) {
             Log.w(TAG, "WebRTC redial failed: " + safeMessage(e));
         }
@@ -865,6 +877,7 @@ public class UpnVpnService extends VpnService {
             out.localIp = v4.getHostAddress();
             out.ifaceName = name;
             out.ifaceMtu = lp.getMtu() > 0 ? lp.getMtu() : 1500;
+            out.gateway = defaultIpv4Gateway(lp);
             try {
                 NetworkInterface ni = NetworkInterface.getByName(name);
                 if (ni != null) {
@@ -876,6 +889,31 @@ public class UpnVpnService extends VpnService {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /**
+     * The IPv4 default gateway of a network from its LinkProperties routes, or
+     * "" when the network has no IPv4 default route (or the route is directly
+     * connected with no gateway). Used only for the endpoint-memory network
+     * key; it never affects routing.
+     */
+    private static String defaultIpv4Gateway(LinkProperties lp) {
+        if (lp == null) {
+            return "";
+        }
+        try {
+            for (RouteInfo route : lp.getRoutes()) {
+                if (route == null || !route.isDefaultRoute()) {
+                    continue;
+                }
+                InetAddress gw = route.getGateway();
+                if (gw instanceof Inet4Address && !gw.isAnyLocalAddress()) {
+                    return gw.getHostAddress();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     /** The physical network that carries the outer WebRTC UDP socket. */

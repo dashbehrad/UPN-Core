@@ -11,6 +11,7 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
+	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/profile"
 	"github.com/upn-network/upn/core/go/internal/splittunnel"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
@@ -141,6 +142,13 @@ type Controller struct {
 
 	webrtcTransport transportiface.Transport
 
+	// memory is the per-network endpoint memory (learned success rate and
+	// latency per server endpoint); nil when endpoint memory is disabled.
+	memory *netmemory.Memory
+	// endpointLock is the user's endpoint lock ("8443", "203.0.113.5:8443"),
+	// "" for automatic ordering. It is persisted in the memory file.
+	endpointLock string
+
 	// tunPump is set while TUN mode is active: it moves packets between the
 	// OS TUN adapter (owned by c.tun) and c.session's tun channel.
 	tunPump *tunPump
@@ -165,7 +173,7 @@ func NewController() *Controller {
 	if err := sysproxy.RecoverIfNeeded(); err != nil {
 		log.Printf("sysproxy recovery: %v", err)
 	}
-	return &Controller{
+	c := &Controller{
 		state:     StateDisconnected,
 		mode:      ModeTUN, // desktop default for upn://v2 profiles; System Proxy is the fallback
 		splitMode: splittunnel.ModeAll,
@@ -178,6 +186,10 @@ func NewController() *Controller {
 		probeTimeout:    defaultProbeTimeout,
 		webrtcTransport: webrtc.NewTransport(),
 	}
+	if !netmemory.Disabled() {
+		c.memory = netmemory.Open(netmemory.DefaultPath())
+	}
+	return c
 }
 
 func (c *Controller) Subscribe() chan Event {

@@ -740,12 +740,46 @@
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Endpoint lock"
+                        android:textColor="@color/text_muted"
+                        android:textSize="13sp" />
+
+                    <EditText
+                        android:id="@+id/endpointLockInput"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:autofillHints=""
+                        android:background="@drawable/bg_input"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:hint="Auto (learned)"
+                        android:importantForAutofill="no"
+                        android:inputType="textNoSuggestions"
+                        android:maxLength="64"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="6dp"
+                        android:singleLine="true"
+                        android:textColor="@color/text_primary"
+                        android:textColorHint="@color/text_muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:lineSpacingMultiplier="1.3"
-                    android:text="MTU override applies on next connect (1100–1280, clamped to the server MTU). Bypass LAN (off by default) routes only public IPv4 ranges through the VPN, like v2rayNG."
+                    android:text="MTU override applies on next connect (1100–1280, clamped to the server MTU). Bypass LAN (off by default) routes only public IPv4 ranges through the VPN, like v2rayNG. Endpoint lock (a port such as 8443, or address:port; empty or auto = learned) forces one server port instead of letting the app try the one that worked on this network first."
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
             </LinearLayout>

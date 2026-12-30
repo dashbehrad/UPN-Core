@@ -104,6 +104,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private EditText vpnMtuInput;
     private CheckBox bypassLanCheck;
+    private EditText endpointLockInput;
     private TextView routesValue;
 
     private int activeTab = 0;
@@ -176,6 +177,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         vpnMtuInput = findViewById(R.id.vpnMtuInput);
         bypassLanCheck = findViewById(R.id.bypassLanCheck);
+        endpointLockInput = findViewById(R.id.endpointLockInput);
         routesValue = findViewById(R.id.routesValue);
 
         final TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
@@ -214,6 +216,27 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             tunnelPrefs.setBypassLan(checked);
             updateRoutesDisplay(tunnelPrefs);
             notifyTunnelSettingsChanged();
+        });
+        // Manual server-endpoint lock: a port ("8443"), a host or "host:port";
+        // empty or "auto" returns to the per-network learned ordering.
+        endpointLockInput.setText(tunnelPrefs.getEndpointLock());
+        endpointLockInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String normalized = NetworkKeys.normalizeLock(s.toString());
+                if (!normalized.equals(tunnelPrefs.getEndpointLock())) {
+                    tunnelPrefs.setEndpointLock(normalized);
+                    notifyTunnelSettingsChanged();
+                }
+            }
         });
         final SplitPrefs splitPrefs = new SplitPrefs(this);
         splitBypassApps.setChecked(splitPrefs.isBypassSelected());

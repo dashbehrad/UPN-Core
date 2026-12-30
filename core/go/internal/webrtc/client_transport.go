@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
@@ -42,6 +43,24 @@ type Transport struct {
 	// Concurrent attempts use different credential slots, so at most
 	// CredentialSlots attempts run at once.
 	EndpointStagger time.Duration
+	// Memory, when set, remembers which endpoint works on each network and
+	// orders the endpoints of the profile accordingly (last winner first,
+	// cooling endpoints last). It also makes the stagger and the per-attempt
+	// timeout adaptive: 2x and 4x the endpoint's EMA latency, bounded (see
+	// netmemory.Stagger and netmemory.AttemptTimeout). Every attempt outcome
+	// is recorded back into it: success with the handshake latency, failure
+	// on error or timeout. nil disables learning and keeps the profile order.
+	Memory *netmemory.Memory
+	// NetworkKey names the network bucket the memory belongs to (for example
+	// "wlan0:192.168.1.1"). Empty means netmemory.CurrentNetwork() at connect
+	// time.
+	NetworkKey string
+	// EndpointLock forces one server endpoint ("8443", "203.0.113.5" or
+	// "203.0.113.5:8443"). It is strict: only a matching endpoint is tried,
+	// with no fallback to the others. Empty means automatic ordering.
+	// NewTransport fills it from UPN_ENDPOINT_LOCK; the controller sets it
+	// from the user's setting.
+	EndpointLock string
 }
 
 // NewTransport returns a Transport with the production defaults (loopback
@@ -54,6 +73,13 @@ func NewTransport() *Transport {
 			t.Dial.DTLSMimicry = true
 		} else {
 			log.Printf("webrtc: %s is set but this binary was built without -tags covertdtls; DTLS ClientHello mimicry stays off", MimicryEnv)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv(netmemory.LockEnv)); v != "" {
+		if norm, err := netmemory.NormalizeLock(v); err == nil {
+			t.EndpointLock = norm
+		} else {
+			log.Printf("webrtc: ignoring invalid %s=%q: %v", netmemory.LockEnv, v, err)
 		}
 	}
 	return t
@@ -109,10 +135,24 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 		fixedNet = fn
 	}
 
-	n := len(cfg.Endpoints)
+	// Endpoint memory: on this network, try the endpoint that won last time
+	// first; a strict endpoint lock narrows the list to the locked endpoint.
+	network := strings.TrimSpace(t.NetworkKey)
+	if network == "" {
+		network = netmemory.CurrentNetwork()
+	}
+	endpoints := applyEndpointMemory(t.Memory, network, t.EndpointLock, cfg.Endpoints)
+	n := len(endpoints)
 	stagger := t.EndpointStagger
 	if stagger == 0 {
-		stagger = 2 * time.Second
+		stagger = netmemory.DefaultStagger
+		if t.Memory != nil && n > 0 {
+			// Adaptive stagger: wait 2x the preferred endpoint's EMA latency
+			// (bounded to 0.7..2.5 s) before racing the next endpoint, so a
+			// fast endpoint is not raced needlessly and a slow one is not
+			// waited on for a full attempt timeout.
+			stagger = t.Memory.Stagger(network, endpointKey(endpoints[0]))
+		}
 	}
 	if n == 1 {
 		stagger = -1
@@ -132,7 +172,7 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 	results := make(chan dialAttemptResult, n)
 	cancels := make([]context.CancelFunc, n)
 	start := func(i int) {
-		ep := cfg.Endpoints[i]
+		ep := endpoints[i]
 		dcfg := t.Dial
 		dcfg.Endpoint = Endpoint{Addr: ep.Address, Port: ep.Port, Fingerprint: ep.Fingerprint}
 		dcfg.ClientID = cfg.ClientID
@@ -151,10 +191,31 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 			dcfg.LocalIP = localIP
 			dcfg.Net = fixedNet
 		}
-		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		attempt := attemptTimeout
+		epKey := endpointKey(ep)
+		if t.Memory != nil {
+			// Adaptive timeout: an endpoint with a known fast handshake gets
+			// a shorter attempt budget, so a blocked port fails over sooner.
+			if a := t.Memory.AttemptTimeout(network, epKey, attemptTimeout); a > 0 && a < attempt {
+				attempt = a
+			}
+		}
+		actx, cancel := context.WithTimeout(ctx, attempt)
 		cancels[i] = cancel
 		go func() {
+			started := time.Now()
 			s, err := Dial(actx, dcfg)
+			if t.Memory != nil {
+				switch {
+				case err == nil:
+					t.Memory.RecordSuccess(network, epKey, time.Since(started))
+				case ctx.Err() != nil || errors.Is(actx.Err(), context.Canceled):
+					// The connect was cancelled or another endpoint won the
+					// race: not a failure of this endpoint.
+				default:
+					recordEndpointFailure(t.Memory, network, epKey)
+				}
+			}
 			results <- dialAttemptResult{idx: i, s: s, err: err}
 		}()
 	}

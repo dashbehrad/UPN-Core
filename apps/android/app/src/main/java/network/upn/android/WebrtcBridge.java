@@ -3,6 +3,7 @@ package network.upn.android;
 import android.net.VpnService;
 import android.util.Log;
 
+import java.io.File;
 import java.io.IOException;
 
 import mobile.Config;
@@ -29,6 +30,9 @@ import mobile.TunSink;
 final class WebrtcBridge {
     private static final String TAG = "WebrtcBridge";
 
+    /** File the Go core learns the per-network endpoint memory in (app filesDir). */
+    static final String ENDPOINT_MEMORY_FILE = "endpoint-memory.json";
+
     /** Callbacks from the Go core. Invoked on Go goroutines, never the main thread. */
     interface Listener {
         /** One of the {@code WebrtcState.STATE_*} names with its stage and detail. */
@@ -42,6 +46,8 @@ final class WebrtcBridge {
     private final Listener listener;
     private volatile Session session;
     private volatile boolean closed;
+    /** Network key of the active physical network (NetworkKeys.of(...)); empty lets Go derive it. */
+    private volatile String networkKey = "";
 
     WebrtcBridge(VpnService service, Listener listener) {
         this.service = service;
@@ -76,6 +82,15 @@ final class WebrtcBridge {
      */
     static String importProfileJson(String uri, String password) throws Exception {
         return Mobile.importProfile(uri, password);
+    }
+
+    /**
+     * Names the active physical network for the endpoint memory, e.g.
+     * {@code "wlan0:192.168.1.1"} (see {@link NetworkKeys#of}). The Go core
+     * learns which server endpoint works on each network under this key.
+     */
+    void setNetworkKey(String key) {
+        networkKey = key == null ? "" : key.trim();
     }
 
     /**
@@ -127,6 +142,11 @@ final class WebrtcBridge {
         cfg.setInterfaceIndex(ifaceIndex);
         cfg.setInterfaceMTU(ifaceMtu);
         cfg.setMTU(mtu);
+        // Endpoint memory: learned per network in the app's private files dir,
+        // with the user's manual endpoint lock from the settings screen.
+        cfg.setMemoryPath(new File(service.getFilesDir(), ENDPOINT_MEMORY_FILE).getAbsolutePath());
+        cfg.setNetworkKey(networkKey);
+        cfg.setEndpointLock(new TunnelPrefs(service).getEndpointLock());
         Session s = Mobile.connect(profileJson, cfg);
         session = s;
         if (closed) {
@@ -196,6 +216,24 @@ final class WebrtcBridge {
             return;
         }
         s.redial(localIP == null ? "" : localIP, ifaceName == null ? "" : ifaceName, ifaceIndex, ifaceMtu);
+    }
+
+    /**
+     * Like {@link #redial} but also switches the endpoint-memory bucket to the
+     * new network (Wi-Fi to mobile data and back): the endpoints that worked on
+     * the new network are tried first when the session resumes.
+     */
+    void redialOnNetwork(String localIP, String ifaceName, int ifaceIndex, int ifaceMtu, String newNetworkKey)
+            throws Exception {
+        if (newNetworkKey != null && !newNetworkKey.trim().isEmpty()) {
+            networkKey = newNetworkKey.trim();
+        }
+        Session s = session;
+        if (s == null) {
+            return;
+        }
+        s.redialOnNetwork(localIP == null ? "" : localIP, ifaceName == null ? "" : ifaceName, ifaceIndex, ifaceMtu,
+                networkKey);
     }
 
     /** Resolves an IPv4 address through the tunnel's dns channel; returns the JSON array string. */

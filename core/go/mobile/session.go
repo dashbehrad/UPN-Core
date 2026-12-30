@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
+	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 	"github.com/upn-network/upn/core/go/internal/webrtc"
 )
@@ -86,6 +90,11 @@ type Session struct {
 
 	transport *webrtc.Transport
 	protectFn func(fd int) error
+	// memory is the per-network endpoint memory (nil when MemoryPath is
+	// empty or endpoint memory is disabled) and networkKey the bucket it
+	// learns in for the active network.
+	memory     *netmemory.Memory
+	networkKey string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -152,6 +161,26 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 		IncludeLoopback: cfg.includeLoopback,
 		Timeouts:        s.timeouts(),
 	}}
+	if cfg.MemoryPath != "" && !netmemory.Disabled() {
+		s.memory = netmemory.Open(cfg.MemoryPath)
+	}
+	if k := strings.TrimSpace(cfg.NetworkKey); k != "" {
+		s.networkKey = k
+	} else {
+		s.networkKey = netmemory.MobileKey(cfg.InterfaceName, "", cfg.LocalIP)
+	}
+	if s.memory != nil {
+		s.transport.Memory = s.memory
+		s.transport.NetworkKey = s.networkKey
+	}
+	if lock, err := netmemory.NormalizeLock(cfg.EndpointLock); err != nil {
+		log.Printf("mobile: ignoring endpoint lock %q: %v", cfg.EndpointLock, err)
+	} else if lock != "" {
+		if s.memory != nil {
+			_ = s.memory.SetLock(lock)
+		}
+		s.transport.EndpointLock = lock
+	}
 	if cfg.Protector != nil {
 		protector := cfg.Protector
 		s.protectFn = func(fd int) error {
@@ -173,12 +202,27 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 	var stage string
 	var err error
 	usedSlot := startSlot
-	for attempt := 0; attempt < webrtc.CredentialSlots; attempt++ {
+	// excluded holds the endpoints whose in-tunnel probe failed during this
+	// connect: the next endpoint of the profile is tried instead, and the
+	// failure is recorded in the endpoint memory.
+	excluded := map[string]bool{}
+	maxAttempts := webrtc.CredentialSlots + len(p.WebRTC.Endpoints)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		slot := (startSlot + attempt) % webrtc.CredentialSlots
-		sess, probe, stage, err = s.dial(ctx, "", slot, false)
+		var dialed string
+		sess, probe, dialed, stage, err = s.dial(ctx, "", slot, false, excluded)
 		if err == nil {
 			usedSlot = slot
 			break
+		}
+		if stage == StageProbeFailed {
+			if dialed != "" {
+				excluded[dialed] = true
+			}
+			if len(excluded) >= len(p.WebRTC.Endpoints) {
+				break
+			}
+			continue
 		}
 		// Only a failure before the session was authenticated can be a slot
 		// collision; an auth rejection or a probe failure is a real failure.
@@ -271,7 +315,7 @@ func (s *Session) setNetwork(localIP, name string, index, mtu int) {
 	s.mu.Unlock()
 }
 
-func (s *Session) sessionConfig(resume string, slot int, onStage func(string)) transportiface.SessionConfig {
+func (s *Session) sessionConfig(resume string, slot int, onStage func(string), exclude map[string]bool) transportiface.SessionConfig {
 	cfg := transportiface.SessionConfig{
 		ClientID:    s.profile.ClientCredentials.ClientID,
 		AuthToken:   s.profile.ClientCredentials.AuthToken,
@@ -283,6 +327,9 @@ func (s *Session) sessionConfig(resume string, slot int, onStage func(string)) t
 		OnStage:     onStage,
 	}
 	for _, ep := range s.profile.WebRTC.Endpoints {
+		if exclude[net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port))] {
+			continue
+		}
 		cfg.Endpoints = append(cfg.Endpoints, transportiface.Endpoint{
 			Address:     ep.Address,
 			Port:        ep.Port,
@@ -297,9 +344,10 @@ func (s *Session) sessionConfig(resume string, slot int, onStage func(string)) t
 
 // dial runs one transport connect plus the in-tunnel probe. It returns the
 // stage that failed ("" on success): StageConnectFailed, StageAuthFailed or
-// StageProbeFailed. While reconnecting, stages are reported with the
-// StateReconnecting state so the UI stays in "reconnecting".
-func (s *Session) dial(ctx context.Context, resume string, slot int, reconnecting bool) (transportiface.Session, transportiface.ProbeResult, string, error) {
+// StageProbeFailed, and the endpoint that was dialed (for the probe-failure
+// fallback and the endpoint memory). While reconnecting, stages are reported
+// with the StateReconnecting state so the UI stays in "reconnecting".
+func (s *Session) dial(ctx context.Context, resume string, slot int, reconnecting bool, exclude map[string]bool) (transportiface.Session, transportiface.ProbeResult, string, string, error) {
 	onStage := func(stage string) {
 		switch stage {
 		case transportiface.StageEndpointReachable, transportiface.StageSessionEstablishing, transportiface.StageAuthenticated:
@@ -315,23 +363,33 @@ func (s *Session) dial(ctx context.Context, resume string, slot int, reconnectin
 		}
 		s.emit(stage, stage, "")
 	}
-	cfg := s.sessionConfig(resume, slot, onStage)
-	sess, err := s.transport.Connect(ctx, cfg)
+	cfg := s.sessionConfig(resume, slot, onStage, exclude)
+	// Copy the transport and attach the current network key: the session's
+	// active network can change (RedialOnNetwork) while the transport lives on.
+	s.mu.Lock()
+	tr := *s.transport
+	tr.NetworkKey = s.networkKey
+	s.mu.Unlock()
+	sess, err := tr.Connect(ctx, cfg)
 	if err != nil {
 		stage := StageConnectFailed
 		if errors.Is(err, webrtc.ErrAuthRejected) || strings.Contains(err.Error(), "auth rejected") {
 			stage = StageAuthFailed
 		}
-		return nil, transportiface.ProbeResult{}, stage, err
+		return nil, transportiface.ProbeResult{}, "", stage, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, s.probeTimeout())
 	defer cancel()
 	res, err := sess.Probe(probeCtx)
 	if err != nil {
+		dialed := sess.Info().Endpoint
 		_ = sess.Close()
-		return nil, res, StageProbeFailed, fmt.Errorf("in-tunnel probe failed: %w", err)
+		if s.memory != nil {
+			s.memory.RecordFailure(tr.NetworkKey, dialed)
+		}
+		return nil, res, dialed, StageProbeFailed, fmt.Errorf("in-tunnel probe failed: %w", err)
 	}
-	return sess, res, "", nil
+	return sess, res, "", "", nil
 }
 
 // attachTunSink routes tunnel -> TUN packets to the app. Only IPv4 packets
@@ -435,7 +493,7 @@ func (s *Session) reconnect(reason string) {
 		slot := s.slot
 		s.mu.Unlock()
 
-		sess, probe, stage, err := s.dial(s.ctx, resume, slot, true)
+		sess, probe, _, stage, err := s.dial(s.ctx, resume, slot, true, nil)
 		if err != nil {
 			if s.isClosed() {
 				return
@@ -489,6 +547,19 @@ func (s *Session) Redial(localIP string, interfaceName string, interfaceIndex in
 	return nil
 }
 
+// RedialOnNetwork is Redial plus the new network key: when the device moves to
+// another network (new Wi-Fi, mobile data) the endpoint memory switches to
+// that network's bucket, so the endpoints that worked there are tried first.
+// An empty networkKey keeps the current bucket.
+func (s *Session) RedialOnNetwork(localIP string, interfaceName string, interfaceIndex int, interfaceMTU int, networkKey string) error {
+	if k := strings.TrimSpace(networkKey); k != "" {
+		s.mu.Lock()
+		s.networkKey = k
+		s.mu.Unlock()
+	}
+	return s.Redial(localIP, interfaceName, interfaceIndex, interfaceMTU)
+}
+
 // SendTun sends one IPv4 packet from the TUN device to the server over the
 // unreliable, unordered tun channel. Non-IPv4 packets and packets larger than
 // the tunnel MTU are dropped (counted in Stats as tun_tx_dropped); a full send
@@ -539,6 +610,8 @@ type statsPayload struct {
 	TxDropped      uint64                `json:"ipv4_tx_dropped,omitempty"`
 	RxDropped      uint64                `json:"ipv4_rx_dropped,omitempty"`
 	Session        *transportiface.Stats `json:"session,omitempty"`
+	// EndpointMemory is the learned endpoint state of the active network.
+	EndpointMemory *netmemory.Summary `json:"endpoint_memory,omitempty"`
 }
 
 // Stats returns the session counters as JSON (the same field names as the
@@ -549,6 +622,8 @@ func (s *Session) Stats() string {
 	reconnects := s.reconnects
 	lastProbe := s.lastProbeRTTMs
 	lastErr := s.lastError
+	networkKey := s.networkKey
+	mem := s.memory
 	s.mu.Unlock()
 	out := statsPayload{
 		Connected:      cur != nil,
@@ -563,6 +638,11 @@ func (s *Session) Stats() string {
 		st := cur.Stats()
 		out.Session = &st
 		out.VPNIP = st.VPNIP
+	}
+	if mem != nil {
+		if sum := mem.Summary(networkKey); len(sum.Candidates) > 0 || sum.Lock != "" || sum.LastWinner != "" {
+			out.EndpointMemory = &sum
+		}
 	}
 	b, err := json.Marshal(out)
 	if err != nil {

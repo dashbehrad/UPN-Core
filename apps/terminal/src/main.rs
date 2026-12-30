@@ -53,6 +53,10 @@ enum Commands {
     Import { configuration: String },
     /// Run network diagnostics
     Diagnose,
+    /// Show the learned server endpoints for the current network
+    Endpoints,
+    /// Force one server endpoint (a port such as 8443, a host, or host:port); "auto" clears it
+    EndpointLock { value: Option<String> },
     /// Print application and Core versions
     Version,
     /// Server administration commands
@@ -217,6 +221,45 @@ async fn main() {
                 std::process::exit(1);
             }
         },
+        Some(Commands::Endpoints) => match ipc.get_endpoint_memory().await {
+            Ok(mem) => match serde_json::to_string_pretty(&mem) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    eprintln!("Endpoint memory unavailable: {e}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Endpoint memory unavailable: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some(Commands::EndpointLock { value }) => {
+            let res = match value {
+                Some(v) => ipc.set_endpoint_lock(&v).await,
+                None => ipc.get_endpoint_memory().await,
+            };
+            match res {
+                Ok(mem) => {
+                    if mem.lock.is_empty() {
+                        println!("Endpoint lock: automatic ordering");
+                    } else {
+                        println!("Endpoint lock: {}", mem.lock);
+                    }
+                    match serde_json::to_string_pretty(&mem) {
+                        Ok(s) => println!("{s}"),
+                        Err(e) => {
+                            eprintln!("Endpoint lock failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Endpoint lock failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Commands::Version) => {
             println!("upn CLI/TUI: {}", upn_shared::display_version());
             match ipc.get_core_version().await {

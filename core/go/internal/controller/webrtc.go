@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/dns"
+	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/sysproxy"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 	"github.com/upn-network/upn/core/go/internal/webrtc"
@@ -75,6 +78,89 @@ func (c *Controller) SetWebRTCTransport(t transportiface.Transport) {
 	c.mu.Lock()
 	c.webrtcTransport = t
 	c.mu.Unlock()
+}
+
+// SetEndpointMemory overrides the endpoint memory (tests, lab). A nil memory
+// disables learning and keeps the profile order.
+func (c *Controller) SetEndpointMemory(m *netmemory.Memory) {
+	c.mu.Lock()
+	c.memory = m
+	c.mu.Unlock()
+}
+
+// EndpointMemory returns the learned endpoint statistics of the current
+// network (the get_endpoint_memory payload). Candidates is never nil.
+func (c *Controller) EndpointMemory() netmemory.Summary {
+	c.mu.RLock()
+	m := c.memory
+	c.mu.RUnlock()
+	if m == nil {
+		return netmemory.Summary{Network: netmemory.CurrentNetwork(), Candidates: []netmemory.CandidateSummary{}}
+	}
+	s := m.Summary(netmemory.CurrentNetwork())
+	if s.Candidates == nil {
+		s.Candidates = []netmemory.CandidateSummary{}
+	}
+	return s
+}
+
+// SetEndpointLock sets or clears the manual endpoint lock. An empty value,
+// "auto" or "none" clears it. The lock is validated, persisted in the endpoint
+// memory file and used by every later connect: it is strict, only the matching
+// endpoint is tried.
+func (c *Controller) SetEndpointLock(lock string) error {
+	norm, err := netmemory.NormalizeLock(lock)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.memory != nil {
+		if err := c.memory.SetLock(norm); err != nil {
+			return err
+		}
+	}
+	c.endpointLock = norm
+	return nil
+}
+
+// transportForDial returns the transport a connect attempt should use: a copy
+// of the WebRTC transport with the endpoint memory and the endpoint lock
+// attached, so the per-network learning applies to every dial.
+func (c *Controller) transportForDial() transportiface.Transport {
+	c.mu.RLock()
+	tr := c.webrtcTransport
+	mem := c.memory
+	lock := c.endpointLock
+	c.mu.RUnlock()
+	if tr == nil {
+		return nil
+	}
+	if wt, ok := tr.(*webrtc.Transport); ok {
+		cp := *wt
+		cp.Memory = mem
+		if lock != "" {
+			cp.EndpointLock = lock
+		}
+		return &cp
+	}
+	return tr
+}
+
+// recordProbeFailure records a failed in-tunnel probe against the endpoint
+// that authenticated but carried no data, so the next connect deprioritises
+// it on this network.
+func (c *Controller) recordProbeFailure(endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	c.mu.RLock()
+	mem := c.memory
+	c.mu.RUnlock()
+	if mem == nil {
+		return
+	}
+	mem.RecordFailure(netmemory.CurrentNetwork(), endpoint)
 }
 
 // setInitialSlotForTest pins the credential slot a fresh connect starts on.
@@ -159,11 +245,15 @@ func (c *Controller) recordReconnectStage(gen uint64, stage string) {
 
 // dialWebRTC connects to the profile's WebRTC endpoints and proves the data
 // plane with a real in-tunnel probe. A session is only returned once the probe
-// is answered; on probe failure the session is closed.
-func (c *Controller) dialWebRTC(ctx context.Context, gen uint64, p config.CanonicalProfile, resumeToken string, slot uint8, reconnect bool) (transportiface.Session, transportiface.ProbeResult, string, error) {
-	c.mu.RLock()
-	tr := c.webrtcTransport
-	c.mu.RUnlock()
+// is answered; on probe failure the session is closed, the endpoint is
+// recorded as failing on this network and returned so the caller can try the
+// next endpoint of the profile (autopilot fallback).
+//
+// endpoints listed in exclude (keys "addr:port") are skipped; when none is
+// left the call fails with StageProbeFailed and an error naming the number of
+// endpoints that failed the probe.
+func (c *Controller) dialWebRTC(ctx context.Context, gen uint64, p config.CanonicalProfile, resumeToken string, slot uint8, reconnect bool, exclude map[string]bool) (transportiface.Session, transportiface.ProbeResult, string, string, error) {
+	tr := c.transportForDial()
 	if tr == nil {
 		tr = webrtc.NewTransport()
 	}
@@ -175,11 +265,18 @@ func (c *Controller) dialWebRTC(ctx context.Context, gen uint64, p config.Canoni
 		Slot:        int(slot),
 	}
 	for _, ep := range p.WebRTC.Endpoints {
+		if exclude[net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port))] {
+			continue
+		}
 		cfg.Endpoints = append(cfg.Endpoints, transportiface.Endpoint{
 			Address:     ep.Address,
 			Port:        ep.Port,
 			Fingerprint: ep.DTLSFingerprint,
 		})
+	}
+	if len(cfg.Endpoints) == 0 {
+		return nil, transportiface.ProbeResult{}, "", StageProbeFailed,
+			fmt.Errorf("all %d endpoint(s) of the profile failed the data-plane probe", len(p.WebRTC.Endpoints))
 	}
 	if reconnect {
 		cfg.OnStage = func(stage string) { c.recordReconnectStage(gen, stage) }
@@ -189,16 +286,18 @@ func (c *Controller) dialWebRTC(ctx context.Context, gen uint64, p config.Canoni
 
 	sess, err := tr.Connect(ctx, cfg)
 	if err != nil {
-		return nil, transportiface.ProbeResult{}, StageSessionFailed, err
+		return nil, transportiface.ProbeResult{}, "", StageSessionFailed, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, c.getProbeTimeout())
 	defer cancel()
 	res, err := sess.Probe(probeCtx)
 	if err != nil {
+		dialed := sess.Info().Endpoint
 		_ = sess.Close()
-		return nil, res, StageProbeFailed, fmt.Errorf("data plane probe failed: %w", err)
+		c.recordProbeFailure(dialed)
+		return nil, res, dialed, StageProbeFailed, fmt.Errorf("data plane probe failed: %w", err)
 	}
-	return sess, res, "", nil
+	return sess, res, "", "", nil
 }
 
 // performConnectWebRTC runs the upn://v2 connect flow: WebRTC Direct session
@@ -219,15 +318,35 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	var failStage string
 	var err error
 	usedSlot := startSlot
-	for attempt := 0; attempt < webrtc.CredentialSlots; attempt++ {
+	// excluded holds the endpoints whose in-tunnel probe failed during this
+	// connect: the autopilot tries the next endpoint of the profile instead of
+	// hammering the one that authenticated but carried no data. Each probe
+	// failure is recorded in the endpoint memory, so the next connect starts
+	// with the working endpoint first.
+	excluded := map[string]bool{}
+	maxAttempts := webrtc.CredentialSlots + len(p.WebRTC.Endpoints)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		slot := uint8((startSlot + attempt) % webrtc.CredentialSlots)
-		sess, probe, failStage, err = c.dialWebRTC(ctx, gen, p, "", slot, false)
+		var dialed string
+		sess, probe, dialed, failStage, err = c.dialWebRTC(ctx, gen, p, "", slot, false, excluded)
 		if err == nil {
 			usedSlot = int(slot)
 			break
 		}
 		if ctx.Err() != nil || !c.stillConnecting(gen) {
 			return
+		}
+		if failStage == StageProbeFailed {
+			// The session came up but the data plane did not answer: skip this
+			// endpoint and try the next one. When every endpoint has failed
+			// the probe, report it (dialWebRTC names the count).
+			if dialed != "" {
+				excluded[dialed] = true
+			}
+			if len(excluded) >= len(p.WebRTC.Endpoints) {
+				break
+			}
+			continue
 		}
 		// Only a failure before the session was authenticated can be a slot
 		// collision; a probe failure means the session came up, so retrying
@@ -439,7 +558,7 @@ func (c *Controller) watchWebRTCSession(ctx context.Context, gen uint64, sess tr
 			c.refreshTUNBypass(pump, p)
 		}
 
-		newSess, probe, _, err := c.dialWebRTC(ctx, gen, p, resume, slot, true)
+		newSess, probe, _, _, err := c.dialWebRTC(ctx, gen, p, resume, slot, true, nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -530,6 +649,9 @@ type StatsSnapshot struct {
 	ProxyRxBytes     uint64                `json:"proxy_rx_bytes"`
 	ProxyTxBytes     uint64                `json:"proxy_tx_bytes"`
 	Session          *transportiface.Stats `json:"session,omitempty"`
+	// EndpointMemory is the learned per-network endpoint state (last winner,
+	// lock, per-endpoint success rate, EMA latency and cooldown).
+	EndpointMemory *netmemory.Summary `json:"endpoint_memory,omitempty"`
 }
 
 // Stats returns the controller state and the active session's counters.
@@ -556,6 +678,9 @@ func (c *Controller) Stats() StatsSnapshot {
 	if sess != nil {
 		st := sess.Stats()
 		snap.Session = &st
+	}
+	if mem := c.EndpointMemory(); len(mem.Candidates) > 0 || mem.Lock != "" || mem.LastWinner != "" {
+		snap.EndpointMemory = &mem
 	}
 	return snap
 }

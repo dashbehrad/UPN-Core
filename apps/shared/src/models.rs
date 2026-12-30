@@ -202,6 +202,46 @@ pub struct SessionStats {
     pub last_probe_rtt_ms: f64,
 }
 
+/// One server endpoint as remembered for the active network
+/// (`get_endpoint_memory` / `get_stats.endpoint_memory`): success/failure
+/// counts, EMA handshake latency, cooldown state and the order it was tried in.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EndpointCandidateSummary {
+    #[serde(default)]
+    pub candidate: String,
+    #[serde(default)]
+    pub ok: i64,
+    #[serde(default)]
+    pub fail: i64,
+    #[serde(default)]
+    pub success_rate: f64,
+    #[serde(default)]
+    pub ema_ms: f64,
+    #[serde(default)]
+    pub cooling: bool,
+    #[serde(default)]
+    pub cooldown_ms: i64,
+    #[serde(default)]
+    pub last_ok: i64,
+    #[serde(default)]
+    pub order: i32,
+}
+
+/// The learned endpoint state of one network (`get_endpoint_memory` and the
+/// `endpoint_memory` block of `get_stats`). `lock` is the manual override
+/// (empty means automatic ordering).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EndpointMemorySnapshot {
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub last_winner: String,
+    #[serde(default)]
+    pub lock: String,
+    #[serde(default)]
+    pub candidates: Vec<EndpointCandidateSummary>,
+}
+
 /// `get_stats` payload: controller session state plus the active session's
 /// per-hop counters.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,6 +274,10 @@ pub struct StatsSnapshot {
     pub proxy_tx_bytes: u64,
     #[serde(default)]
     pub session: Option<SessionStats>,
+    /// Per-network endpoint memory of the active network; absent when the
+    /// core has nothing learned yet or endpoint memory is disabled.
+    #[serde(default)]
+    pub endpoint_memory: Option<EndpointMemorySnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -453,5 +497,87 @@ mod tests {
                 .expect("idle stats");
         assert!(idle.session.is_none());
         assert!(idle.last_probe_rtt_ms.is_none());
+        // A core without endpoint memory (or with nothing learned yet) sends
+        // no endpoint_memory block.
+        assert!(idle.endpoint_memory.is_none());
+    }
+
+    #[test]
+    fn endpoint_memory_snapshot_deserializes_go_summary() {
+        // Shape of Go's netmemory.Summary for a network with one learned
+        // endpoint and one in cooldown; omitempty fields are absent on the
+        // wire (the failing candidate has no ema_ms and no last_ok).
+        let raw = r#"{
+            "network": "wlan0:192.168.1.1",
+            "last_winner": "203.0.113.5:3478",
+            "lock": "8443",
+            "candidates": [
+                {
+                    "candidate": "203.0.113.5:3478",
+                    "ok": 4,
+                    "fail": 0,
+                    "success_rate": 1.0,
+                    "ema_ms": 42.5,
+                    "last_ok": 1767000000,
+                    "order": 0
+                },
+                {
+                    "candidate": "203.0.113.5:2053",
+                    "ok": 0,
+                    "fail": 2,
+                    "success_rate": 0.0,
+                    "cooling": true,
+                    "cooldown_ms": 30000,
+                    "order": 1
+                }
+            ]
+        }"#;
+        let m: EndpointMemorySnapshot = serde_json::from_str(raw).expect("memory summary");
+        assert_eq!(m.network, "wlan0:192.168.1.1");
+        assert_eq!(m.last_winner, "203.0.113.5:3478");
+        assert_eq!(m.lock, "8443");
+        assert_eq!(m.candidates.len(), 2);
+        let first = &m.candidates[0];
+        assert_eq!(first.candidate, "203.0.113.5:3478");
+        assert_eq!(first.ok, 4);
+        assert_eq!(first.ema_ms, 42.5);
+        assert_eq!(first.last_ok, 1767000000);
+        assert!(!first.cooling);
+        let second = &m.candidates[1];
+        assert_eq!(second.fail, 2);
+        assert!(second.cooling);
+        assert_eq!(second.cooldown_ms, 30000);
+        assert_eq!(second.ema_ms, 0.0);
+        assert_eq!(second.order, 1);
+
+        // An empty memory: no lock, no winner, candidates is an empty list.
+        let empty: EndpointMemorySnapshot =
+            serde_json::from_str(r#"{"network":"default","candidates":[]}"#).expect("empty memory");
+        assert_eq!(empty.network, "default");
+        assert!(empty.last_winner.is_empty());
+        assert!(empty.lock.is_empty());
+        assert!(empty.candidates.is_empty());
+
+        // get_stats carries the same summary as an optional block.
+        let stats: StatsSnapshot = serde_json::from_str(
+            r#"{
+                "state": "DataPlaneOperational",
+                "transport": "webrtc",
+                "endpoint_memory": {
+                    "network": "testnet",
+                    "last_winner": "127.0.0.1:3478",
+                    "candidates": [
+                        {"candidate":"127.0.0.1:3478","ok":1,"fail":0,"success_rate":1.0,"ema_ms":12.0,"last_ok":1767000001,"order":0}
+                    ]
+                }
+            }"#,
+        )
+        .expect("stats with endpoint memory");
+        let mem = stats.endpoint_memory.expect("endpoint_memory block");
+        assert_eq!(mem.network, "testnet");
+        assert_eq!(mem.last_winner, "127.0.0.1:3478");
+        assert!(mem.lock.is_empty());
+        assert_eq!(mem.candidates.len(), 1);
+        assert_eq!(mem.candidates[0].ema_ms, 12.0);
     }
 }

@@ -105,6 +105,19 @@ type Config struct {
 	// MTU overrides the profile's tunnel MTU when > 0 (still clamped to
 	// 1100..1280).
 	MTU int
+	// MemoryPath is the endpoint memory file the session learns in (Android:
+	// <filesDir>/endpoint-memory.json). Empty disables endpoint memory for
+	// this session.
+	MemoryPath string
+	// NetworkKey names the active network for the endpoint memory (the Java
+	// side builds it with NetworkKeys.of(iface, gateway, localIP), for
+	// example "wlan0:192.168.1.1"). Empty derives it from InterfaceName and
+	// LocalIP (netmemory.MobileKey).
+	NetworkKey string
+	// EndpointLock forces one server endpoint ("8443" or
+	// "203.0.113.5:8443"). Empty or "auto"/"none" means automatic ordering.
+	// An invalid value is logged and ignored.
+	EndpointLock string
 
 	// Test hooks (not visible to gomobile).
 	includeLoopback bool

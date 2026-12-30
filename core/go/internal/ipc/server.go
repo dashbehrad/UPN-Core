@@ -379,6 +379,19 @@ func (s *Server) dispatch(req Request) Response {
 		return okResp(s.ctrl.Status())
 	case "get_stats":
 		return okResp(s.ctrl.Stats())
+	case "get_endpoint_memory":
+		return okResp(s.ctrl.EndpointMemory())
+	case "set_endpoint_lock":
+		var p struct {
+			Lock string `json:"lock"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		if err := s.ctrl.SetEndpointLock(p.Lock); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		return okResp(s.ctrl.EndpointMemory())
 	case "connect":
 		var p struct {
 			ProfileID string `json:"profile_id"`

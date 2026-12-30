@@ -25,6 +25,7 @@ UPN is a private tunnel for connecting your devices to an exit server that you o
 - [Quick start](#quick-start)
 - [Clients](#clients) — including [installing the APK on Android](#installing-the-apk-on-android)
 - [Transport](#transport)
+- [Endpoint memory](#endpoint-memory)
 - [Split tunneling](#split-tunneling)
 - [Server administration](#server-administration)
 - [Security model](#security-model)
@@ -33,6 +34,7 @@ UPN is a private tunnel for connecting your devices to an exit server that you o
 - [Android release signing and upgrade note](#android-release-signing-and-upgrade-note)
 - [Limitations](#limitations)
 - [Acknowledgements](#acknowledgements)
+- [Attribution](#attribution)
 - [License](#license)
 
 ## What UPN is
@@ -97,6 +99,8 @@ upn disconnect
 upn profiles
 upn import <uri-or-file>
 upn diagnose
+upn endpoints
+upn endpoint-lock 8443
 ```
 
 On Linux, `upn` and `upnd` provide a local SOCKS5/HTTP proxy bound to `127.0.0.1`. TUN mode is the core default when the profile is `upn://v2`: with root or `CAP_NET_ADMIN` and `/dev/net/tun` the core installs catch-all `0.0.0.0/1` and `128.0.0.0/1` routes (never replacing the default route), black-holes IPv6 with unreachable `::/1` and `8000::/1` routes, and points the system resolver at the tunnel DNS server (`resolvectl`, or `/etc/resolv.conf` with a backup); everything is restored on disconnect. Without those privileges TUN activation fails, and because Linux has no system-proxy backend the controller keeps the local proxy and records `system_proxy_unsupported: local proxy only at <addr>` in `fallback_reason`. To print proxy environment exports for the current shell, run:
@@ -133,6 +137,21 @@ UPN is WebRTC-only. The server listens on a single UDP port (`webrtc_port`, defa
 Inside the session, data travels over four kinds of data channels: `ctrl` (control and authentication), `tun` (unreliable, unordered IP packets for TUN mode), `dns` (DNS queries) and `s-N` streams (TCP streams used by the local SOCKS5/HTTP proxy and Android's stream path). The tunnel MTU is 1100–1280 bytes (default 1280, the IPv6 minimum link MTU) with MSS clamping at MTU − 40 (1240 at 1280); IPv6 on the tunnel interface is disabled (the server writes `disable_ipv6=1` on the tunnel interface before bringing it up and its firewall rules drop IPv6 tunnel traffic; Android has no IPv6 address or route). A full-size 1280-byte packet is split into two SCTP chunks by pion's fixed 1191-byte SCTP outbound MTU.
 
 There is no TCP, TLS or WebSocket listener in `upnd`, no hidden TCP fallback, and no DPI transport controls. An optional build tag (`covertdtls`, using `go.covert.mod`) enables covert-dtls ClientHello mimicry for the DTLS handshake; the default release binaries use standard DTLS and do not depend on it.
+
+## Endpoint memory
+
+Port `3478` can be blocked on some networks while the alternate ports (`8443`, `2053`) work, or the other way round. UPN therefore remembers, **per network**, which of the profile's server endpoints works and how fast it was. The memory is kept by the Go core, so the Windows desktop client, the Linux CLI/core and the Android app (through the gomobile bindings) all share the same logic.
+
+- **What is recorded.** For each endpoint of the profile (address:port) on the current network: attempts, successes, failures, a success rate, an exponential moving average of the connect latency (EMA, weight 0.30 on the newest sample) and the time of the last success.
+- **Ordering.** On the next connect the endpoint that succeeded on this network is tried first, then the others by success rate and EMA. An endpoint that keeps failing is put in a cooldown (15 s after one failure, doubling with each consecutive failure up to 2 min) and moved behind the healthy ones, but it is never removed from the profile. An endpoint with no history keeps the profile's order.
+- **Adaptive racing.** The transport no longer waits a fixed time before trying the next endpoint: the stagger before the next endpoint joins the race is twice the EMA latency of the endpoint being waited for, bounded to 0.7–2.5 s (2 s when nothing is known), and the per-attempt timeout is shortened to 4× that EMA latency but never below 6 s. A slow but working endpoint is given more time on a slow network, and a fast one is replaced quickly when it stops answering.
+- **Autopilot fallback.** If an endpoint connects but the in-tunnel data-plane probe gets no answer, that endpoint is recorded as a failure for this network and the client moves on to the next endpoint in the same connect (instead of failing the whole connection). The attempt that finally passes the probe is recorded as a success and becomes the first choice next time.
+- **Network identity.** The memory is bucketed by the active network: interface name and default gateway (`wlan0:192.168.1.1`), or the interface with the local IPv4 subnet when there is no gateway (Android mobile data). `UPN_NETWORK_KEY` overrides the key (useful for scripts and tests); `default` is used when nothing can be derived. Moving between Wi-Fi and mobile data on Android re-dials into the bucket of the new network.
+- **Where it is stored.** Linux/macOS: `$XDG_CONFIG_HOME/upn/endpoint-memory.json` or `~/.config/upn/endpoint-memory.json` (`/etc/upn/endpoint-memory.json` when running as root); Windows: `%LOCALAPPDATA%\UPN\endpoint-memory.json`; Android: `endpoint-memory.json` in the app's private files directory. `UPN_NETMEMORY_PATH` overrides the path and `UPN_NETMEMORY=0` turns the memory off (pure profile order, fixed timings). Writes are atomic and a corrupt or unreadable file is treated as empty; learning failures never fail a connection.
+- **Manual lock (strict override).** `upn endpoint-lock 8443` (or `203.0.113.5:8443`, or `auto`/`none` to clear) forces one endpoint: only the matching endpoint of the profile is tried, the learned order is ignored while the lock is set, and there is no silent fallback to another endpoint. A lock that matches none of the profile's endpoints is ignored (the client falls back to automatic ordering and says so in the log), so a stale lock cannot lock a user out. On Android the same setting is the **Endpoint lock** field in the app's settings (`TunnelPrefs`), with the same syntax and the same "empty or auto = learned" rule. The lock can also be set at start-up with `UPN_ENDPOINT_LOCK`.
+- **Inspecting it.** `upn endpoints` prints the learned table for the current network (`candidate`, `ok`, `fail`, `success_rate`, `ema_ms`, `cooling`, `cooldown_ms`, `last_ok`, `order`) and the lock state. The same snapshot is in `upn status` / IPC `get_stats` as `endpoint_memory` and can be read with the IPC operations `get_endpoint_memory` and `set_endpoint_lock`.
+
+The in-tunnel DNS proxy also treats answers that point at known DNS-filter block addresses (`10.10.34.0/24`, `0.0.0.0/8`, `127.0.0.0/8`, `198.18.0.0/15`, `::`, `::1`, IPv4-mapped forms) as poisoned: the reply is not forwarded, the same upstream is asked again over TCP (a filtered UDP answer is often only injected on UDP), and if that is poisoned too the next upstream is tried; a poisoned DNS-over-HTTPS answer is rejected the same way.
 
 ## Split tunneling
 
@@ -236,6 +255,10 @@ Create the keystore once with `keytool -genkeypair -keystore upn-release.jks -al
 Thanks to [Psiphon-Labs/covert-dtls](https://github.com/Psiphon-Labs/covert-dtls) for the optional DTLS ClientHello mimicry.
 
 Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for Android VPN/tunnel settings design.
+
+## Attribution
+
+The per-network endpoint memory, adaptive endpoint racing, probe-failure fallback and DNS poisoning fallback in UPN were **inspired by the ideas** in [DrAlanK/Alan-RIP-Dpi-Windows](https://github.com/DrAlanK/Alan-RIP-Dpi-Windows) (`alan_dpi/engine`, in particular its carrier memory and warm pool ideas). Only the ideas were used: the code in UPN is an independent re-implementation written for UPN's WebRTC-only Go/Rust/Java codebase, no source code was copied from that project, no AGPL-licensed code is included, and UPN-Core remains licensed under Apache-2.0. UPN does not use that project's name or logo. See [NOTICE](NOTICE) for details.
 
 ## License
 

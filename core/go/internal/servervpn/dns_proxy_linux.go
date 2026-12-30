@@ -242,8 +242,11 @@ func (s *RawServer) dnsMaxReplyBytesFor() int {
 }
 
 // exchangeDNS forwards query to the configured upstreams. Each upstream is
-// tried over UDP; truncated answers and UDP failures fall back to TCP on the
-// same upstream; if every upstream fails, DNS-over-HTTPS is tried last.
+// tried over UDP; truncated answers, poisoned answers (a block page instead of
+// the real record) and UDP failures fall back to TCP on the same upstream; a
+// poisoned TCP answer is not forwarded either and the next upstream is tried.
+// If every upstream fails, DNS-over-HTTPS is tried last, and a poisoned DoH
+// answer is rejected like a poisoned plain-DNS answer.
 func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 	upstreams := s.dnsUpstreams
 	if len(upstreams) == 0 {
@@ -254,10 +257,20 @@ func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 	for _, up := range upstreams {
 		reply, err := exchangeUDP(up, query, timeout)
 		if err == nil && len(reply) > 0 {
+			if dnsReplyPoisoned(reply) {
+				// A blocked domain is often answered on UDP with a forged
+				// address (block page / sinkhole); the same upstream over TCP
+				// is not touched by the on-path filter, so ask it there.
+				if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 && !dnsReplyPoisoned(tcpReply) {
+					return tcpReply, nil
+				}
+				lastErr = fmt.Errorf("%s: poisoned DNS reply", up)
+				continue
+			}
 			if !dnsTruncated(reply) {
 				return reply, nil
 			}
-			if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 {
+			if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 && !dnsReplyPoisoned(tcpReply) {
 				return tcpReply, nil
 			}
 			return reply, nil
@@ -266,12 +279,19 @@ func (s *RawServer) exchangeDNS(query []byte) ([]byte, error) {
 			err = errors.New("empty reply")
 		}
 		lastErr = fmt.Errorf("%s: %w", up, err)
-		if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 {
+		if tcpReply, terr := exchangeTCP(up, query, timeout); terr == nil && len(tcpReply) > 0 && !dnsReplyPoisoned(tcpReply) {
 			return tcpReply, nil
 		}
 	}
 	if reply, err := s.exchangeDoH(query); err == nil && len(reply) > 0 {
-		return reply, nil
+		if !dnsReplyPoisoned(reply) {
+			return reply, nil
+		}
+		if lastErr != nil {
+			lastErr = fmt.Errorf("doh: poisoned DNS reply (last upstream: %v)", lastErr)
+		} else {
+			lastErr = errors.New("doh: poisoned DNS reply")
+		}
 	} else if err != nil {
 		if lastErr != nil {
 			lastErr = fmt.Errorf("doh: %w (last upstream: %v)", err, lastErr)
@@ -376,6 +396,10 @@ func (s *RawServer) exchangeDoH(query []byte) ([]byte, error) {
 			lastErr = fmt.Errorf("%s: mismatched DNS reply", ep)
 			continue
 		}
+		if dnsReplyPoisoned(body) {
+			lastErr = fmt.Errorf("%s: poisoned DNS reply", ep)
+			continue
+		}
 		return body, nil
 	}
 	if lastErr == nil {
@@ -476,6 +500,88 @@ func dnsQuestionName(msg []byte) (string, bool) {
 
 func dnsTruncated(reply []byte) bool {
 	return len(reply) >= 12 && reply[2]&0x02 != 0
+}
+
+// dnsReplyPoisoned reports whether reply carries an address that on-path DNS
+// filters and captive portals use to block a domain: 10.10.34.0/24 (the
+// Iranian block page), 0.0.0.0/8, 127.0.0.0/8 and 198.18.0.0/15 (benchmark
+// range used by several filters), in A or AAAA answers (including
+// IPv4-mapped IPv6). Only the answer section is inspected; the question and
+// authority sections are skipped, compression pointers included.
+func dnsReplyPoisoned(reply []byte) bool {
+	if len(reply) < 12 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(reply[4:6]))
+	an := int(binary.BigEndian.Uint16(reply[6:8]))
+	if an == 0 {
+		return false
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		next, ok := skipDNSName(reply, off)
+		if !ok || next+4 > len(reply) {
+			return false
+		}
+		off = next + 4
+	}
+	for i := 0; i < an; i++ {
+		next, ok := skipDNSName(reply, off)
+		if !ok || next+10 > len(reply) {
+			return false
+		}
+		rtype := binary.BigEndian.Uint16(reply[next : next+2])
+		rdlen := int(binary.BigEndian.Uint16(reply[next+8 : next+10]))
+		rdata := next + 10
+		if rdlen < 0 || rdata+rdlen > len(reply) {
+			return false
+		}
+		switch rtype {
+		case 1: // A
+			if rdlen == 4 && poisonedIPv4(net.IP(reply[rdata:rdata+4])) {
+				return true
+			}
+		case 28: // AAAA
+			if rdlen == 16 && poisonedIPv6(net.IP(reply[rdata:rdata+16])) {
+				return true
+			}
+		}
+		off = rdata + rdlen
+	}
+	return false
+}
+
+// poisonedIPv4 reports whether ip is an address DNS filters use to block a
+// domain.
+func poisonedIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	switch {
+	case v4[0] == 10 && v4[1] == 10 && v4[2] == 34:
+		return true
+	case v4[0] == 0, v4[0] == 127:
+		return true
+	case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19):
+		return true
+	}
+	return false
+}
+
+// poisonedIPv6 is poisonedIPv4 for AAAA answers: the unspecified and loopback
+// addresses and IPv4-mapped poisoned addresses.
+func poisonedIPv6(ip net.IP) bool {
+	if len(ip) != net.IPv6len {
+		return false
+	}
+	if ip.Equal(net.IPv6unspecified) || ip.Equal(net.IPv6loopback) {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return poisonedIPv4(v4)
+	}
+	return false
 }
 
 // skipDNSName returns the offset just past a DNS name starting at off.

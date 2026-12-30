@@ -8,8 +8,8 @@ use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
 use crate::models::{
-    ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState, MetricsSnapshot,
-    ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot,
+    ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState, EndpointMemorySnapshot,
+    MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot, StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -363,6 +363,20 @@ impl IpcClient {
     /// Per-hop session counters (`get_stats`), used by the settings/status UI.
     pub async fn get_stats(&self) -> Result<StatsSnapshot> {
         self.call("get_stats", json!({})).await
+    }
+
+    /// The learned endpoint memory of the active network (`get_endpoint_memory`):
+    /// which server endpoint won on this network, success rate, EMA latency,
+    /// cooldown state and the manual endpoint lock.
+    pub async fn get_endpoint_memory(&self) -> Result<EndpointMemorySnapshot> {
+        self.call("get_endpoint_memory", json!({})).await
+    }
+
+    /// Set or clear the manual endpoint lock (`set_endpoint_lock`). `lock` is a
+    /// port ("8443"), a host or "host:port"; empty, "auto" or "none" returns
+    /// to automatic ordering. Returns the updated memory summary.
+    pub async fn set_endpoint_lock(&self, lock: &str) -> Result<EndpointMemorySnapshot> {
+        self.call("set_endpoint_lock", json!({ "lock": lock })).await
     }
 
     pub async fn set_split(&self, mode: &str, selected: &[String]) -> Result<StatusSnapshot> {
