@@ -1318,8 +1318,12 @@ mod tests {
         assert!(purge.contains(&super::UninstallAction::RemoveUser));
         // The installer's sysctl drop-ins (IPv4 forwarding and the UDP
         // socket buffer limits) are both removed by a normal uninstall.
-        assert!(normal.contains(&super::UninstallAction::RemovePath("/etc/sysctl.d/99-upn-forward.conf")));
-        assert!(normal.contains(&super::UninstallAction::RemovePath("/etc/sysctl.d/99-upn.conf")));
+        assert!(normal.contains(&super::UninstallAction::RemovePath(
+            "/etc/sysctl.d/99-upn-forward.conf"
+        )));
+        assert!(normal.contains(&super::UninstallAction::RemovePath(
+            "/etc/sysctl.d/99-upn.conf"
+        )));
     }
 
     #[test]
