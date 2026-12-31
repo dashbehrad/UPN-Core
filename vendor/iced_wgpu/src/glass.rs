@@ -207,6 +207,47 @@ static POINTER: Mutex<Vec<PointerEvent>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
 static ANIMATING: AtomicBool = AtomicBool::new(false);
 
+/// Appends one line to the desktop log next to `upnd.log` (`%LOCALAPPDATA%\UPN\desktop.log`
+/// on Windows, `$XDG_STATE_HOME/upn/desktop.log` or `~/.local/state/upn/desktop.log` elsewhere).
+/// Used for startup diagnostics that would otherwise be lost in a release Windows build
+/// (no console attached).
+pub(crate) fn log_line(line: &str) {
+    let path = {
+        #[cfg(windows)]
+        {
+            std::env::var_os("LOCALAPPDATA").map(|base| {
+                std::path::PathBuf::from(base)
+                    .join("UPN")
+                    .join("desktop.log")
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("XDG_STATE_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+                })
+                .map(|base| base.join("upn").join("desktop.log"))
+        }
+    };
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 /// Records a glass surface for the next presented frame.
 ///
 /// Call this while drawing (for instance from a widget's `draw` method, where

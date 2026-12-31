@@ -216,33 +216,23 @@ fn append_desktop_log(line: &str) {
     }
 }
 
-/// True when an iced startup error means no graphics adapter or surface could be
-/// created (the case where the OpenGL fallback is worth a second try). A window
-/// or executor error is not a graphics problem and is not retried.
-fn is_graphics_startup_error(error: &iced::Error) -> bool {
-    matches!(error, iced::Error::GraphicsCreationFailed(_))
-}
-
-fn run_desktop(initial_uri: Option<String>, backend: iced::Backend) -> iced::Result {
-    iced::application(
-        move || UpnDesktopApp::new(initial_uri.clone()),
-        UpnDesktopApp::update,
-        UpnDesktopApp::view,
-    )
-    .title("UPN")
-    .theme(Theme::Dark)
-    .backend(backend)
-    .window(iced::window::Settings {
-        size: iced::Size::new(1120.0, 800.0),
-        min_size: Some(iced::Size::new(920.0, 660.0)),
-        ..iced::window::Settings::default()
-    })
-    .exit_on_close_request(false)
-    .subscription(UpnDesktopApp::subscription)
-    .run()
+/// Records panics in `desktop.log`; a release Windows build has no console, so a
+/// panic would otherwise close the app silently.
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown location".to_owned());
+        append_desktop_log(&format!("desktop: panic at {location}: {info}"));
+        default_hook(info);
+    }));
 }
 
 pub fn main() -> iced::Result {
+    install_panic_logger();
+
     #[cfg(windows)]
     if !ensure_single_instance() {
         return Ok(());
@@ -253,31 +243,25 @@ pub fn main() -> iced::Result {
         .nth(1)
         .filter(|a| upn_shared::configuration::is_upn_uri(a));
 
-    // Normal path: the default backend (DX12 on Windows, with its WARP software
-    // adapter, so a machine without a GPU still opens). Only when no adapter or
-    // surface can be created at all do we retry once with OpenGL, which on
-    // Windows is available through the display driver or Microsoft's GDI
-    // Generic implementation. The override is never used when the first attempt
-    // works, and an explicit WGPU_BACKEND / ICED_BACKEND from the user wins.
-    let explicit_backend =
-        std::env::var_os("WGPU_BACKEND").is_some() || std::env::var_os("ICED_BACKEND").is_some();
-    let first = run_desktop(initial_uri.clone(), iced::Backend::Best);
-    match first {
-        Err(error) if !explicit_backend && is_graphics_startup_error(&error) => {
-            append_desktop_log(&format!(
-                "default graphics backend failed: {error}; retrying with OpenGL"
-            ));
-            let second = run_desktop(
-                initial_uri,
-                iced::Backend::Hardware(iced::backend::Api::OpenGL),
-            );
-            if let Err(ref error) = second {
-                append_desktop_log(&format!("OpenGL fallback also failed: {error}"));
-            }
-            second
-        }
-        other => other,
-    }
+    // The graphics backend is chosen inside the compositor (vendor/iced_wgpu): the
+    // default backend first (DX12 on Windows, with its WARP software adapter, so a
+    // machine without a GPU still opens), and OpenGL once if that fails completely.
+    // That retry happens in the same event loop, so there is nothing to do here.
+    iced::application(
+        move || UpnDesktopApp::new(initial_uri.clone()),
+        UpnDesktopApp::update,
+        UpnDesktopApp::view,
+    )
+    .title("UPN")
+    .theme(Theme::Dark)
+    .window(iced::window::Settings {
+        size: iced::Size::new(1120.0, 800.0),
+        min_size: Some(iced::Size::new(920.0, 660.0)),
+        ..iced::window::Settings::default()
+    })
+    .exit_on_close_request(false)
+    .subscription(UpnDesktopApp::subscription)
+    .run()
 }
 
 struct UpnDesktopApp {
@@ -1067,16 +1051,34 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn only_graphics_creation_errors_trigger_the_opengl_fallback() {
-        let graphics =
-            iced::Error::GraphicsCreationFailed(iced::backend::Error::GraphicsAdapterNotFound {
-                backend: "wgpu",
-                reason: iced::backend::Reason::RequestFailed("no adapter was found".to_owned()),
-            });
-        assert!(is_graphics_startup_error(&graphics));
+    fn desktop_log_is_appended_under_the_state_or_local_directory() {
+        let base =
+            std::env::temp_dir().join(format!("upn-desktop-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        #[cfg(windows)]
+        std::env::set_var("LOCALAPPDATA", &base);
+        #[cfg(not(windows))]
+        std::env::set_var("XDG_STATE_HOME", &base);
 
-        let window =
-            iced::Error::WindowCreationFailed(Box::new(std::io::Error::other("no display")));
-        assert!(!is_graphics_startup_error(&window));
+        append_desktop_log("first line");
+        append_desktop_log("second line");
+
+        let path = desktop_log_path().expect("log path");
+        let text = std::fs::read_to_string(path).expect("log file");
+        assert!(text.contains("first line"));
+        assert!(text.contains("second line"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opengl_fallback_only_when_gl_is_among_several_backends_and_not_pinned() {
+        use iced_wgpu::wgpu::Backends;
+        use iced_wgpu::window::compositor::should_try_opengl_fallback as should;
+
+        assert!(should(false, Backends::all()));
+        assert!(should(false, Backends::DX12 | Backends::GL));
+        assert!(!should(true, Backends::all()));
+        assert!(!should(false, Backends::GL));
+        assert!(!should(false, Backends::DX12));
     }
 }

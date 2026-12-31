@@ -44,11 +44,73 @@ impl From<Error> for backend::Error {
     }
 }
 
+/// Whether a failed compositor request should be retried once with OpenGL.
+///
+/// UPN: only when the user did not pin `WGPU_BACKEND`, the failed attempt covered
+/// more than OpenGL alone, and OpenGL is part of the backends that were tried.
+pub fn should_try_opengl_fallback(explicit_backend: bool, backends: wgpu::Backends) -> bool {
+    !explicit_backend && backends.contains(wgpu::Backends::GL) && backends != wgpu::Backends::GL
+}
+
 impl Compositor {
     /// Requests a new [`Compositor`] with the given [`Settings`].
     ///
     /// Returns `None` if no compatible graphics adapter could be found.
     pub async fn request(
+        settings: Settings,
+        display: impl compositor::Display + Clone,
+        compatible_window: impl compositor::Window + Clone,
+        shell: Shell,
+    ) -> Result<Self, Error> {
+        // UPN: the default backend is tried first (DX12 on Windows, which also has the
+        // WARP software adapter, so a machine without a GPU still works). Only if that
+        // fails completely (no adapter, an incompatible surface or no device) is OpenGL
+        // tried once, inside this same call, so no second event loop is ever created.
+        // An explicit WGPU_BACKEND / ICED_BACKEND from the user always wins.
+        let explicit = std::env::var_os("WGPU_BACKEND").is_some();
+        let first = Self::request_with(
+            settings,
+            display.clone(),
+            compatible_window.clone(),
+            shell.clone(),
+        )
+        .await;
+
+        match first {
+            Err(error) if should_try_opengl_fallback(explicit, settings.backends) => {
+                let message = format!(
+                    "desktop: default graphics backend failed: {error}; retrying with OpenGL"
+                );
+                log::warn!("{message}");
+                crate::glass::log_line(&message);
+
+                let mut fallback = settings;
+                fallback.backends = wgpu::Backends::GL;
+                let second = Self::request_with(fallback, display, compatible_window, shell).await;
+
+                match &second {
+                    Ok(compositor) => {
+                        let message = format!(
+                            "desktop: OpenGL fallback selected: {:?}",
+                            compositor.adapter.get_info()
+                        );
+                        log::info!("{message}");
+                        crate::glass::log_line(&message);
+                    }
+                    Err(error) => {
+                        let message = format!("desktop: OpenGL fallback also failed: {error}");
+                        log::error!("{message}");
+                        crate::glass::log_line(&message);
+                    }
+                }
+
+                second
+            }
+            other => other,
+        }
+    }
+
+    async fn request_with(
         settings: Settings,
         display: impl compositor::Display,
         compatible_window: impl compositor::Window,
@@ -221,8 +283,8 @@ impl Compositor {
 /// Creates a [`Compositor`] with the given [`Settings`] and window.
 pub async fn new(
     settings: Settings,
-    display: impl compositor::Display,
-    compatible_window: impl compositor::Window,
+    display: impl compositor::Display + Clone,
+    compatible_window: impl compositor::Window + Clone,
     shell: Shell,
 ) -> Result<Compositor, Error> {
     Compositor::request(settings, display, compatible_window, shell).await
@@ -271,8 +333,8 @@ impl graphics::Compositor for Compositor {
 
     async fn new(
         settings: backend::Settings,
-        display: impl compositor::Display,
-        compatible_window: impl compositor::Window,
+        display: impl compositor::Display + Clone,
+        compatible_window: impl compositor::Window + Clone,
         shell: Shell,
     ) -> Result<Self, backend::Error> {
         if settings.backend.hardware().is_none() && !settings.backend.matches("wgpu") {
