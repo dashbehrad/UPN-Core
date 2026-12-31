@@ -176,6 +176,72 @@ fn ensure_single_instance() -> bool {
     true
 }
 
+/// Name of the desktop log file next to `upnd.log` (`%LOCALAPPDATA%\UPN\desktop.log`
+/// on Windows, `$XDG_STATE_HOME/upn/desktop.log` elsewhere).
+fn desktop_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            std::path::PathBuf::from(base)
+                .join("UPN")
+                .join("desktop.log")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+            })
+            .map(|base| base.join("upn").join("desktop.log"))
+    }
+}
+
+fn append_desktop_log(line: &str) {
+    let Some(path) = desktop_log_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// True when an iced startup error means no graphics adapter or surface could be
+/// created (the case where the OpenGL fallback is worth a second try). A window
+/// or executor error is not a graphics problem and is not retried.
+fn is_graphics_startup_error(error: &iced::Error) -> bool {
+    matches!(error, iced::Error::GraphicsCreationFailed(_))
+}
+
+fn run_desktop(initial_uri: Option<String>, backend: iced::Backend) -> iced::Result {
+    iced::application(
+        move || UpnDesktopApp::new(initial_uri.clone()),
+        UpnDesktopApp::update,
+        UpnDesktopApp::view,
+    )
+    .title("UPN")
+    .theme(Theme::Dark)
+    .backend(backend)
+    .window(iced::window::Settings {
+        size: iced::Size::new(1120.0, 800.0),
+        min_size: Some(iced::Size::new(920.0, 660.0)),
+        ..iced::window::Settings::default()
+    })
+    .exit_on_close_request(false)
+    .subscription(UpnDesktopApp::subscription)
+    .run()
+}
+
 pub fn main() -> iced::Result {
     #[cfg(windows)]
     if !ensure_single_instance() {
@@ -187,21 +253,31 @@ pub fn main() -> iced::Result {
         .nth(1)
         .filter(|a| upn_shared::configuration::is_upn_uri(a));
 
-    iced::application(
-        move || UpnDesktopApp::new(initial_uri.clone()),
-        UpnDesktopApp::update,
-        UpnDesktopApp::view,
-    )
-    .title("UPN")
-    .theme(Theme::Dark)
-    .window(iced::window::Settings {
-        size: iced::Size::new(1120.0, 800.0),
-        min_size: Some(iced::Size::new(920.0, 660.0)),
-        ..iced::window::Settings::default()
-    })
-    .exit_on_close_request(false)
-    .subscription(UpnDesktopApp::subscription)
-    .run()
+    // Normal path: the default backend (DX12 on Windows, with its WARP software
+    // adapter, so a machine without a GPU still opens). Only when no adapter or
+    // surface can be created at all do we retry once with OpenGL, which on
+    // Windows is available through the display driver or Microsoft's GDI
+    // Generic implementation. The override is never used when the first attempt
+    // works, and an explicit WGPU_BACKEND / ICED_BACKEND from the user wins.
+    let explicit_backend =
+        std::env::var_os("WGPU_BACKEND").is_some() || std::env::var_os("ICED_BACKEND").is_some();
+    let first = run_desktop(initial_uri.clone(), iced::Backend::Best);
+    match first {
+        Err(error) if !explicit_backend && is_graphics_startup_error(&error) => {
+            append_desktop_log(&format!(
+                "default graphics backend failed: {error}; retrying with OpenGL"
+            ));
+            let second = run_desktop(
+                initial_uri,
+                iced::Backend::Hardware(iced::backend::Api::OpenGL),
+            );
+            if let Err(ref error) = second {
+                append_desktop_log(&format!("OpenGL fallback also failed: {error}"));
+            }
+            second
+        }
+        other => other,
+    }
 }
 
 struct UpnDesktopApp {
@@ -983,5 +1059,24 @@ fn pointer_event(
             Some(Message::PointerReleased)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_graphics_creation_errors_trigger_the_opengl_fallback() {
+        let graphics =
+            iced::Error::GraphicsCreationFailed(iced::backend::Error::GraphicsAdapterNotFound {
+                backend: "wgpu",
+                reason: iced::backend::Reason::RequestFailed("no adapter was found".to_owned()),
+            });
+        assert!(is_graphics_startup_error(&graphics));
+
+        let window =
+            iced::Error::WindowCreationFailed(Box::new(std::io::Error::other("no display")));
+        assert!(!is_graphics_startup_error(&window));
     }
 }
