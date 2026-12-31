@@ -1,5 +1,12 @@
 # UPN 1.0 — Change summary
 
+
+### Desktop liquid glass (iced master + liquid-rust)
+- The desktop app now builds on iced master (0.15.0-dev, wgpu 30, pinned rev `1778a675`) and uses the [liquid-rust](https://github.com/al1h3n/liquid-rust) 0.2.6 crate as a real dependency for its glass rendering. A patched copy of that iced revision's `iced_wgpu` (`vendor/iced_wgpu`, excluded from the workspace and wired in with `[patch]`) composites each frame: a procedural dark aurora wallpaper is rendered into an sRGB texture, liquid-rust draws all glass over it, and iced draws the widgets on top.
+- Every glass surface is liquid-rust glass: the nav bar capsule with a pill that springs between Home / Configurations / Settings, the hero card, the Connect toggle, the profile and network-info cards, the amber TUN-fallback banner, the error card, the import card, the profiles panel and the Settings panel.
+- Connect is a glass toggle: pressing it grows a cyan-tinted glass droplet out of the button and releasing it morphs back and drops, while the button colour follows state (cyan ready, amber connecting, green connected, grey disconnecting). Layout changes snap glass to its new bounds so nothing trails behind its content.
+- The Windows tray and single-instance code is unchanged. Building requires Rust stable >= 1.99 (liquid-rust MSRV) and git access for the pinned iced revision. The remaining step is a run on a real Windows GPU to check the feel of the spring timings.
+
 ## Second v1.0 build — 2026-12-31: Windows TUN fix, real Ping, Android liquid glass
 ### Windows TUN (Wintun)
 - Fixed the root cause of the UPN adapter never appearing: `upnd` was started without administrator rights and held the single-instance mutex, so the elevated instance spawned by UAC exited immediately and TUN activation always failed with a privileges error. An elevated `upnd` now signals the unelevated instance (`Local\UPNCoreDaemonYield`) and takes over the IPC.

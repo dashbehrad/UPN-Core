@@ -254,7 +254,7 @@ Create the keystore once with `keytool -genkeypair -keystore upn-release.jks -al
 Thanks to [Psiphon-Labs/covert-dtls](https://github.com/Psiphon-Labs/covert-dtls) (MIT) for the DTLS ClientHello mimicry and browser fingerprints vendored in `core/go/internal/dtlsmimic`.
 
 Thanks to [2dust/v2rayNG](https://github.com/2dust/v2rayNG) for Android VPN/tunnel settings design.
-Thanks to [QWEA0/Liquid-Glass-Android](https://github.com/QWEA0/Liquid-Glass-Android) (MIT), used as the Android glass UI dependency, and to [Wintun](https://www.wintun.net/) (GPL-2.0 with a linking exception) for the Windows TUN driver. Windows TUN activation and Android UI behaviour were inspired by the ideas in Throne and sing-box; no code from those GPL projects was copied.
+Thanks to [QWEA0/Liquid-Glass-Android](https://github.com/QWEA0/Liquid-Glass-Android) (MIT), used as the Android glass UI dependency; to [al1h3n/liquid-rust](https://github.com/al1h3n/liquid-rust) (MIT OR Apache-2.0), used as the desktop glass renderer on top of the [iced](https://github.com/iced-rs/iced) master branch (a patched copy of `iced_wgpu` at that pinned revision lives in `vendor/iced_wgpu`); and to [Wintun](https://www.wintun.net/) (GPL-2.0 with a linking exception) for the Windows TUN driver. Windows TUN activation and Android UI behaviour were inspired by the ideas in Throne and sing-box; no code from those GPL projects was copied.
 
 ## Attribution
 
