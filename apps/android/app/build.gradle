@@ -83,6 +83,9 @@ dependencies {
     // gomobile-bound Go core (WebRTC client, upn://v2 import); built from core/go/mobile,
     // not checked in. See libs/README.md.
     implementation files('libs/mobile.aar')
+    // Liquid Glass for Android (QWEA0/Liquid-Glass-Android v2.0.11, MIT, com.example.liquidglass):
+    // real SDF-refraction glass views used for the Connect toggle, cards and the iOS 26-style tab bar.
+    implementation 'com.github.QWEA0:liquidglass:v2.0.11'
     testImplementation 'junit:junit:4.13.2'
     // Real org.json implementation for JVM unit tests (android.jar stubs it).
     testImplementation 'org.json:json:20240303'

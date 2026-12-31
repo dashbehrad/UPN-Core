@@ -465,15 +465,16 @@ func main() {
 	// The daemon relaunches itself through UAC once and this process exits;
 	// if the user declines, it keeps running unelevated so System Proxy mode
 	// still works (TUN activation then fails into the automatic fallback).
-	if *serverConfigPath == "" && maybeSelfElevate(elevateOptions{
+	elevOpts := elevateOptions{
 		SocketPath: *socketPath,
 		TokenPath:  *tokenPath,
 		PortFile:   *ipcPortFile,
 		NoElevate:  *noElevate,
-	}) {
+	}
+	if *serverConfigPath == "" && maybeSelfElevate(elevOpts) {
 		return
 	}
-	log.Printf("upnd %s starting (socket=%s token=%s)", CoreVersion, *socketPath, *tokenPath)
+	log.Printf("upnd %s starting (socket=%s token=%s elevated=%v)", CoreVersion, *socketPath, *tokenPath, isElevated())
 
 	tok, err := ipc.LoadOrCreateToken(*tokenPath)
 	if err != nil {
@@ -489,6 +490,10 @@ func main() {
 	if *ipcPortFile != "" {
 		srv.SetLoopbackPortPath(*ipcPortFile)
 	}
+	// Windows: when the user selects TUN mode while this daemon is unelevated,
+	// ask for administrator rights again instead of staying on System Proxy
+	// until the next restart. The elevated instance takes the IPC over.
+	go watchTunElevation(ctrl, elevOpts)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

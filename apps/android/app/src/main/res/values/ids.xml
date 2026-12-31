@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fixed full-screen aurora view that every LiquidGlassView refracts
+         (app:backdropSourceId / setBackdropSource). Declared here so styles can
+         reference it before the layout is inflated. -->
+    <item name="appBackdrop" type="id" />
+</resources>

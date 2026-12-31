@@ -311,6 +311,29 @@ pub struct DiagnosticCheck {
     pub latency_ms: i64,
 }
 
+/// `ping` payload: result of the daemon's on-demand round-trip probe on the
+/// active session. Mirrors `controller.PingResult` in the Go core; empty
+/// `target`/`via`/`detail` are omitted on the wire (`omitempty`), so every
+/// field defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PingResult {
+    /// True when at least one probe got a pong back.
+    #[serde(default)]
+    pub ok: bool,
+    /// Best round-trip time in milliseconds (0 when `ok` is false).
+    #[serde(default)]
+    pub rtt_ms: i64,
+    /// Remote endpoint that was probed, e.g. "203.0.113.5:3478".
+    #[serde(default)]
+    pub target: String,
+    /// Path the probe took, e.g. "control".
+    #[serde(default)]
+    pub via: String,
+    /// Failure reason ("not connected", "ping timed out" or the error text).
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreVersionInfo {
     pub core_version: String,
@@ -590,5 +613,38 @@ mod tests {
         assert!(mem.lock.is_empty());
         assert_eq!(mem.candidates.len(), 1);
         assert_eq!(mem.candidates[0].ema_ms, 12.0);
+    }
+
+    #[test]
+    fn ping_result_deserializes_go_success_and_failure() {
+        // controller.PingResult with OK=true: Target and Via present, Detail
+        // omitted by `omitempty`.
+        let ok: PingResult = serde_json::from_str(
+            r#"{"ok":true,"rtt_ms":42,"target":"203.0.113.5:3478","via":"control"}"#,
+        )
+        .expect("ping success");
+        assert!(ok.ok);
+        assert_eq!(ok.rtt_ms, 42);
+        assert_eq!(ok.target, "203.0.113.5:3478");
+        assert_eq!(ok.via, "control");
+        assert!(ok.detail.is_empty());
+
+        // No session: OK=false, Detail "not connected", RTTMs/Via omitted.
+        let not_connected: PingResult = serde_json::from_str(
+            r#"{"ok":false,"rtt_ms":0,"target":"203.0.113.5:3478","detail":"not connected"}"#,
+        )
+        .expect("ping not connected");
+        assert!(!not_connected.ok);
+        assert_eq!(not_connected.detail, "not connected");
+        assert_eq!(not_connected.rtt_ms, 0);
+        assert!(not_connected.via.is_empty());
+
+        // Timeout: Detail carries the error text, Target/Via omitted.
+        let timeout: PingResult =
+            serde_json::from_str(r#"{"ok":false,"rtt_ms":0,"detail":"ping timed out"}"#)
+                .expect("ping timeout");
+        assert!(!timeout.ok);
+        assert_eq!(timeout.detail, "ping timed out");
+        assert!(timeout.target.is_empty());
     }
 }

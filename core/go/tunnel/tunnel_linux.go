@@ -18,6 +18,13 @@ import (
 
 func checkPrivileged() bool { return os.Geteuid() == 0 }
 
+// privilegeHint tells the user what to do about missing root rights.
+func privilegeHint() string { return "run upnd as root (sudo)" }
+
+// driverMissingError is ErrDriverMissing on Linux: the kernel exposes
+// /dev/net/tun and there is no DLL to search for.
+func driverMissingError() error { return ErrDriverMissing }
+
 func checkDriverAvailable() bool {
 	_, err := os.Stat("/dev/net/tun")
 	return err == nil

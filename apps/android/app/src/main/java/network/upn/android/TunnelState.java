@@ -77,6 +77,16 @@ public final class TunnelState {
         public String dnsError = "";
         public long dnsRevision = 0;
         public long rttMs = -1;
+        /** A ping started from the Ping button is in flight. */
+        public boolean pingPending = false;
+        /** True when the last ping succeeded (its round-trip time is in {@link #pingRttMs}). */
+        public boolean pingOk = false;
+        /** Round-trip time of the last successful ping, or -1. */
+        public long pingRttMs = -1;
+        /** Last ping failure text ("Not connected", "Ping timed out", …); empty after a success. */
+        public String pingMessage = "";
+        /** Bumped on every ping result so the UI can tell results apart. */
+        public long pingRevision = 0;
         public long rxBytes = 0;
         public long txBytes = 0;
         public long tunPacketsRead = 0;
@@ -103,6 +113,11 @@ public final class TunnelState {
             s.dnsError = dnsError;
             s.dnsRevision = dnsRevision;
             s.rttMs = rttMs;
+            s.pingPending = pingPending;
+            s.pingOk = pingOk;
+            s.pingRttMs = pingRttMs;
+            s.pingMessage = pingMessage;
+            s.pingRevision = pingRevision;
             s.rxBytes = rxBytes;
             s.txBytes = txBytes;
             s.tunPacketsRead = tunPacketsRead;

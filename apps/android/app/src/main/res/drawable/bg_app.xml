@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    App backdrop: a deep night gradient with soft cyan / blue / violet aurora blobs.
+    It is drawn twice: as the window background and as the fixed full-screen
+    "appBackdrop" view that every LiquidGlass card, button and the tab bar
+    refracts (app:backdropSourceId / setBackdropSource). Because it never
+    scrolls, the glass keeps a stable, physically correct backdrop while the
+    content scrolls over it.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Base night gradient -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:centerColor="#0B1220"
+                android:endColor="#05070C"
+                android:startColor="#111C30"
+                android:type="linear" />
+        </shape>
+    </item>
+
+    <!-- Cyan aurora behind the header and the Connect card -->
+    <item
+        android:width="520dp"
+        android:height="460dp"
+        android:gravity="top|center_horizontal">
+        <shape android:shape="oval">
+            <gradient
+                android:centerX="0.5"
+                android:centerY="0.45"
+                android:endColor="#0006B6D4"
+                android:gradientRadius="240dp"
+                android:startColor="#7A06B6D4"
+                android:type="radial" />
+        </shape>
+    </item>
+
+    <!-- Blue aurora on the left -->
+    <item
+        android:width="380dp"
+        android:height="380dp"
+        android:gravity="center_vertical|start">
+        <shape android:shape="oval">
+            <gradient
+                android:endColor="#003B82F6"
+                android:gradientRadius="190dp"
+                android:startColor="#553B82F6"
+                android:type="radial" />
+        </shape>
+    </item>
+
+    <!-- Violet aurora bottom right -->
+    <item
+        android:width="460dp"
+        android:height="460dp"
+        android:gravity="bottom|end">
+        <shape android:shape="oval">
+            <gradient
+                android:endColor="#007C3AED"
+                android:gradientRadius="230dp"
+                android:startColor="#667C3AED"
+                android:type="radial" />
+        </shape>
+    </item>
+
+    <!-- Teal glow at the bottom edge -->
+    <item
+        android:width="480dp"
+        android:height="320dp"
+        android:gravity="bottom|center_horizontal">
+        <shape android:shape="oval">
+            <gradient
+                android:endColor="#0014B8A6"
+                android:gradientRadius="220dp"
+                android:startColor="#3D14B8A6"
+                android:type="radial" />
+        </shape>
+    </item>
+</layer-list>

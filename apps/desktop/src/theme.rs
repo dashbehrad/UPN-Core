@@ -64,6 +64,25 @@ pub fn badge_style(color: Color) -> impl Fn(&iced::Theme) -> container::Style {
     }
 }
 
+/// Card used for the TUN fallback notice on Home: the regular card with an
+/// amber rim so the fallback reason is hard to miss.
+pub fn warning_banner_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: Color::from_rgba(STATUS_WARNING.r, STATUS_WARNING.g, STATUS_WARNING.b, 0.55),
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(STATUS_WARNING.r, STATUS_WARNING.g, STATUS_WARNING.b, 0.10),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+        text_color: Some(TEXT_PRIMARY),
+    }
+}
+
 pub fn primary_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered | button::Status::Pressed => ACCENT_CYAN_HOVER,

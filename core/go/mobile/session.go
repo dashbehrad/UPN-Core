@@ -31,6 +31,12 @@ const (
 	streamOpenTimeout = 30 * time.Second
 	// resumeTimeout bounds one DNS resolve.
 	resolveTimeout = 10 * time.Second
+	// defaultPingTimeout bounds Session.Ping when the caller passes a
+	// non-positive timeoutMs.
+	defaultPingTimeout = 4 * time.Second
+	// maxPingTimeout caps Session.Ping so a large timeoutMs cannot hang the
+	// Android UI thread's bridge call.
+	maxPingTimeout = 10 * time.Second
 )
 
 // reconnectBackoff is the delay before each reconnect attempt; the last value
@@ -42,6 +48,9 @@ var errNoSession = errors.New("mobile: no active session (reconnecting)")
 
 // errConnectCancelled is returned by Connect when CancelConnect aborted it.
 var errConnectCancelled = errors.New("mobile: connect cancelled")
+
+// errPingNoSession is returned by Ping when no session is active.
+var errPingNoSession = errors.New("no active session")
 
 // connectCancels tracks the cancel functions of Connect calls in progress so
 // CancelConnect can abort a dial that is still running (review M17).
@@ -692,6 +701,47 @@ func (s *Session) Stats() string {
 		return "{}"
 	}
 	return string(b)
+}
+
+// Ping measures a real round trip to the VPN server on the active session: a
+// ctrl-channel ping/pong (app-level keepalive), the same probe the desktop
+// core's Ping uses. timeoutMs bounds the wait: zero or negative selects the
+// 4 s default and values above 10 s are capped at 10 s. It returns the
+// round-trip time in milliseconds (rounded, at least 1) and an error when
+// there is no active session ("no active session") or the server does not
+// answer in time ("ping timed out").
+func (s *Session) Ping(timeoutMs int) (int64, error) {
+	s.mu.Lock()
+	cur := s.sess
+	s.mu.Unlock()
+	if cur == nil {
+		return 0, errPingNoSession
+	}
+	timeout := defaultPingTimeout
+	if timeoutMs > 0 {
+		timeout = time.Duration(timeoutMs) * time.Millisecond
+		if timeoutMs > int(maxPingTimeout/time.Millisecond) || timeout > maxPingTimeout {
+			timeout = maxPingTimeout
+		}
+	}
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	rtt, err := cur.Ping(ctx)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return 0, errors.New("ping timed out")
+		}
+		return 0, err
+	}
+	ms := int64((rtt + time.Millisecond/2) / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
 }
 
 // Resolve sends a DNS query over the tunnel's dns channel and returns the

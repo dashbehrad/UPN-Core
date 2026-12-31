@@ -15,4 +15,11 @@
     <color name="status_success">#10B981</color>
     <color name="status_warning">#F59E0B</color>
     <color name="status_error">#EF4444</color>
+
+    <!-- Liquid glass palette: tints carry their own alpha (the strength). -->
+    <color name="glass_tint_card">#14FFFFFF</color>
+    <color name="glass_tint_bar">#1AFFFFFF</color>
+    <color name="glass_tint_button">#26FFFFFF</color>
+    <color name="glass_rim">#33FFFFFF</color>
+    <color name="glass_input_fill">#33101828</color>
 </resources>

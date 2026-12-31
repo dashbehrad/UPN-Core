@@ -525,6 +525,8 @@ func (s *Server) dispatch(req Request) Response {
 		})
 	case "run_diagnostics":
 		return okResp(s.ctrl.RunDiagnostics())
+	case "ping":
+		return okResp(s.ctrl.Ping())
 	case "get_core_version":
 		return okResp(map[string]any{
 			"core_version":     s.version,

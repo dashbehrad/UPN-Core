@@ -57,6 +57,10 @@ public class UpnVpnService extends VpnService {
     public static final String ACTION_CONNECT = "network.upn.android.action.CONNECT";
     public static final String ACTION_DISCONNECT = "network.upn.android.action.DISCONNECT";
     public static final String ACTION_APPLY_DNS = "network.upn.android.action.APPLY_DNS";
+    /** Runs one in-tunnel ping on demand (the "Ping" button on the home screen). */
+    public static final String ACTION_PING = "network.upn.android.action.PING";
+    /** How long a ping waits for its reply before reporting a timeout. */
+    public static final long PING_TIMEOUT_MS = PingResult.TIMEOUT_MS;
 
     public static final String EXTRA_DNS_SCOPE = "dns_scope";
     public static final String EXTRA_DNS_PROFILE_ID = "dns_profile_id";
@@ -194,6 +198,19 @@ public class UpnVpnService extends VpnService {
             worker.start();
             return START_STICKY;
         }
+        if (ACTION_PING.equals(action)) {
+            // Ping runs off the main thread so a slow reply never blocks the UI.
+            // The result is published to TunnelState and the UI renders it there.
+            Thread pingWorker = new Thread(() -> {
+                try {
+                    runPing();
+                } catch (Throwable t) {
+                    Log.e(TAG, "ping failed", t);
+                }
+            }, "upn-ping");
+            pingWorker.start();
+            return active ? START_STICKY : START_NOT_STICKY;
+        }
         if (!ACTION_CONNECT.equals(action) && !systemStart) {
             stopSelf();
             return START_NOT_STICKY;
@@ -211,6 +228,80 @@ public class UpnVpnService extends VpnService {
         }
         startTunnel(profile);
         return START_STICKY;
+    }
+
+    /**
+     * One in-tunnel ping, started by {@link #ACTION_PING} on the "upn-ping"
+     * worker. The Go core sends the ping through the established WebRTC
+     * session and returns the round-trip time in milliseconds; the outcome is
+     * published to {@link TunnelState} so the home screen can show it.
+     *
+     * <p>This replaces the old diagnostics probe, which opened a plain TCP
+     * connection to the public endpoint from outside the tunnel and therefore
+     * reported "Unavailable" even while the tunnel was connected.
+     */
+    private void runPing() {
+        WebrtcBridge b = bridge;
+        boolean running;
+        boolean established;
+        synchronized (lock) {
+            running = active && !stopping;
+            established = webrtcEstablished;
+        }
+        if (!running || b == null) {
+            publishPingFailure(PingResult.NOT_CONNECTED);
+            stopIfIdle();
+            return;
+        }
+        if (!established) {
+            publishPingFailure(PingResult.CONNECTING);
+            return;
+        }
+        try {
+            long rtt = b.ping(PING_TIMEOUT_MS);
+            if (rtt < 0) {
+                publishPingFailure(PingResult.FAILED);
+            } else {
+                publishPingSuccess(rtt);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ping failed: " + t.getMessage());
+            publishPingFailure(PingResult.describeError(t.getMessage()));
+        }
+        stopIfIdle();
+    }
+
+    private void publishPingSuccess(long rttMs) {
+        TunnelState.update(s -> {
+            s.pingPending = false;
+            s.pingOk = true;
+            s.pingRttMs = rttMs;
+            s.pingMessage = "";
+            s.pingRevision++;
+        });
+    }
+
+    private void publishPingFailure(String message) {
+        final String text = (message == null || message.trim().isEmpty()) ? PingResult.FAILED : message;
+        TunnelState.update(s -> {
+            s.pingPending = false;
+            s.pingOk = false;
+            s.pingRttMs = -1;
+            s.pingMessage = text;
+            s.pingRevision++;
+        });
+    }
+
+    /** A ping started the service when no tunnel was up; stop it again once the ping is done. */
+    private void stopIfIdle() {
+        if (active) {
+            return;
+        }
+        try {
+            stopSelf();
+        } catch (Throwable t) {
+            Log.w(TAG, "stopSelf after ping failed: " + t.getMessage());
+        }
     }
 
     private void startTunnel(final Profile profile) {
@@ -259,6 +350,10 @@ public class UpnVpnService extends VpnService {
             s.dnsSource = "";
             s.dnsError = "";
             s.rttMs = -1;
+            s.pingPending = false;
+            s.pingOk = false;
+            s.pingRttMs = -1;
+            s.pingMessage = "";
             s.rxBytes = 0;
             s.txBytes = 0;
             s.tunPacketsRead = 0;
@@ -1710,6 +1805,10 @@ public class UpnVpnService extends VpnService {
                 s.dns = "";
                 s.dnsSource = "";
                 s.dnsError = "";
+                s.pingPending = false;
+                s.pingOk = false;
+                s.pingRttMs = -1;
+                s.pingMessage = "";
                 s.rxSpeed = 0;
                 s.txSpeed = 0;
                 s.connectedAt = 0;
@@ -1751,6 +1850,10 @@ public class UpnVpnService extends VpnService {
             s.dns = "";
             s.dnsSource = "";
             s.dnsError = "";
+            s.pingPending = false;
+            s.pingOk = false;
+            s.pingRttMs = -1;
+            s.pingMessage = "";
             s.rxSpeed = 0;
             s.txSpeed = 0;
             s.connectedAt = 0;

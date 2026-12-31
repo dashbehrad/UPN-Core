@@ -246,6 +246,24 @@ final class WebrtcBridge {
         return s.resolve(name, 1);
     }
 
+    /**
+     * Runs one in-tunnel ping through the Go core's data-plane ping and
+     * returns the measured round-trip time in milliseconds.
+     *
+     * <p>Unlike the old diagnostics probe (which only tried a TCP connect to
+     * the public endpoint), this travels inside the established WebRTC session,
+     * so it succeeds whenever the tunnel is actually carrying traffic.
+     *
+     * @param timeoutMs how long the core waits for the reply before failing
+     */
+    long ping(long timeoutMs) throws Exception {
+        Session s = session;
+        if (s == null) {
+            throw new IOException("WebRTC session is not connected.");
+        }
+        return s.ping(timeoutMs);
+    }
+
     /** Opens an s-N stream to target ("host:port"); used by the local proxy mode, not the TUN path. */
     Stream openStream(String target) throws Exception {
         Session s = session;

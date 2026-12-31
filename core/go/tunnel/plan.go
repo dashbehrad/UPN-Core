@@ -2,10 +2,12 @@ package tunnel
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // ParseIPv4CIDR parses an IPv4 "a.b.c.d/prefix" and rejects IPv6 or
@@ -85,11 +87,38 @@ type Command struct {
 	Name     string
 	Args     []string
 	Optional bool
+	// Step names the activation step this command belongs to ("address",
+	// "route", "nrpt", ...). It is used in logs and in the error chain
+	// ("tun step <name>: ...") so a failed activation says which step broke.
+	Step string
 }
 
 func (c Command) String() string {
 	return c.Name + " " + strings.Join(c.Args, " ")
 }
+
+// StepName is the label of the activation step, falling back to the tool name
+// for commands built without one.
+func (c Command) StepName() string {
+	if c.Step != "" {
+		return c.Step
+	}
+	return c.Name
+}
+
+// Step names used by the Windows plan and its errors.
+const (
+	stepAddress      = "address"
+	stepMTU          = "mtu"
+	stepIPv6Binding  = "ipv6-binding"
+	stepDNS          = "dns"
+	stepIPv6Block    = "ipv6-block"
+	stepNRPT         = "nrpt"
+	stepRoute        = "route"
+	stepBypassRoute  = "bypass-route"
+	stepDefaultRoute = "default-route"
+	stepAdapterCheck = "adapter-check"
+)
 
 // WindowsPlan is the complete, deterministic command sequence that configures
 // a freshly created Wintun adapter. It is pure data so the exact commands can
@@ -157,11 +186,13 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 		Name: "netsh",
 		Args: []string{"interface", "ipv4", "set", "address",
 			"name=" + name, "source=static", "address=" + addr, "mask=" + mask, "gateway=none", "store=active"},
+		Step: stepAddress,
 	})
 	// 2. Interface MTU (1100-1280 for the WebRTC tunnel, 1280 default).
 	p.Base = append(p.Base, Command{
 		Name: "netsh",
 		Args: []string{"interface", "ipv4", "set", "subinterface", name, fmt.Sprintf("mtu=%d", cfg.MTU), "store=active"},
+		Step: stepMTU,
 	})
 	// 3. The tunnel is IPv4-only: disable the IPv6 binding so Windows does not
 	//    put an IPv6 default route on the adapter. Optional: if the cmdlet is
@@ -171,6 +202,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 		Args: []string{"-NoProfile", "-NonInteractive", "-Command",
 			fmt.Sprintf("Disable-NetAdapterBinding -Name '%s' -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue", name)},
 		Optional: true,
+		Step:     stepIPv6Binding,
 	})
 	// 4. DNS resolvers on the adapter (tunnel DNS).
 	if len(cfg.DNS) > 0 && cfg.DNS[0] != "" {
@@ -178,6 +210,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 			Name: "netsh",
 			Args: []string{"interface", "ipv4", "set", "dnsservers", "name=" + name,
 				"source=static", "address=" + cfg.DNS[0], "register=none", "validate=no"},
+			Step: stepDNS,
 		})
 		for i, d := range cfg.DNS[1:] {
 			if d == "" {
@@ -187,6 +220,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 				Name: "netsh",
 				Args: []string{"interface", "ipv4", "add", "dnsservers", "name=" + name,
 					"address=" + d, fmt.Sprintf("index=%d", i+2), "validate=no"},
+				Step: stepDNS,
 			})
 		}
 	}
@@ -210,6 +244,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 				Name: "netsh",
 				Args: []string{"interface", "ipv4", "add", "route", "prefix=" + half,
 					"interface=" + name, "nexthop=0.0.0.0", "metric=1", "store=active"},
+				Step: stepRoute,
 			})
 		}
 	} else {
@@ -222,6 +257,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 				Name: "netsh",
 				Args: []string{"interface", "ipv4", "add", "route", "prefix=" + gw + "/32",
 					"interface=" + name, "nexthop=0.0.0.0", "metric=1", "store=active"},
+				Step: stepRoute,
 			})
 		}
 	}
@@ -243,6 +279,7 @@ func (p WindowsPlan) ReconfigureCommand(ipv4CIDR string) (Command, error) {
 		Name: "netsh",
 		Args: []string{"interface", "ipv4", "set", "address",
 			"name=" + p.AdapterName, "source=static", "address=" + addr, "mask=" + mask, "gateway=none", "store=active"},
+		Step: stepAddress,
 	}, nil
 }
 
@@ -260,12 +297,14 @@ const windowsNRPTComment = "UPN tunnel DNS"
 func windowsIPv6BlockCommand() Command {
 	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
 		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue; " +
-			"New-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -Direction Outbound -Action Block -Protocol Any -RemoteAddress ::/0 -Profile Any -ErrorAction Stop | Out-Null"}}
+			"New-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -Direction Outbound -Action Block -Protocol Any -RemoteAddress ::/0 -Profile Any -ErrorAction Stop | Out-Null"},
+		Step: stepIPv6Block}
 }
 
 func windowsIPv6UnblockCommand() Command {
 	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
-		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue"}}
+		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue"},
+		Step: stepIPv6Block}
 }
 
 // windowsNRPTAddCommand adds a Name Resolution Policy Table rule for the
@@ -284,12 +323,14 @@ func windowsNRPTAddCommand(dns []string) (Command, bool) {
 	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
 		"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '" + windowsNRPTComment + "' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; " +
 			"Add-DnsClientNrptRule -Namespace '.' -NameServers " + strings.Join(servers, ",") +
-			" -Comment '" + windowsNRPTComment + "' -ErrorAction Stop | Out-Null"}}, true
+			" -Comment '" + windowsNRPTComment + "' -ErrorAction Stop | Out-Null"},
+		Step: stepNRPT}, true
 }
 
 func windowsNRPTRemoveCommand() Command {
 	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
-		"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '" + windowsNRPTComment + "' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"}}
+		"Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq '" + windowsNRPTComment + "' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"},
+		Step: stepNRPT}
 }
 
 // IPv4Hosts returns the IPv4 addresses in ips, in order, without duplicates.
@@ -351,6 +392,7 @@ func BypassRouteAdd(ip, nextHop string, ifIndex int) Command {
 	return Command{
 		Name: "route.exe",
 		Args: []string{"ADD", ip, "MASK", "255.255.255.255", nextHop, "IF", fmt.Sprintf("%d", ifIndex), "METRIC", "1"},
+		Step: stepBypassRoute,
 	}
 }
 
@@ -359,7 +401,222 @@ func BypassRouteDelete(ip string) Command {
 	return Command{
 		Name: "route.exe",
 		Args: []string{"DELETE", ip, "MASK", "255.255.255.255"},
+		Step: stepBypassRoute,
 	}
+}
+
+// AdapterListCommand lists every interface Windows knows ("netsh interface
+// show interface"). It is used right after WintunCreateAdapter to wait until
+// the driver has registered the adapter, and its output is logged.
+func AdapterListCommand() Command {
+	return Command{
+		Name: "netsh",
+		Args: []string{"interface", "show", "interface"},
+		Step: stepAdapterCheck,
+	}
+}
+
+// AdapterConfigCommand prints the adapter's address, gateway, DNS and MTU. It
+// is only used for the activation log, never as a mandatory step.
+func AdapterConfigCommand(name string) Command {
+	return Command{
+		Name: "netsh",
+		Args: []string{"interface", "ipv4", "show", "config", name},
+		Step: stepAdapterCheck,
+	}
+}
+
+// adapterListedInNetshOutput reports whether "netsh interface show interface"
+// lists an interface with the given name. Each row ends with the interface
+// name, e.g. "Enabled  Connected  Dedicated  UPN".
+func adapterListedInNetshOutput(out, name string) bool {
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.EqualFold(fields[len(fields)-1], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsToolPath returns the absolute path of one of the external tools the
+// Windows plan runs, resolved under the Windows directory. upnd is started
+// hidden by the desktop app and may inherit a minimal PATH, so the plan never
+// relies on PATH lookup. systemRoot is %SystemRoot% ("" falls back to
+// C:\Windows). The second result is false for names that are not built in.
+func windowsToolPath(name, systemRoot string) (string, bool) {
+	root := strings.TrimRight(strings.TrimSpace(systemRoot), `\/`)
+	if root == "" {
+		root = `C:\Windows`
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "netsh", "netsh.exe":
+		return root + `\System32\netsh.exe`, true
+	case "route", "route.exe":
+		return root + `\System32\route.exe`, true
+	case "powershell", "powershell.exe":
+		return root + `\System32\WindowsPowerShell\v1.0\powershell.exe`, true
+	}
+	return "", false
+}
+
+// commandError describes a failed Windows plan command: which step failed,
+// the process error, the captured output and an actionable hint. Its Error()
+// is the concise single-line chain ("tun step <name>: ...") that ends up in
+// the controller's fallback reason and in upnd.log.
+type commandError struct {
+	Cmd    Command
+	Output string
+	Err    error
+}
+
+func (e *commandError) Error() string {
+	detail := "unknown error"
+	if e.Err != nil {
+		detail = e.Err.Error()
+	}
+	// Output is usually the command's stderr; when the command could not be
+	// started at all it already is the error text, so it is not repeated.
+	if e.Output != "" && e.Output != detail {
+		detail += ": " + e.Output
+	}
+	if hint := windowsErrorHint(e.Cmd.StepName(), e.Output, detail); hint != "" {
+		detail += " (hint: " + hint + ")"
+	}
+	return fmt.Sprintf("tun step %s: %s failed: %s", e.Cmd.StepName(), e.Cmd.Name, detail)
+}
+
+func (e *commandError) Unwrap() error { return e.Err }
+
+// sanitizeCommandOutput flattens command output to a single line for logs and
+// errors: newlines and tabs become spaces, runs of spaces collapse, and the
+// result is cut at max characters ("..." marks a cut).
+func sanitizeCommandOutput(out string, max int) string {
+	// netsh/PowerShell on a non-English Windows writes the console codepage,
+	// which is not valid UTF-8: replace the invalid bytes so the message stays
+	// printable in the log and in the JSON status shown by the desktop app.
+	fields := strings.Fields(strings.ReplaceAll(strings.ToValidUTF8(out, "?"), "\x00", " "))
+	s := strings.Join(fields, " ")
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	if max <= 3 {
+		return s[:max]
+	}
+	return s[:max-3] + "..."
+}
+
+// isTransientCommandFailure reports whether a failed netsh/PowerShell step is
+// likely caused by the freshly created Wintun adapter not being registered
+// yet (or by a transient service hiccup), so retrying it makes sense. Access
+// denied, missing cmdlets and syntax errors are permanent and are not retried.
+func isTransientCommandFailure(output string) bool {
+	text := strings.ToLower(output)
+	if strings.TrimSpace(text) == "" {
+		// No diagnostics at all: usually a process that died before writing
+		// anything (antivirus, PowerShell still starting). One retry is cheap.
+		return true
+	}
+	for _, s := range []string{
+		"no more data is available",
+		"the system cannot find the file specified",
+		"the filename, directory name, or volume label syntax is incorrect",
+		"element not found",
+		"0x80070490",
+		"0x80070002",
+		"the device is not ready",
+		"the rpc server is unavailable",
+		"0x800706ba",
+		"the dependency service or group failed to start",
+		"0x8007042c",
+		"the service cannot be started",
+		"cannot find",
+		"not found",
+		"does not exist",
+		"no msft_netadapter",
+		"no msft_netadapterbindingelement",
+		"insufficient system resources",
+		"the system cannot find the path specified",
+	} {
+		if strings.Contains(text, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsErrorHint maps the common Windows failures of a plan step to one
+// short, actionable hint. It returns "" when nothing specific is known.
+func windowsErrorHint(step, output, errText string) string {
+	text := strings.ToLower(output + " " + errText)
+	has := func(subs ...string) bool {
+		for _, s := range subs {
+			if strings.Contains(text, s) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("requires elevation", "access is denied", "0x80070005", "(error 5)", "error 5,", "error=5"):
+		return "upnd is not running as administrator: run upnd as administrator (accept the UAC prompt)"
+	case has("not recognized as the name of a cmdlet", "not recognized as an internal or external command", "is not recognized"):
+		if has("netfirewall", "firewall") {
+			return "the Windows Firewall PowerShell module is missing: enable Windows PowerShell 5.1 and start the Windows Firewall service (MpsSvc)"
+		}
+		if has("dnsc", "nrpt") {
+			return "the Windows DNS Client PowerShell module is missing: enable Windows PowerShell 5.1 and start the DNS Client service (Dnscache)"
+		}
+		return "a required Windows PowerShell cmdlet is missing: enable Windows PowerShell 5.1"
+	case has("windows firewall service", "mpsvc"):
+		return "the Windows Firewall service (MpsSvc) is not running"
+	case has("dnscache", "dns client service"):
+		return "the DNS Client service (Dnscache) is not running"
+	case has("powershell.exe not found", "windows powershell 5.1"):
+		return "Windows PowerShell 5.1 is required for TUN mode (firewall, DNS and default-route steps)"
+	case isAdapterStep(step) && has("the filename, directory name, or volume label syntax is incorrect",
+		"no more data is available", "element not found", "0x80070490",
+		"the system cannot find the file specified", "0x80070002",
+		"is not found", "not found", "does not exist", "no such interface", "the interface"):
+		return "the UPN adapter is not ready yet: check that Windows lists it (Get-NetAdapter -Name UPN)"
+	}
+	return ""
+}
+
+// isAdapterStep reports whether a step configures the Wintun adapter itself
+// (as opposed to firewall, DNS policy or route-table steps).
+func isAdapterStep(step string) bool {
+	switch step {
+	case stepAddress, stepMTU, stepDNS, stepIPv6Binding, stepRoute, stepAdapterCheck:
+		return true
+	}
+	return false
+}
+
+// windowsErrorCodeHint maps a Win32 error code returned by a Wintun call to a
+// short hint, or "" when the code has no specific advice. The error is
+// usually a syscall.Errno.
+func windowsErrorCodeHint(err error) string {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return ""
+	}
+	switch uintptr(errno) {
+	case 5:
+		return " (hint: access denied: run upnd as administrator)"
+	case 32:
+		return " (hint: the adapter is in use by another process)"
+	case 87:
+		return " (hint: invalid parameter: wintun.dll may not match this Windows version)"
+	case 577:
+		return " (hint: the wintun driver is blocked by Windows: check the driver signature and security software)"
+	case 1058:
+		return " (hint: the driver service required by Wintun is disabled)"
+	case 1275:
+		return " (hint: a previous wintun driver instance is still unloading: retry)"
+	}
+	return ""
 }
 
 // DefaultAdapterNameWindows is the Wintun adapter name on Windows.

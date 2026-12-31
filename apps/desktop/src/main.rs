@@ -16,6 +16,7 @@ use upn_shared::{
     StatusSnapshot,
 };
 
+use crate::ui::home::{HomeCallbacks, HomeView, PingDisplay, PingOutcome};
 use crate::ui::settings::AppPreferences;
 use crate::ui::Page;
 
@@ -215,6 +216,7 @@ struct UpnDesktopApp {
     retry_attempts: u32,
     connected_since: Option<Instant>,
     stable_connected: bool,
+    ping: PingDisplay,
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +236,8 @@ enum Message {
     SaveSplit,
     SelectClientHello(String),
     ClientHelloResult(Result<upn_shared::ClientHelloState, String>),
-    RunDiagnostics,
+    Ping,
+    PingFinished(Result<upn_shared::PingResult, String>),
     SearchChanged(String),
     UriChanged(String),
     PasswordChanged(String),
@@ -289,6 +292,7 @@ impl UpnDesktopApp {
             retry_attempts: 0,
             connected_since: None,
             stable_connected: false,
+            ping: PingDisplay::default(),
         };
         (app, Task::done(Message::Tick))
     }
@@ -370,6 +374,10 @@ impl UpnDesktopApp {
                         self.split_selected_input = s.split_selected.join(", ");
                     }
                     self.status = s;
+                    if prior_state.is_operational() != self.status.state.is_operational() {
+                        // The last ping belonged to the previous session.
+                        self.ping.outcome = None;
+                    }
                     if self.status.state.is_operational() {
                         if !prior_state.is_operational() {
                             self.connected_since = Some(Instant::now());
@@ -519,17 +527,49 @@ impl UpnDesktopApp {
                 }
                 return Task::done(Message::Tick);
             }
-            Message::RunDiagnostics => {
+            Message::Ping => {
+                if self.ping.pending {
+                    return Task::none();
+                }
+                self.ping.pending = true;
+                self.ping.outcome = None;
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move {
-                        ipc.run_diagnostics()
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ActionResult,
+                    async move { ipc.ping().await.map_err(|e| e.to_string()) },
+                    Message::PingFinished,
                 );
+            }
+            Message::PingFinished(result) => {
+                self.ping.pending = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        // Keep the Ping / RTT row in sync immediately; the
+                        // daemon also stores this RTT so the next metrics poll
+                        // reports the same value.
+                        self.metrics.rtt_ms = Some(r.rtt_ms);
+                        self.ping.outcome = Some(PingOutcome::Success {
+                            rtt_ms: r.rtt_ms,
+                            target: r.target,
+                            via: r.via,
+                        });
+                    }
+                    Ok(r) => {
+                        let detail = if r.detail.is_empty() {
+                            "not connected".to_string()
+                        } else {
+                            r.detail
+                        };
+                        self.ping.outcome = Some(PingOutcome::Failure { detail });
+                    }
+                    Err(err) => {
+                        let detail = if err.to_lowercase().contains("timed out") {
+                            "ping timed out".to_string()
+                        } else {
+                            err
+                        };
+                        self.ping.outcome = Some(PingOutcome::Failure { detail });
+                    }
+                }
             }
             Message::SelectSplitMode(mode) => {
                 let selected = parse_split_selected(&self.split_selected_input);
@@ -705,15 +745,20 @@ impl UpnDesktopApp {
 
         let body: Element<'_, Message> = match self.page {
             Page::Home => ui::home::view(
-                loc,
-                &self.status,
-                &self.metrics,
-                active_profile,
-                Message::Connect,
-                Message::Disconnect,
-                Message::CancelConnect,
-                Message::Navigate(Page::Configs),
-                Message::RunDiagnostics,
+                HomeView {
+                    loc,
+                    status: &self.status,
+                    metrics: &self.metrics,
+                    active_profile,
+                    ping: &self.ping,
+                },
+                HomeCallbacks {
+                    on_connect: Message::Connect,
+                    on_disconnect: Message::Disconnect,
+                    on_cancel: Message::CancelConnect,
+                    on_open_configs: Message::Navigate(Page::Configs),
+                    on_ping: Message::Ping,
+                },
             ),
             Page::Configs => ui::configs::view(
                 loc,

@@ -210,10 +210,10 @@ func (m *Manager) Activate(cfg Config) (Device, error) {
 	m.status.IsAdmin = isAdmin
 	m.status.WintunAvailable = drvOK
 	if !isAdmin && !m.simulate {
-		return nil, ErrPermissionDenied
+		return nil, fmt.Errorf("%w: %s", ErrPermissionDenied, privilegeHint())
 	}
 	if !drvOK {
-		return nil, ErrDriverMissing
+		return nil, driverMissingError()
 	}
 	factory := m.factory
 	if factory == nil {

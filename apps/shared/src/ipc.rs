@@ -9,12 +9,15 @@ use tokio::time::timeout;
 use crate::error::{Result, UpnError};
 use crate::models::{
     ClientHelloState, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
-    EndpointMemorySnapshot, MetricsSnapshot, ModeInfo, ProfileSummary, StatsSnapshot,
+    EndpointMemorySnapshot, MetricsSnapshot, ModeInfo, PingResult, ProfileSummary, StatsSnapshot,
     StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The daemon's `ping` does three control-channel probes with 2s timeouts
+/// each, so it can take up to ~6 seconds before it answers.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn exchange<S>(mut stream: S, encoded: &[u8]) -> Result<String>
 where
@@ -212,11 +215,21 @@ impl IpcClient {
     }
 
     async fn call<T: DeserializeOwned>(&self, operation: &str, payload: Value) -> Result<T> {
+        self.call_with_timeout(operation, payload, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    async fn call_with_timeout<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        payload: Value,
+        limit: Duration,
+    ) -> Result<T> {
         // The core may still be starting, or briefly between pipe instances on
         // Windows. Retry a few times before reporting it as unavailable.
         let mut attempt = 0;
         loop {
-            match self.call_once(operation, payload.clone()).await {
+            match self.call_once(operation, payload.clone(), limit).await {
                 Err(UpnError::CoreNotRunning) if attempt < 4 => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -226,7 +239,12 @@ impl IpcClient {
         }
     }
 
-    async fn call_once<T: DeserializeOwned>(&self, operation: &str, payload: Value) -> Result<T> {
+    async fn call_once<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        payload: Value,
+        limit: Duration,
+    ) -> Result<T> {
         let token = self.load_token()?;
         let req = IpcRequest {
             request_id: format!("req-{}", rand::random::<u64>()),
@@ -239,9 +257,9 @@ impl IpcClient {
             serde_json::to_vec(&req).map_err(|e| UpnError::IPCConnectionFailed(e.to_string()))?;
         encoded.push(b'\n');
 
-        let line = timeout(DEFAULT_TIMEOUT, self.send_and_recv(&token, encoded))
+        let line = timeout(limit, self.send_and_recv(&token, encoded))
             .await
-            .map_err(|_| UpnError::IPCConnectionFailed("IPC request timed out".into()))??;
+            .map_err(|_| UpnError::IPCConnectionFailed(format!("IPC {operation} timed out")))??;
 
         let resp: IpcResponse = serde_json::from_str(&line)
             .map_err(|e| UpnError::IPCConnectionFailed(format!("invalid IPC response: {e}")))?;
@@ -404,6 +422,15 @@ impl IpcClient {
 
     pub async fn run_diagnostics(&self) -> Result<Vec<DiagnosticCheck>> {
         self.call("run_diagnostics", json!({})).await
+    }
+
+    /// Measure a real round trip to the VPN server on the active session
+    /// (`ping`): three control-channel probes, best RTT in milliseconds.
+    /// Returns `ok: false` with a `detail` reason ("not connected", timeout or
+    /// the error text) instead of guessing when no session is up.
+    pub async fn ping(&self) -> Result<PingResult> {
+        self.call_with_timeout("ping", json!({}), PING_TIMEOUT)
+            .await
     }
 
     pub async fn get_core_version(&self) -> Result<CoreVersionInfo> {

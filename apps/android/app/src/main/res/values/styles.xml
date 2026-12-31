@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@color/bg_primary</item>
+        <!-- Same aurora backdrop as the appBackdrop view, so there is no flash while the window draws. -->
+        <item name="android:windowBackground">@drawable/bg_app</item>
         <item name="android:colorPrimary">@color/accent_cyan</item>
         <item name="android:colorPrimaryDark">@color/bg_primary</item>
         <item name="android:colorAccent">@color/accent_cyan</item>
@@ -11,5 +12,34 @@
         <item name="android:textColorSecondary">@color/text_muted</item>
         <item name="android:textColorHint">@color/text_muted</item>
         <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <!-- Liquid Glass card (com.example.liquidglass.LiquidGlassView): a rounded
+         glass panel that refracts the fixed aurora backdrop. -->
+    <style name="GlassCard">
+        <item name="cornerRadius">26dp</item>
+        <item name="glassMaterial">regular</item>
+        <item name="glassTint">@color/glass_tint_card</item>
+        <item name="backdropSourceId">@id/appBackdrop</item>
+        <item name="bevelWidth">14dp</item>
+        <item name="refractionHeight">10dp</item>
+        <item name="dispersionStrength">0.06</item>
+    </style>
+
+    <!-- Liquid Glass pill button (com.example.liquidglass.LiquidGlassButton). -->
+    <style name="GlassButton">
+        <item name="cornerRadius">999dp</item>
+        <item name="glassMaterial">regular</item>
+        <item name="glassTint">@color/glass_tint_button</item>
+        <item name="backdropSourceId">@id/appBackdrop</item>
+        <item name="bevelWidth">10dp</item>
+        <item name="refractionHeight">6dp</item>
+        <item name="dispersionStrength">0.05</item>
+    </style>
+
+    <!-- Accent (cyan) glass pill for the primary action on a screen. -->
+    <style name="GlassPrimaryButton" parent="@style/GlassButton">
+        <item name="glassTint">@color/accent_cyan</item>
+        <item name="glassTintStrength">0.85</item>
     </style>
 </resources>

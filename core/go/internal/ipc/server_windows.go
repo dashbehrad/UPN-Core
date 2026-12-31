@@ -8,10 +8,102 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+const (
+	// daemonMutexName is the single-instance mutex of upnd.
+	daemonMutexName = `Local\UPNCoreDaemonMutex`
+	// daemonYieldEventName is the manual-reset event an unelevated daemon
+	// waits on and an elevated daemon signals to take the IPC over.
+	daemonYieldEventName = `Local\UPNCoreDaemonYield`
+	// daemonTakeoverWait bounds how long an elevated daemon waits for a
+	// running unelevated instance to disconnect and release the IPC.
+	daemonTakeoverWait = 20 * time.Second
+	daemonTakeoverPoll = 250 * time.Millisecond
+)
+
+// createDaemonYieldEvent creates the event an unelevated daemon waits on. It
+// is created by the unelevated instance (same user, medium integrity), so an
+// elevated instance running as the same user can open and signal it.
+func createDaemonYieldEvent() windows.Handle {
+	name, err := windows.UTF16PtrFromString(daemonYieldEventName)
+	if err != nil {
+		return 0
+	}
+	h, err := windows.CreateEvent(nil, 1, 0, name)
+	if h == 0 {
+		log.Printf("warning: cannot create %s: %v", daemonYieldEventName, err)
+		return 0
+	}
+	return h
+}
+
+// signalDaemonYield asks a running unelevated upnd to hand the IPC over. It
+// reports whether an unelevated instance was there to receive the signal.
+func signalDaemonYield() bool {
+	name, err := windows.UTF16PtrFromString(daemonYieldEventName)
+	if err != nil {
+		return false
+	}
+	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, name)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	return windows.SetEvent(h) == nil
+}
+
+// acquireDaemonMutex takes the single-instance mutex. An elevated instance
+// first asks a running unelevated instance to yield: the desktop app starts
+// upnd unelevated, so that instance may hold the mutex while UAC finishes.
+// Without this handover the unelevated daemon would keep the mutex and the
+// elevated one would exit silently, leaving TUN mode unavailable. owned is
+// false when another instance is already serving and this process should exit.
+func acquireDaemonMutex(elevated bool) (handle windows.Handle, owned bool) {
+	name, err := windows.UTF16PtrFromString(daemonMutexName)
+	if err != nil {
+		log.Printf("warning: cannot build mutex name %s: %v", daemonMutexName, err)
+		return 0, true
+	}
+	deadline := time.Now()
+	if elevated && signalDaemonYield() {
+		log.Printf("upnd: asked the running unelevated instance to yield the IPC; waiting up to %s for it", daemonTakeoverWait)
+		deadline = time.Now().Add(daemonTakeoverWait)
+	}
+	for {
+		h, mErr := windows.CreateMutex(nil, false, name)
+		switch {
+		case mErr == nil && h != 0:
+			return h, true
+		case mErr == windows.ERROR_ALREADY_EXISTS:
+			if h != 0 {
+				_ = windows.CloseHandle(h)
+			}
+		default:
+			log.Printf("warning: cannot create %s: %v (continuing without the single-instance guard)", daemonMutexName, mErr)
+			return 0, true
+		}
+		if !time.Now().Before(deadline) {
+			log.Printf("upnd: another upnd instance is already serving (%s is held); exiting (elevated=%v)", daemonMutexName, elevated)
+			return 0, false
+		}
+		time.Sleep(daemonTakeoverPoll)
+	}
+}
+
+// yieldToElevated disconnects the session (which restores the Windows system
+// proxy), stops the listeners and removes the advertised port file, then
+// returns so main exits cleanly and the elevated instance can take over.
+func (s *Server) yieldToElevated() error {
+	log.Printf("upnd: an elevated upnd instance is taking over the IPC; disconnecting and exiting")
+	_ = s.ctrl.Disconnect()
+	_ = s.Close()
+	return nil
+}
 
 func loopbackPortPath() string {
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
@@ -103,19 +195,39 @@ func pipeSecurityAttributes() (*windows.SecurityAttributes, error) {
 }
 
 func (s *Server) ListenAndServe(pipePath string) error {
-	mutexName, err := windows.UTF16PtrFromString(`Local\UPNCoreDaemonMutex`)
-	if err == nil {
-		hMutex, mErr := windows.CreateMutex(nil, false, mutexName)
-		if mErr == windows.ERROR_ALREADY_EXISTS {
-			if hMutex != 0 {
-				_ = windows.CloseHandle(hMutex)
-			}
-			// Another upnd.exe instance is already serving the Named Pipe.
-			return nil
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	hMutex, owned := acquireDaemonMutex(elevated)
+	if !owned {
+		// Another upnd.exe instance is already serving the IPC.
+		return nil
+	}
+	if hMutex != 0 {
+		defer windows.CloseHandle(hMutex)
+	}
+
+	// An unelevated instance watches the yield event so an elevated instance
+	// started later (UAC, the installer, "Run as administrator") can take the
+	// IPC over instead of exiting behind a mutex this process holds.
+	var yieldCh chan struct{}
+	if !elevated {
+		if hEv := createDaemonYieldEvent(); hEv != 0 {
+			defer windows.CloseHandle(hEv)
+			yieldCh = make(chan struct{})
+			go func() {
+				if ev, werr := windows.WaitForSingleObject(hEv, windows.INFINITE); werr == nil && ev == windows.WAIT_OBJECT_0 {
+					close(yieldCh)
+				}
+			}()
 		}
-		if hMutex != 0 {
-			defer windows.CloseHandle(hMutex)
+	}
+	// waitYield blocks until an elevated instance takes over (returning nil)
+	// or, without a yield channel, forever.
+	waitYield := func() error {
+		if yieldCh == nil {
+			select {}
 		}
+		<-yieldCh
+		return s.yieldToElevated()
 	}
 
 	pipeName, err := windows.UTF16PtrFromString(pipePath)
@@ -128,7 +240,7 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	if pipeErr != nil {
 		if loopbackErr == nil {
 			log.Printf("warning: named pipe unavailable (%v); serving loopback TCP IPC only", pipeErr)
-			select {}
+			return waitYield()
 		}
 		return fmt.Errorf("build named pipe security descriptor: %w", pipeErr)
 	}
@@ -150,7 +262,7 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	if err != nil {
 		if loopbackErr == nil {
 			log.Printf("warning: named pipe %s unavailable (%v); serving loopback TCP IPC only", pipePath, err)
-			select {}
+			return waitYield()
 		}
 		return fmt.Errorf("create named pipe %s: %w", pipePath, err)
 	}
@@ -170,12 +282,16 @@ func (s *Server) ListenAndServe(pipePath string) error {
 	}
 	var lastErr error
 	for stopped := 0; stopped < concurrentListeners; stopped++ {
-		lastErr = <-errCh
-		log.Printf("warning: named pipe listener stopped: %v", lastErr)
+		select {
+		case <-yieldCh:
+			return s.yieldToElevated()
+		case lastErr = <-errCh:
+			log.Printf("warning: named pipe listener stopped: %v", lastErr)
+		}
 	}
 	if loopbackErr == nil {
 		log.Printf("warning: all named pipe listeners stopped; serving loopback TCP IPC only")
-		select {}
+		return waitYield()
 	}
 	if lastErr != nil {
 		return lastErr

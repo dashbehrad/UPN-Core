@@ -644,6 +644,60 @@ func (c *Controller) effectiveModeLocked() ConnectionMode {
 	return c.mode
 }
 
+// PingResult is the outcome of a live ping to the VPN server over the active
+// session (the "ping" IPC operation and the Android/desktop Ping button).
+type PingResult struct {
+	OK     bool   `json:"ok"`
+	RTTMs  int64  `json:"rtt_ms"`
+	Target string `json:"target,omitempty"`
+	Via    string `json:"via,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Ping measures a real round trip to the VPN server on the active session:
+// three ctrl-channel ping/pong probes, best RTT in milliseconds. The measured
+// value also replaces the RTT shown by Metrics. When no session is up it
+// returns OK=false with the reason instead of guessing.
+func (c *Controller) Ping() PingResult {
+	c.mu.RLock()
+	sess := c.session
+	state := c.state
+	endpoint := c.endpoint
+	c.mu.RUnlock()
+	if sess == nil || !IsOperational(state) {
+		return PingResult{OK: false, Detail: "not connected", Target: endpoint}
+	}
+	var best time.Duration
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		rtt, err := sess.Ping(ctx)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if best == 0 || rtt < best {
+			best = rtt
+		}
+	}
+	if best == 0 {
+		detail := "ping timed out"
+		if lastErr != nil {
+			detail = lastErr.Error()
+		}
+		return PingResult{OK: false, Target: endpoint, Via: "control", Detail: detail}
+	}
+	ms := int64((best + time.Millisecond/2) / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	c.mu.Lock()
+	c.lastRTTMs = &ms
+	c.mu.Unlock()
+	return PingResult{OK: true, RTTMs: ms, Target: endpoint, Via: "control"}
+}
+
 func (c *Controller) RunDiagnostics() []DiagnosticCheck {
 	checks := []DiagnosticCheck{
 		{

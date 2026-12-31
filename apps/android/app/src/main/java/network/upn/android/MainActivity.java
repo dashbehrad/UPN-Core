@@ -3,16 +3,12 @@ package network.upn.android;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,7 +18,6 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -31,10 +26,12 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import com.example.liquidglass.LiquidGlassButton;
+import com.example.liquidglass.LiquidGlassTabBar;
+import com.example.liquidglass.LiquidGlassView;
+
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -42,15 +39,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
+import kotlin.Unit;
+
 public class MainActivity extends Activity implements TunnelState.Listener {
     private static final int REQ_VPN = 100;
     private static final int REQ_NOTIFICATIONS = 101;
 
     private ProfileStore store;
 
-    private TextView tabHome;
-    private TextView tabConfigs;
-    private TextView tabSettings;
+    private View appBackdrop;
+    private LiquidGlassTabBar tabBar;
     private View panelHome;
     private View panelConfigs;
     private View panelSettings;
@@ -60,8 +58,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TextView heroEndpoint;
     private TextView headerState;
     private TextView errorBanner;
-    private Button connectButton;
-    private Button diagnosticsButton;
+    private LiquidGlassButton connectButton;
+    private LiquidGlassButton pingButton;
     private TextView cardProfileName;
     private TextView rowEndpoint;
     private TextView rowPeer;
@@ -84,9 +82,9 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private EditText dnsSecondaryV4;
     private EditText dnsPrimaryV6;
     private EditText dnsSecondaryV6;
-    private Button dnsSecondaryToggle;
-    private Button dnsSaveButton;
-    private Button dnsRestoreButton;
+    private LiquidGlassButton dnsSecondaryToggle;
+    private LiquidGlassButton dnsSaveButton;
+    private LiquidGlassButton dnsRestoreButton;
     private CheckBox dnsProfileOverride;
     private TextView dnsActiveValue;
     private TextView dnsScopeHint;
@@ -98,7 +96,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private RadioButton splitAll;
     private RadioButton splitSelected;
     private RadioButton splitSmart;
-    private Button splitSelectAppsButton;
+    private LiquidGlassButton splitSelectAppsButton;
     private TextView splitSelectedSummary;
     private CheckBox splitBypassApps;
 
@@ -111,10 +109,12 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private RadioButton clientHelloFirefox;
     private RadioButton clientHelloOff;
     private TextView routesValue;
-    private Button tunnelSaveButton;
+    private LiquidGlassButton tunnelSaveButton;
     private TextView tunnelFeedback;
 
     private int activeTab = 0;
+    /** True while selectTab() is moving the tab bar's glass droplet, so its callback is not fed back. */
+    private boolean syncingTabBar = false;
     private boolean pendingConnect = false;
     private boolean dnsSecondaryVisible = false;
     private boolean dnsLoadingForm = false;
@@ -128,9 +128,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         applyVersionLabel();
         store = new ProfileStore(this);
 
-        tabHome = findViewById(R.id.tabHome);
-        tabConfigs = findViewById(R.id.tabConfigs);
-        tabSettings = findViewById(R.id.tabSettings);
+        appBackdrop = findViewById(R.id.appBackdrop);
+        tabBar = findViewById(R.id.tabBar);
         panelHome = findViewById(R.id.panelHome);
         panelConfigs = findViewById(R.id.panelConfigs);
         panelSettings = findViewById(R.id.panelSettings);
@@ -141,7 +140,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         headerState = findViewById(R.id.headerState);
         errorBanner = findViewById(R.id.errorBanner);
         connectButton = findViewById(R.id.connectButton);
-        diagnosticsButton = findViewById(R.id.diagnosticsButton);
+        pingButton = findViewById(R.id.diagnosticsButton);
         cardProfileName = findViewById(R.id.cardProfileName);
         rowEndpoint = findViewById(R.id.rowEndpoint);
         rowPeer = findViewById(R.id.rowPeer);
@@ -283,11 +282,23 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         updateTransportStatus();
 
-        tabHome.setOnClickListener(v -> selectTab(0));
-        tabConfigs.setOnClickListener(v -> selectTab(1));
-        tabSettings.setOnClickListener(v -> selectTab(2));
+        // iOS 26-style tab bar (QWEA0/Liquid-Glass-Android LiquidGlassTabBar): the
+        // selected tab is marked by a real glass droplet. A tap selects the tab
+        // under the finger; holding a finger down and dragging moves the droplet
+        // with it (with liquid stretch) and releasing springs it to the nearest
+        // tab and opens that tab. All touch handling lives in the library; it
+        // only reports the chosen index through onTabSelected.
+        tabBar.setBackdropSource(appBackdrop);
+        tabBar.setTabTitles(Arrays.asList("Home", "Configurations", "Settings"));
+        tabBar.setSelectedTintColor(color(R.color.accent_cyan));
+        tabBar.setOnTabSelected(index -> {
+            if (!syncingTabBar) {
+                selectTab(index);
+            }
+            return Unit.INSTANCE;
+        });
         connectButton.setOnClickListener(v -> onConnectClicked());
-        diagnosticsButton.setOnClickListener(v -> onDiagnosticsClicked());
+        pingButton.setOnClickListener(v -> onPingClicked());
         findViewById(R.id.importButton).setOnClickListener(v -> onImportClicked());
 
         dnsModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -388,28 +399,23 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         panelHome.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
         panelConfigs.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
         panelSettings.setVisibility(index == 2 ? View.VISIBLE : View.GONE);
-        styleTab(tabHome, index == 0);
-        styleTab(tabConfigs, index == 1);
-        styleTab(tabSettings, index == 2);
+        syncTabBar(index);
         if (index == 2) {
             refreshDnsForm();
         }
     }
 
-    private void styleTab(TextView tab, boolean selected) {
-        GradientDrawable background = new GradientDrawable();
-        background.setCornerRadius(dp(10));
-        if (selected) {
-            background.setColor(color(R.color.bg_elevated));
-            background.setStroke(dp(1), color(R.color.border));
-            tab.setTextColor(color(R.color.accent_cyan));
-            tab.setTypeface(null, Typeface.BOLD);
-        } else {
-            background.setColor(Color.TRANSPARENT);
-            tab.setTextColor(color(R.color.text_muted));
-            tab.setTypeface(null, Typeface.NORMAL);
+    /** Moves the tab bar's glass droplet to a tab without feeding the change back into selectTab(). */
+    private void syncTabBar(int index) {
+        if (tabBar == null || tabBar.getSelectedIndex() == index) {
+            return;
         }
-        tab.setBackground(background);
+        syncingTabBar = true;
+        try {
+            tabBar.setSelectedIndex(index);
+        } finally {
+            syncingTabBar = false;
+        }
     }
 
     private void refreshHome() {
@@ -493,7 +499,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         if (operational) {
             connectButton.setText("Disconnect");
-            connectButton.setBackgroundResource(R.drawable.bg_danger_button);
+            connectButton.setGlassTint(color(R.color.status_error), 0.85f);
             connectButton.setTextColor(Color.WHITE);
             heroProfileName.setText(snapshot.profileName);
             heroEndpoint.setText(snapshot.vpnIp.isEmpty() ? "Tunnel active" : "VPN IP " + snapshot.vpnIp);
@@ -501,7 +507,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             headerState.setText(snapshot.vpnIp.isEmpty() ? "VPN TUNNEL" : "VPN " + snapshot.vpnIp);
         } else if (connecting || reconnecting) {
             connectButton.setText("Cancel");
-            connectButton.setBackgroundResource(R.drawable.bg_secondary_button);
+            connectButton.setGlassTint(color(R.color.status_warning), 0.55f);
             connectButton.setTextColor(color(R.color.text_primary));
             heroProfileName.setText(snapshot.profileName.isEmpty() ? "UPN" : snapshot.profileName);
             if (reconnecting) {
@@ -514,7 +520,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             headerState.setText("VPN TUNNEL");
         } else {
             connectButton.setText("Connect");
-            connectButton.setBackgroundResource(R.drawable.bg_primary_button);
+            connectButton.setGlassTint(color(R.color.accent_cyan), 0.85f);
             connectButton.setTextColor(color(R.color.button_text_dark));
             headerState.setText("VPN TUNNEL");
             refreshHome();
@@ -528,7 +534,25 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             errorBanner.setVisibility(View.GONE);
         }
 
-        rowPing.setText(snapshot.rttMs >= 0 ? snapshot.rttMs + " ms" : "—");
+        // Ping row: in-flight state, last Ping-button result, last ping RTT, or
+        // the live connect-time probe RTT the service keeps updating.
+        rowPing.setText(PingResult.rowText(snapshot.pingPending, snapshot.pingMessage,
+                snapshot.pingRttMs, snapshot.rttMs));
+        int pingState = PingResult.stateOf(snapshot.pingPending, snapshot.pingMessage,
+                snapshot.pingRttMs, snapshot.rttMs);
+        int pingColor = color(R.color.text_primary);
+        if (pingState == PingResult.STATE_PENDING) {
+            pingColor = color(R.color.accent_cyan);
+        } else if (pingState == PingResult.STATE_OK) {
+            pingColor = color(R.color.status_success);
+        } else if (pingState == PingResult.STATE_ERROR) {
+            pingColor = color(R.color.status_error);
+        }
+        rowPing.setTextColor(pingColor);
+        if (pingButton != null) {
+            pingButton.setEnabled(!snapshot.pingPending);
+            pingButton.setAlpha(snapshot.pingPending ? 0.6f : 1f);
+        }
         rowPublicIp.setText(snapshot.publicIp == null || snapshot.publicIp.isEmpty() ? "—" : snapshot.publicIp);
         rowDownload.setText(formatRate(snapshot.rxSpeed));
         rowUpload.setText(formatRate(snapshot.txSpeed));
@@ -1021,75 +1045,31 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         }
     }
 
-    private void onDiagnosticsClicked() {
-        Profile profile = store.active();
-        if (profile == null) {
-            selectTab(1);
-            setConfigFeedback("No profile selected to test.", false);
+    /**
+     * "Ping": runs a real ping through the active tunnel on every press.
+     *
+     * <p>The old diagnostics button opened a plain TCP connection to the public
+     * server endpoint from outside the tunnel, so it reported "Unavailable"
+     * even while the tunnel was connected. Now the service asks the Go core to
+     * ping inside the established WebRTC session and publishes the outcome in
+     * {@link TunnelState}, which renders in the Ping row.
+     */
+    private void onPingClicked() {
+        if (TunnelState.get().pingPending) {
             return;
         }
-        diagnosticsButton.setEnabled(false);
-        diagnosticsButton.setText("Running diagnostics…");
-        new Thread(() -> {
-            final String result = probeEndpoint(profile.endpoint);
-            runOnUiThread(() -> {
-                diagnosticsButton.setEnabled(true);
-                diagnosticsButton.setText("Run Diagnostics");
-                rowPing.setText(result);
-            });
-        }, "upn-diagnostics").start();
-    }
-
-    private String probeEndpoint(String endpoint) {
-        if (endpoint == null) {
-            return "Invalid endpoint";
-        }
-        int idx = endpoint.lastIndexOf(':');
-        if (idx <= 0 || idx == endpoint.length() - 1) {
-            return "Invalid endpoint";
-        }
-        String host = endpoint.substring(0, idx).trim();
-        int port;
+        // Show "Pinging…" immediately; the service publishes the outcome.
+        TunnelState.update(s -> s.pingPending = true);
         try {
-            port = Integer.parseInt(endpoint.substring(idx + 1).trim());
-        } catch (NumberFormatException e) {
-            return "Invalid port";
-        }
-        if (host.startsWith("[") && host.endsWith("]")) {
-            host = host.substring(1, host.length() - 1);
-        }
-        Socket socket = new Socket();
-        try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                Network[] networks = cm.getAllNetworks();
-                for (Network network : networks) {
-                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-                    if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        continue;
-                    }
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                        try {
-                            network.bindSocket(socket);
-                            break;
-                        } catch (IOException ignored) {
-                        }
-                    }
-                }
-            }
-            long start = System.nanoTime();
-            socket.connect(new InetSocketAddress(host, port), 6000);
-            long ms = Math.max(1, (System.nanoTime() - start) / 1_000_000L);
-            return ms + " ms";
+            startService(new Intent(this, UpnVpnService.class).setAction(UpnVpnService.ACTION_PING));
         } catch (Exception e) {
-            return "Unreachable";
-        } finally {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-            }
+            TunnelState.update(s -> {
+                s.pingPending = false;
+                s.pingOk = false;
+                s.pingRttMs = -1;
+                s.pingMessage = PingResult.FAILED;
+                s.pingRevision++;
+            });
         }
     }
 
@@ -1144,14 +1124,25 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     }
 
     private View buildProfileCard(final Profile profile, boolean active) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundResource(R.drawable.bg_card);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        // A real LiquidGlass card (same material as the XML cards), refracting
+        // the fixed aurora backdrop.
+        LiquidGlassView glass = new LiquidGlassView(this);
+        glass.setBackdropSource(appBackdrop);
+        glass.setCornerRadius(dp(22));
+        glass.setGlassTint(color(R.color.glass_tint_card));
+        glass.setBevelWidth(dp(12));
+        glass.setRefractionHeight(dp(8));
+        glass.setDispersionStrength(0.05f);
+        glass.setPadding(dp(16), dp(16), dp(16), dp(16));
         LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cardParams.topMargin = dp(12);
-        card.setLayoutParams(cardParams);
+        glass.setLayoutParams(cardParams);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        glass.addView(card, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1194,7 +1185,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         actions.setLayoutParams(actionsParams);
 
         if (!active) {
-            Button select = makeButton("Select", R.drawable.bg_primary_button, R.color.button_text_dark, true);
+            LiquidGlassButton select = makeGlassButton("Select", R.color.button_text_dark, true, true);
             select.setOnClickListener(v -> {
                 store.select(profile.id);
                 renderProfiles();
@@ -1203,7 +1194,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             });
             actions.addView(select);
         }
-        Button delete = makeButton("Delete", R.drawable.bg_secondary_button, R.color.text_primary, false);
+        LiquidGlassButton delete = makeGlassButton("Delete", R.color.text_primary, false, false);
         delete.setEnabled(!active);
         if (active) {
             delete.setAlpha(0.4f);
@@ -1216,7 +1207,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         delete.setOnClickListener(v -> confirmDelete(profile));
         actions.addView(delete, deleteParams);
         card.addView(actions);
-        return card;
+        return glass;
     }
 
     private void confirmDelete(final Profile profile) {
@@ -1245,19 +1236,24 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         return view;
     }
 
-    private Button makeButton(String text, int backgroundRes, int textColorRes, boolean bold) {
-        Button button = new Button(this);
+    /** Programmatic Liquid Glass pill button (profile cards): same glass as the XML buttons. */
+    private LiquidGlassButton makeGlassButton(String text, int textColorRes, boolean bold, boolean primary) {
+        LiquidGlassButton button = new LiquidGlassButton(this);
+        button.setBackdropSource(appBackdrop);
+        button.setCornerRadius(dp(999));
+        button.setBevelWidth(dp(10));
+        button.setRefractionHeight(dp(6));
+        button.setDispersionStrength(0.05f);
+        if (primary) {
+            button.setGlassTint(color(R.color.accent_cyan), 0.85f);
+        } else {
+            button.setGlassTint(color(R.color.glass_tint_button));
+        }
         button.setText(text);
-        button.setTextSize(13);
-        button.setAllCaps(false);
-        button.setBackgroundResource(backgroundRes);
+        button.setTextSize(13f);
         button.setTextColor(color(textColorRes));
-        button.setStateListAnimator(null);
-        button.setMinHeight(0);
-        button.setMinWidth(0);
-        button.setPadding(dp(16), dp(8), dp(16), dp(8));
         if (bold) {
-            button.setTypeface(null, Typeface.BOLD);
+            button.getTextView().setTypeface(null, Typeface.BOLD);
         }
         return button;
     }

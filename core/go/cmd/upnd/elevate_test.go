@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestElevateArgsCarryInvokingUsersIPCPaths(t *testing.T) {
@@ -71,5 +72,66 @@ func TestInstallerStartsDaemonElevated(t *testing.T) {
 	}
 	if strings.Contains(line, "postinstall") {
 		t.Errorf("upnd should start on every install, not only postinstall: %s", line)
+	}
+}
+
+// The desktop app respawns upnd every few seconds while the core is not
+// reachable: a UAC request started recently must suppress further prompts.
+func TestElevationInFlight(t *testing.T) {
+	now := time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
+	if elevationInFlight(time.Time{}, now, elevatePromptCooldown) {
+		t.Error("no previous attempt must not count as in flight")
+	}
+	if !elevationInFlight(now.Add(-5*time.Second), now, elevatePromptCooldown) {
+		t.Error("an attempt 5s ago is still in flight")
+	}
+	if elevationInFlight(now.Add(-elevatePromptCooldown), now, elevatePromptCooldown) {
+		t.Error("an attempt exactly at the cooldown boundary is no longer in flight")
+	}
+	if elevationInFlight(now.Add(time.Minute), now, elevatePromptCooldown) {
+		t.Error("a timestamp in the future must not suppress prompts forever")
+	}
+	if elevationInFlight(now, now, 0) {
+		t.Error("a zero cooldown disables suppression")
+	}
+}
+
+// A TUN activation that failed only because upnd is not elevated is what
+// triggers the extra UAC request; any other fallback must not.
+func TestTunNeedsElevation(t *testing.T) {
+	yes := []string{
+		"tun_unavailable: administrator or root privileges required for TUN mode: run upnd as administrator (accept the UAC prompt)",
+		"TUN_UNAVAILABLE: Privileges required",
+	}
+	for _, reason := range yes {
+		if !tunNeedsElevation(reason) {
+			t.Errorf("tunNeedsElevation(%q) = false, want true", reason)
+		}
+	}
+	no := []string{
+		"",
+		"tun_unavailable: wintun driver not found: wintun.dll not found next to upnd.exe",
+		"tun_unavailable: TUN initialization failed: tun step address: netsh failed: exit status 1",
+		"system_proxy_unsupported: local proxy only at 127.0.0.1:1234",
+	}
+	for _, reason := range no {
+		if tunNeedsElevation(reason) {
+			t.Errorf("tunNeedsElevation(%q) = true, want false", reason)
+		}
+	}
+}
+
+func TestElevationHint(t *testing.T) {
+	if got := elevationHint(1223); !strings.Contains(got, "cancelled") {
+		t.Errorf("elevationHint(ERROR_CANCELLED) = %q", got)
+	}
+	if got := elevationHint(5); !strings.Contains(got, "denied") {
+		t.Errorf("elevationHint(ERROR_ACCESS_DENIED) = %q", got)
+	}
+	if got := elevationHint(2); !strings.Contains(got, "not be found") {
+		t.Errorf("elevationHint(ERROR_FILE_NOT_FOUND) = %q", got)
+	}
+	if got := elevationHint(9999); got != "" {
+		t.Errorf("elevationHint(unknown) = %q, want empty", got)
 	}
 }
