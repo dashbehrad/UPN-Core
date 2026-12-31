@@ -27,7 +27,11 @@ UPN-Core depends on third-party modules listed in core/go/go.mod and
 Cargo.toml (at the repository root). They keep their own licenses. In
 particular, the WebRTC stack is built on Pion (github.com/pion/webrtc/v4 and
 its dependencies, MIT), and the Android app uses Bouncy Castle
-(bcprov-jdk18on, MIT-style Bouncy Castle license).
+(bcprov-jdk18on, MIT-style Bouncy Castle license). The desktop app uses
+liquid-rust 0.2.6 (https://github.com/al1h3n/liquid-rust, MIT OR Apache-2.0)
+from crates.io for its liquid-glass rendering, and the Android app uses
+QWEA0/Liquid-Glass-Android (https://github.com/QWEA0/Liquid-Glass-Android,
+MIT) from JitPack.
 
 Vendored source
 ---------------
@@ -39,3 +43,12 @@ is used to shape the client's DTLS ClientHello. Local changes: import paths
 rewritten to this module, a local xorshift128+ generator replaces the GPL
 PRNG from Psiphon, and the Chrome/Firefox fingerprint family lists were added
 (fingerprints/families.go).
+
+vendor/iced_wgpu is a patched copy of the iced_wgpu crate from the iced
+repository (https://github.com/iced-rs/iced, master branch, revision
+1778a675d3183f40c2e7cc2ab3234fe03cdba734, MIT, Copyright 2019 Héctor Ramón,
+Iced contributors). Its license is kept at vendor/iced_wgpu/LICENSE. It is
+excluded from the Cargo workspace and wired in with a [patch] entry. Local
+changes: the manifest was rewritten, src/glass.rs was added (liquid-rust
+compositing of the glass surfaces), and src/window/compositor.rs routes
+present/screenshot through that glass state.
