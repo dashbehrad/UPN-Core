@@ -172,7 +172,7 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 	}
 
 	// The SCTP MSS clamp below must match the MTU written into upn://v2
-	// profiles, so both use the WebRTC data-plane range (1100-1280, default
+	// profiles, so both use the WebRTC data-plane range (1100-1500, default
 	// 1280, which makes the clamp MTU-40 = 1240).
 	mtu := webrtc.ClampProfileMTU(int(cfg.MTU))
 

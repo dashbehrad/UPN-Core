@@ -33,8 +33,11 @@ const (
 	// V2MinMTU and V2MaxMTU bound the tunnel MTU of a v2 profile (§6). 1280
 	// (the IPv6 minimum link MTU) is the default the server issues; 1100 stays
 	// the floor for servers and profiles configured before the default moved.
+	// V2MaxMTU is 1500 (standard Ethernet): a larger MTU carries more payload
+	// per WebRTC datagram on links that support it, while the 1280 default
+	// stays safe on every path.
 	V2MinMTU = 1100
-	V2MaxMTU = 1280
+	V2MaxMTU = 1500
 	// V2DefaultMTU is the tunnel MTU used when a caller does not supply one.
 	V2DefaultMTU = 1280
 )

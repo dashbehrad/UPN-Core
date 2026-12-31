@@ -324,7 +324,7 @@ func startServerListeners(cfgPath string) {
 		Interface: "upn-srv0",
 		Subnet:    subnet,
 		// The TUN MTU is the tunnel MTU of the issued upn://v2 profiles
-		// (clamped to 1100..1280, default 1280), so the kernel never hands
+		// (clamped to 1100..1500, default 1280), so the kernel never hands
 		// the data plane a packet larger than a client's TUN accepts and
 		// the forward-chain MSS clamp (MTU-40) matches the profile.
 		MTU:          webrtc.ClampProfileMTU(int(cfg.MTU)),

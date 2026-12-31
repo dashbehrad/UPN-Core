@@ -193,8 +193,13 @@ func TestBuildWindowsPlanBlocksLeaks(t *testing.T) {
 	}
 	cl := cleanup.String()
 
-	if !strings.Contains(all, `New-NetFirewallRule -DisplayName 'UPN-Block-IPv6' -Direction Outbound -Action Block -Protocol Any -RemoteAddress ::/0 -Profile Any`) {
+	// Windows Firewall rejects "::/0" for -RemoteAddress ("One or more of the
+	// address prefixes is invalid"); the rule must name global unicast space.
+	if !strings.Contains(all, `New-NetFirewallRule -DisplayName 'UPN-Block-IPv6' -Direction Outbound -Action Block -Protocol Any -RemoteAddress '2000::/3' -Profile Any`) {
 		t.Errorf("plan must block outbound IPv6 with a firewall rule (H9):\n%s", all)
+	}
+	if strings.Contains(all, "-RemoteAddress ::/0") || strings.Contains(all, "-RemoteAddress '::/0'") {
+		t.Errorf("IPv6 block rule must not use ::/0: Windows Firewall rejects it (H9):\n%s", all)
 	}
 	if !strings.Contains(cl, `Remove-NetFirewallRule -DisplayName 'UPN-Block-IPv6'`) {
 		t.Errorf("cleanup must remove the IPv6 block rule (H9):\n%s", cl)

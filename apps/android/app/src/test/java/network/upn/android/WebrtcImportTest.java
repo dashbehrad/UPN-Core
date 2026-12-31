@@ -47,12 +47,15 @@ public class WebrtcImportTest {
 
     @Test
     public void clampsMtuAndDefaultsMissingMtu() throws Exception {
-        assertEquals(1280, WebrtcImporter.fromSummary(summary(1380, FUTURE)).mtu);
         assertEquals(1280, WebrtcImporter.fromSummary(summary(0, FUTURE)).mtu);
         assertEquals(1100, WebrtcImporter.fromSummary(summary(576, FUTURE)).mtu);
         assertEquals(1100, WebrtcImporter.fromSummary(summary(1100, FUTURE)).mtu);
         assertEquals(1280, WebrtcImporter.fromSummary(summary(1280, FUTURE)).mtu);
-        assertEquals(1280, WebrtcImporter.fromSummary(summary(1281, FUTURE)).mtu);
+        assertEquals(1281, WebrtcImporter.fromSummary(summary(1281, FUTURE)).mtu);
+        assertEquals(1380, WebrtcImporter.fromSummary(summary(1380, FUTURE)).mtu);
+        assertEquals(1500, WebrtcImporter.fromSummary(summary(1500, FUTURE)).mtu);
+        assertEquals(1500, WebrtcImporter.fromSummary(summary(1501, FUTURE)).mtu);
+        assertEquals(1500, WebrtcImporter.fromSummary(summary(9000, FUTURE)).mtu);
     }
 
     @Test

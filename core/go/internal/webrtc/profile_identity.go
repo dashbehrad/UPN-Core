@@ -122,7 +122,7 @@ func FingerprintV2(fp string) string {
 const (
 	MinProfileMTU     = 1100
 	DefaultProfileMTU = 1280
-	MaxProfileMTU     = 1280
+	MaxProfileMTU     = 1500
 )
 
 // ClampProfileMTU maps a configured MTU to the WebRTC data-plane range. A zero

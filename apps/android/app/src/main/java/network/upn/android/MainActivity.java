@@ -290,6 +290,8 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         // only reports the chosen index through onTabSelected.
         tabBar.setBackdropSource(appBackdrop);
         tabBar.setTabTitles(Arrays.asList("Home", "Configurations", "Settings"));
+        centerTabLabels();
+        freezeScrollWhileTouchingTabs();
         tabBar.setSelectedTintColor(color(R.color.accent_cyan));
         tabBar.setOnTabSelected(index -> {
             if (!syncingTabBar) {
@@ -1237,6 +1239,68 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     }
 
     /** Programmatic Liquid Glass pill button (profile cards): same glass as the XML buttons. */
+    /**
+     * The tab bar library creates each label as a wrap-content TextView inside a
+     * centered cell, which left-aligns the text against the selected droplet.
+     * Stretch every label across its cell and center the text so all three
+     * titles sit in the middle of their tabs.
+     */
+    private void centerTabLabels() {
+        View tabsRow = tabBar.getChildAt(0);
+        if (!(tabsRow instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup row = (ViewGroup) tabsRow;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View tab = row.getChildAt(i);
+            if (!(tab instanceof ViewGroup)) {
+                continue;
+            }
+            ViewGroup cell = (ViewGroup) tab;
+            if (cell instanceof LinearLayout) {
+                ((LinearLayout) cell).setGravity(Gravity.CENTER);
+            }
+            for (int j = 0; j < cell.getChildCount(); j++) {
+                View child = cell.getChildAt(j);
+                if (child instanceof TextView) {
+                    TextView label = (TextView) child;
+                    ViewGroup.LayoutParams lp = label.getLayoutParams();
+                    if (lp instanceof LinearLayout.LayoutParams) {
+                        ((LinearLayout.LayoutParams) lp).width = ViewGroup.LayoutParams.MATCH_PARENT;
+                        label.setLayoutParams(lp);
+                    }
+                    label.setGravity(Gravity.CENTER);
+                    label.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+                }
+            }
+        }
+    }
+
+    /**
+     * Pressing and dragging the glass tabs must move the droplet, not scroll the
+     * page. The page is a ScrollView that would steal the vertical drag gesture
+     * on the first MOVE; telling it not to intercept while a finger is on the tab
+     * bar keeps the gesture with the tabs, and releasing re-enables scrolling.
+     */
+    private void freezeScrollWhileTouchingTabs() {
+        tabBar.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                if (v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (action == android.view.MotionEvent.ACTION_UP
+                    || action == android.view.MotionEvent.ACTION_CANCEL) {
+                if (v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                }
+            }
+            // Return false so the tab bar's own onTouchEvent still receives the
+            // event and handles tap + drag selection.
+            return false;
+        });
+    }
+
     private LiquidGlassButton makeGlassButton(String text, int textColorRes, boolean bold, boolean primary) {
         LiquidGlassButton button = new LiquidGlassButton(this);
         button.setBackdropSource(appBackdrop);

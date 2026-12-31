@@ -22,6 +22,8 @@ public class TunnelSettingsFormTest {
     public void mtuInsideTheRangeIsAccepted() {
         assertEquals(Integer.valueOf(1100), TunnelSettingsForm.parseMtu("1100"));
         assertEquals(Integer.valueOf(1280), TunnelSettingsForm.parseMtu("1280"));
+        assertEquals(Integer.valueOf(1380), TunnelSettingsForm.parseMtu("1380"));
+        assertEquals(Integer.valueOf(1500), TunnelSettingsForm.parseMtu("1500"));
         assertEquals(Integer.valueOf(1200), TunnelSettingsForm.parseMtu(" 1200 "));
         TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1100", true, "8443");
         assertTrue(r.isValid());
@@ -34,11 +36,10 @@ public class TunnelSettingsFormTest {
     @Test
     public void mtuOutsideTheRangeIsRejectedWithAClearMessage() {
         assertNull(TunnelSettingsForm.parseMtu("1099"));
-        assertNull(TunnelSettingsForm.parseMtu("1281"));
-        assertNull(TunnelSettingsForm.parseMtu("1400"));
-        assertNull(TunnelSettingsForm.parseMtu("1500"));
+        assertNull(TunnelSettingsForm.parseMtu("1501"));
+        assertNull(TunnelSettingsForm.parseMtu("2000"));
         assertNull(TunnelSettingsForm.parseMtu("0"));
-        TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1400", false, "8443");
+        TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1600", false, "8443");
         assertFalse(r.isValid());
         assertEquals(TunnelSettingsForm.ERROR_MTU, r.error);
         // Nothing from an invalid form is carried forward for saving.
@@ -90,7 +91,7 @@ public class TunnelSettingsFormTest {
 
     @Test
     public void mtuErrorTakesPrecedenceOverTheEndpointLockError() {
-        TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1400", false, "8443 2053");
+        TunnelSettingsForm.Result r = TunnelSettingsForm.validate("1600", false, "8443 2053");
         assertFalse(r.isValid());
         assertEquals(TunnelSettingsForm.ERROR_MTU, r.error);
     }
@@ -130,7 +131,7 @@ public class TunnelSettingsFormTest {
         assertEquals("auto", r.clientHello);
         assertEquals("", r.endpointLock);
         assertEquals(TunnelSettingsForm.ERROR_MTU,
-                TunnelSettingsForm.validate("1400", false, "", "safari").error);
+                TunnelSettingsForm.validate("1600", false, "", "safari").error);
         assertEquals(TunnelSettingsForm.ERROR_ENDPOINT_LOCK,
                 TunnelSettingsForm.validate("", false, "8443 2053", "safari").error);
     }

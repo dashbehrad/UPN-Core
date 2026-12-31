@@ -16,10 +16,12 @@
     <color name="status_warning">#F59E0B</color>
     <color name="status_error">#EF4444</color>
 
-    <!-- Liquid glass palette: tints carry their own alpha (the strength). -->
-    <color name="glass_tint_card">#14FFFFFF</color>
-    <color name="glass_tint_bar">#1AFFFFFF</color>
-    <color name="glass_tint_button">#26FFFFFF</color>
-    <color name="glass_rim">#33FFFFFF</color>
-    <color name="glass_input_fill">#33101828</color>
+    <!-- Liquid glass palette for the dark theme: tints carry their own alpha
+         (the strength) and are deep navy so the glass reads as dark smoked
+         glass over the aurora instead of a pale white sheet. -->
+    <color name="glass_tint_card">#80101828</color>
+    <color name="glass_tint_bar">#73101828</color>
+    <color name="glass_tint_button">#661A2434</color>
+    <color name="glass_rim">#26FFFFFF</color>
+    <color name="glass_input_fill">#8C101828</color>
 </resources>

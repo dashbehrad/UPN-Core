@@ -34,13 +34,13 @@ Root: HKCR; Subkey: "UPNConfigFile\shell\open\command"; ValueType: string; Value
 ; M21: upnd must run elevated: Windows TUN mode creates the Wintun adapter,
 ; which requires administrator rights. The installer is already elevated, so
 ; the core starts elevated here; when the desktop app starts it later (or
-; after a reboot) upnd relaunches itself through UAC. The desktop UI stays
-; non-elevated: upnd's named pipe carries a Medium integrity label and grants
-; the invoking user access, and the desktop prefers the authenticated
-; loopback listener.
+; after a reboot) upnd relaunches itself through UAC. The desktop app now also
+; requests administrator rights in its manifest (requireAdministrator), so
+; launching it always shows the UAC prompt and TUN mode works right away. The
+; post-install launch therefore runs elevated too (no runasoriginaluser).
 [Run]
 Filename: "{app}\upnd.exe"; Flags: nowait runhidden
-Filename: "{app}\upn-desktop.exe"; Description: "Launch UPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\upn-desktop.exe"; Description: "Launch UPN"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM upn-desktop.exe"; Flags: runhidden; RunOnceId: "KillDesktop"

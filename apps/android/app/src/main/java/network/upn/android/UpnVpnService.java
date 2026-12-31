@@ -1061,7 +1061,7 @@ public class UpnVpnService extends VpnService {
         TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
         boolean bypassLan = tunnelPrefs.isBypassLan();
         if (ipv4Only) {
-            // WebRTC (upn://v2): IPv4-only interface. MTU stays in 1100..1280
+            // WebRTC (upn://v2): IPv4-only interface. MTU stays in 1100..1500
             // (1280 default),
             // there is no IPv6 address, no IPv6 route and no allowFamily(AF_INET6),
             // so the kernel assigns no IPv6 address and apps use IPv4 through the

@@ -20,7 +20,7 @@ public final class Profile {
     public String dnsSecondaryV4 = "";
     public String dnsPrimaryV6 = "";
     public String dnsSecondaryV6 = "";
-    /** Tunnel MTU; v2 profiles carry their own (1100..1280, default 1280). */
+    /** Tunnel MTU; v2 profiles carry their own (1100..1500, default 1280). */
     public int mtu = 1280;
     public String fingerprint = "";
     public long createdAt = 0L;

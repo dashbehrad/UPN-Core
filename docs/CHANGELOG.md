@@ -1,4 +1,16 @@
 # UPN 1.0 — Change summary
+## Third v1.0 build — 2026-12-31: Windows TUN firewall fix, Android glass polish, desktop card alignment, MTU up to 1500
+### Windows TUN: IPv6 firewall rule
+- Fixed the TUN activation failure at the `ipv6-block` step: the block rule passed `-RemoteAddress ::/0` to `New-NetFirewallRule`, which Windows rejects ("One or more of the address prefixes is invalid"). The rule now blocks `2000::/3` (all IPv6 global unicast), which Windows Firewall accepts; IPv6 tunnel traffic is still dropped and the `UPN-Block-IPv6` rule is removed on disconnect as before.
+### Windows: administrator rights on launch
+- `upn-desktop.exe` now embeds a `requireAdministrator` manifest (via `winres` in `apps/desktop/build.rs`), so Windows shows the UAC prompt as soon as the app starts from the Start menu, desktop shortcut, `upn://` link or `.upn` file, instead of failing partway through connecting. The installer's post-install launch no longer uses `runasoriginaluser`, since the app itself is elevated.
+### Android liquid glass
+- Dark glass to match the dark theme: the glass tints (`glass_tint_card`, `glass_tint_bar`, `glass_tint_button`, `glass_input_fill`) are now deep navy instead of white, so cards, the tab bar and buttons read as smoked dark glass over the aurora.
+- Tab titles are centered in their cells (each label stretches across its tab and the text is center-aligned), and pressing/holding the tab bar freezes page scrolling while the finger is on it so dragging the glass droplet no longer fights the ScrollView; scrolling resumes on release.
+### Desktop
+- The two cards under Connect (selected profile and network info) now always have the same height: a small `EqualHeightRow` widget measures both and lays them out again at the taller one's height, so their glass bottoms line up.
+### MTU up to 1500
+- The tunnel MTU can now be set up to **1500** (standard Ethernet); the default stays **1280** (the IPv6 minimum link MTU). Updated across the Go core (`V2MaxMTU`, `MaxProfileMTU`), the mobile binding, the server wizard, the Android app (tunnel defaults form and profile import, 1100–1500) and the docs. The server's TCP MSS clamp becomes MTU − 40 (1240 at 1280, 1460 at 1500).
 
 
 ### Desktop liquid glass (iced master + liquid-rust)

@@ -102,7 +102,7 @@ final class WebrtcBridge {
      * @param ifaceName  name of that interface (e.g. "wlan0"); empty lets the OS choose
      * @param ifaceIndex index of that interface (0 = unknown)
      * @param ifaceMtu   MTU of that interface (0 = unknown)
-     * @param mtu        tunnel MTU override (0 = profile MTU, clamped to 1100..1280)
+     * @param mtu        tunnel MTU override (0 = profile MTU, clamped to 1100..1500)
      */
     void connect(String profileJson, String localIP, String ifaceName, int ifaceIndex, int ifaceMtu, int mtu)
             throws Exception {

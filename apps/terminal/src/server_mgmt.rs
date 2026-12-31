@@ -31,10 +31,11 @@ pub const DEFAULT_WEBRTC_PORT: u16 = 443;
 /// corporate allow-lists; 2053 is Cloudflare's alternate HTTPS port), both
 /// well above the privileged range so the daemon can bind them unprivileged.
 pub const DEFAULT_WEBRTC_ALT_PORTS: [u16; 2] = [8443, 2053];
-/// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1280.
+/// Server-side MTU for WebRTC profiles; the Go core clamps it to 1100..=1500.
 /// 1280 is the IPv6 minimum link MTU and the default: the server's forward-chain
 /// MSS clamp becomes MTU-40 = 1240, and the client TUN (same MTU) hands the
-/// data plane packets of at most 1280 bytes.
+/// data plane packets of at most 1280 bytes. A profile or server config may ask
+/// for up to 1500 (standard Ethernet, MSS clamp 1460).
 pub const DEFAULT_WEBRTC_MTU: u16 = 1280;
 /// System account that owns the server state and runs the systemd unit
 /// (`User=upn`, `Group=upn`).

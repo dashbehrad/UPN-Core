@@ -188,7 +188,7 @@ func TestDisableIPv6WritesSysctlAtMTU1280(t *testing.T) {
 // The forward-chain MSS clamp is MTU-40: 1240 at the 1280 default, 1060 at the
 // 1100 floor, and never below 536.
 func TestMSSClampForMTU(t *testing.T) {
-	for mtu, want := range map[int]int{1280: 1240, 1100: 1060, 1150: 1110, 576: 536, 500: 536} {
+	for mtu, want := range map[int]int{1280: 1240, 1500: 1460, 1100: 1060, 1150: 1110, 576: 536, 500: 536} {
 		if got := mssClampForMTU(mtu); got != want {
 			t.Fatalf("mssClampForMTU(%d) = %d, want %d", mtu, got, want)
 		}

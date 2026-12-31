@@ -1,4 +1,5 @@
 pub mod configs;
+pub mod equal_row;
 pub mod glass;
 pub mod home;
 pub mod nav;

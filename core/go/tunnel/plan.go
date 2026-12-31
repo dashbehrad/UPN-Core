@@ -188,7 +188,7 @@ func BuildWindowsPlan(cfg Config) (WindowsPlan, error) {
 			"name=" + name, "source=static", "address=" + addr, "mask=" + mask, "gateway=none", "store=active"},
 		Step: stepAddress,
 	})
-	// 2. Interface MTU (1100-1280 for the WebRTC tunnel, 1280 default).
+	// 2. Interface MTU (1100-1500 for the WebRTC tunnel, 1280 default).
 	p.Base = append(p.Base, Command{
 		Name: "netsh",
 		Args: []string{"interface", "ipv4", "set", "subinterface", name, fmt.Sprintf("mtu=%d", cfg.MTU), "store=active"},
@@ -291,13 +291,21 @@ const windowsIPv6BlockRule = "UPN-Block-IPv6"
 // tunnel resolvers (H10).
 const windowsNRPTComment = "UPN tunnel DNS"
 
-// windowsIPv6BlockCommand blocks all outbound IPv6 traffic. A previous rule
-// with the same name (a crashed daemon) is replaced first. Windows Firewall
-// does not filter loopback traffic, so local IPv6 still works.
+// windowsIPv6BlockPrefix is the remote address the IPv6 block rule matches:
+// all IPv6 global unicast space (the IPv6 internet). Windows Firewall
+// rejects "::/0" for -RemoteAddress with "One or more of the address
+// prefixes is invalid" (it covers unspecified/loopback space), so the rule
+// names the globally routable prefix instead. Link-local, loopback and
+// unique-local (fc00::/7) addresses are not routed to the internet and stay
+// usable on the LAN; Windows Firewall does not filter loopback traffic.
+const windowsIPv6BlockPrefix = "2000::/3"
+
+// windowsIPv6BlockCommand blocks all outbound IPv6 internet traffic. A
+// previous rule with the same name (a crashed daemon) is replaced first.
 func windowsIPv6BlockCommand() Command {
 	return Command{Name: "powershell", Args: []string{"-NoProfile", "-NonInteractive", "-Command",
 		"Remove-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -ErrorAction SilentlyContinue; " +
-			"New-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -Direction Outbound -Action Block -Protocol Any -RemoteAddress ::/0 -Profile Any -ErrorAction Stop | Out-Null"},
+			"New-NetFirewallRule -DisplayName '" + windowsIPv6BlockRule + "' -Direction Outbound -Action Block -Protocol Any -RemoteAddress '" + windowsIPv6BlockPrefix + "' -Profile Any -ErrorAction Stop | Out-Null"},
 		Step: stepIPv6Block}
 }
 

@@ -545,7 +545,7 @@ func TestMTUClampedToPlanRange(t *testing.T) {
 	l := startListener(t, "alice", testToken)
 	pj := profileJSON(t, profileURI(t, l, "alice", testToken, "pw"), "pw")
 	cfg := testConfig(nil, nil, nil)
-	cfg.MTU = 1400
+	cfg.MTU = 1600
 	s, err := Connect(pj, cfg)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -560,6 +560,12 @@ func TestMTUClampedToPlanRange(t *testing.T) {
 	}
 	if got := clampMTU(900); got != config.V2MinMTU {
 		t.Fatalf("clampMTU(900) = %d", got)
+	}
+	if got := clampMTU(1380); got != 1380 {
+		t.Fatalf("clampMTU(1380) = %d, want 1380 inside the 1100..1500 range", got)
+	}
+	if got := clampMTU(0); got != config.V2DefaultMTU {
+		t.Fatalf("clampMTU(0) = %d, want default %d", got, config.V2DefaultMTU)
 	}
 }
 

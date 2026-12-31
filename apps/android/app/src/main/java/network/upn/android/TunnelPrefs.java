@@ -28,8 +28,8 @@ public final class TunnelPrefs {
 
     /**
      * The user's MTU override, or 0 when none is set. Only values inside the
-     * WebRTC tunnel range (1100..1280) are accepted; older builds stored
-     * 1280..1500 overrides, which are ignored.
+     * WebRTC tunnel range (1100..1500) are accepted; values outside it are
+     * ignored and fall back to the server's MTU.
      */
     public int getMtu() {
         int mtu = prefs.getInt(KEY_MTU, 0);

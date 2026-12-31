@@ -9,6 +9,7 @@ use crate::theme::{
     align_for, badge_style, ltr_isolate, secondary_button_style, status_color, transparent,
     STATUS_ERROR, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::equal_row::EqualHeightRow;
 use crate::ui::glass::{id, Glass, GlassMaterial};
 
 /// Result of the last on-demand ping, as shown on Home.
@@ -256,7 +257,8 @@ pub fn view<'a, Message: Clone + 'a>(
                 .align_x(align)
                 .spacing(8),
             )
-            .width(Length::FillPortion(1))
+            .width(Length::Fill)
+            .height(Length::Fill)
             .padding(22)
             .style(transparent),
             id::PROFILE_CARD,
@@ -280,7 +282,8 @@ pub fn view<'a, Message: Clone + 'a>(
                 .align_x(align)
                 .spacing(8),
             )
-            .width(Length::FillPortion(1))
+            .width(Length::Fill)
+            .height(Length::Fill)
             .padding(22)
             .style(transparent),
             id::PROFILE_CARD,
@@ -370,7 +373,8 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let metrics_card = Glass::new(
         container(metrics_column)
-            .width(Length::FillPortion(1))
+            .width(Length::Fill)
+            .height(Length::Fill)
             .padding(22)
             .style(transparent),
         id::METRICS_CARD,
@@ -378,9 +382,8 @@ pub fn view<'a, Message: Clone + 'a>(
     .rounded(26.0)
     .z(0);
 
-    let details_row = row![profile_card, metrics_card]
-        .spacing(16)
-        .width(Length::Fill);
+    // EqualHeightRow stretches both cards to the same height so their glass bottoms line up.
+    let details_row = EqualHeightRow::new(profile_card, metrics_card).spacing(16.0);
 
     let mut content = column![hero].spacing(16).width(Length::Fill);
 
@@ -432,7 +435,7 @@ pub fn view<'a, Message: Clone + 'a>(
         );
     }
 
-    content = content.push(details_row._boxed());
+    content = content.push(details_row.into());
 
     content._boxed()
 }

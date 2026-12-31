@@ -6,13 +6,13 @@ package network.upn.android;
  * tested on a plain JVM.
  *
  * <p>Before this existed the three fields were saved silently on every
- * keystroke and an MTU outside 1100..1280 was dropped without a message. The
+ * keystroke and an MTU outside 1100..1500 was dropped without a message. The
  * form now validates first and reports one clear error at a time; nothing is
  * stored unless every field is valid.
  */
 final class TunnelSettingsForm {
     static final String ERROR_MTU =
-            "MTU must be a whole number between 1100 and 1280, or empty to use the server's value.";
+            "MTU must be a whole number between 1100 and 1500, or empty to use the server's value.";
     static final String ERROR_CLIENTHELLO =
             "ClientHello profile must be auto, chrome, firefox or off.";
     static final String ERROR_ENDPOINT_LOCK =
@@ -23,7 +23,7 @@ final class TunnelSettingsForm {
     static final class Result {
         /** User-facing error, or null when the form is valid. */
         final String error;
-        /** MTU override in 1100..1280, or 0 for "Auto (server)". */
+        /** MTU override in 1100..1500, or 0 for "Auto (server)". */
         final int mtu;
         final boolean bypassLan;
         /** Normalised endpoint lock: "" for automatic, otherwise port/host/host:port. */
@@ -131,7 +131,7 @@ final class TunnelSettingsForm {
         return null;
     }
 
-    /** Returns the MTU value, or null when the text is not a whole number in 1100..1280. */
+    /** Returns the MTU value, or null when the text is not a whole number in 1100..1500. */
     static Integer parseMtu(String text) {
         String s = trim(text);
         if (s.isEmpty() || s.length() > 4) {

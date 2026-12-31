@@ -264,7 +264,7 @@ func TestEnrollClientErrors(t *testing.T) {
 
 func TestEnrollClampsMTUAndFallsBackToGatewayDNS(t *testing.T) {
 	cfg := enrollTestConfig()
-	cfg["mtu"] = 1380
+	cfg["mtu"] = 1600
 	cfg["dns_resolvers"] = []string{}
 	cfg["webrtc_alt_ports"] = []uint16{}
 	cfgPath := writeEnrollFixture(t, cfg, "")

@@ -30,6 +30,7 @@
         android:importantForAccessibility="no" />
 
     <ScrollView
+        android:id="@+id/mainScroll"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@android:color/transparent"
@@ -851,7 +852,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
                             android:lineSpacingMultiplier="1.3"
-                            android:text="Set MTU to a value between 1100 and 1280, or leave it empty to use the server's value. Bypass LAN (off by default) routes only public IPv4 ranges through the VPN, like v2rayNG. Endpoint lock (a port such as 443, or address:port; empty or auto = learned) forces one server port instead of letting the app try the one that worked on this network first. ClientHello profile controls the DTLS handshake the VPN sends: Auto picks a random captured Chrome or Firefox hello on every connect, Chrome or Firefox keeps one browser family, and Off sends the plain WebRTC hello. Press Save to apply your changes; they take effect on the next connect."
+                            android:text="Set MTU to a value between 1100 and 1500, or leave it empty to use the server's value. Bypass LAN (off by default) routes only public IPv4 ranges through the VPN, like v2rayNG. Endpoint lock (a port such as 443, or address:port; empty or auto = learned) forces one server port instead of letting the app try the one that worked on this network first. ClientHello profile controls the DTLS handshake the VPN sends: Auto picks a random captured Chrome or Firefox hello on every connect, Chrome or Firefox keeps one browser family, and Off sends the plain WebRTC hello. Press Save to apply your changes; they take effect on the next connect."
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
 
