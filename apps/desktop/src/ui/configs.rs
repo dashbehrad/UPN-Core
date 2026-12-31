@@ -1,12 +1,14 @@
+use iced::advanced::Widget as _;
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length};
 use upn_shared::{Localizer, ProfileSummary};
 
 use crate::theme::{
-    align_for, badge_style, card_style, danger_button_style, input_style, ltr_isolate,
-    primary_button_style, secondary_button_style, ACCENT_CYAN, STATUS_ERROR, TEXT_MUTED,
+    align_for, badge_style, danger_button_style, input_style, ltr_isolate, primary_button_style,
+    row_style, secondary_button_style, transparent, ACCENT_CYAN, STATUS_ERROR, TEXT_MUTED,
     TEXT_PRIMARY,
 };
+use crate::ui::glass::{id, Glass};
 
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
@@ -28,29 +30,35 @@ pub fn view<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let align = align_for(loc.dir());
 
-    let import_box = container(
-        column![
-            text(loc.t("action.import")).size(16).color(TEXT_PRIMARY),
-            text_input(loc.t("configs.uri_placeholder"), uri_input)
-                .on_input(on_uri_change)
-                .style(input_style)
-                .padding(10),
-            text_input(loc.t("configs.password_prompt"), password_input)
-                .secure(true)
-                .on_input(on_password_change)
-                .style(input_style)
-                .padding(10),
-            button(text(loc.t("action.import")).size(14))
-                .padding([10, 20])
-                .style(primary_button_style)
-                .on_press(on_import),
-        ]
-        .align_x(align)
-        .spacing(10),
+    // Import card: a glass surface, so the inputs and the button sit on the glass.
+    let import_box = Glass::new(
+        container(
+            column![
+                text(loc.t("action.import")).size(17).color(TEXT_PRIMARY),
+                text_input(loc.t("configs.uri_placeholder"), uri_input)
+                    .on_input(on_uri_change)
+                    .style(input_style)
+                    .padding(10),
+                text_input(loc.t("configs.password_prompt"), password_input)
+                    .secure(true)
+                    .on_input(on_password_change)
+                    .style(input_style)
+                    .padding(10),
+                button(text(loc.t("action.import")).size(14))
+                    .padding([10, 20])
+                    .style(primary_button_style)
+                    .on_press(on_import),
+            ]
+            .align_x(align)
+            .spacing(10),
+        )
+        .padding(22)
+        .width(Length::Fill)
+        .style(transparent),
+        id::IMPORT_CARD,
     )
-    .padding(18)
-    .width(Length::Fill)
-    .style(card_style);
+    .rounded(26.0)
+    .z(0);
 
     let search_bar = text_input(loc.t("configs.search"), search_query)
         .on_input(on_search)
@@ -83,20 +91,23 @@ pub fn view<'a, Message: Clone + 'a>(
                         button(text(loc.t("action.confirm_delete")).size(13))
                             .padding([7, 14])
                             .style(danger_button_style)
-                            .on_press(on_confirm_delete(p.profile_id.clone())),
+                            .on_press(on_confirm_delete(p.profile_id.clone()))
+                            ._boxed(),
                     )
                     .push(
                         button(text(loc.t("action.cancel")).size(13))
                             .padding([7, 14])
                             .style(secondary_button_style)
-                            .on_press(on_cancel_delete.clone()),
+                            .on_press(on_cancel_delete.clone())
+                            ._boxed(),
                     );
             } else {
                 actions = actions.push(
                     button(text(loc.t("action.delete")).size(13))
                         .padding([7, 14])
                         .style(secondary_button_style)
-                        .on_press(on_request_delete(p.profile_id.clone())),
+                        .on_press(on_request_delete(p.profile_id.clone()))
+                        ._boxed(),
                 );
             }
         }
@@ -113,9 +124,9 @@ pub fn view<'a, Message: Clone + 'a>(
                         )
                         .padding([2, 8])
                         .style(badge_style(ACCENT_CYAN))
-                        .into()
+                        ._boxed()
                     } else {
-                        iced::Element::from(text("").size(11))
+                        text("").size(11)._boxed()
                     }
                 ]
                 .spacing(8),
@@ -132,23 +143,40 @@ pub fn view<'a, Message: Clone + 'a>(
         )
         .padding(14)
         .width(Length::Fill)
-        .style(card_style);
+        .style(row_style);
 
-        list_col = list_col.push(card);
+        list_col = list_col.push(card._boxed());
     }
 
-    let mut root = column![
-        text(loc.t("configs.title")).size(22).color(TEXT_PRIMARY),
-        import_box,
-        search_bar,
-        scrollable(list_col).height(Length::Fill),
-    ]
-    .align_x(align)
-    .spacing(12);
+    // Profiles panel: one fixed glass surface with the list scrolling inside it, so
+    // the glass never scrolls out of place.
+    let profiles_panel = Glass::new(
+        container(
+            column![
+                text(loc.t("configs.title")).size(17).color(TEXT_PRIMARY),
+                search_bar,
+                scrollable(list_col).height(Length::Fill),
+            ]
+            .align_x(align)
+            .spacing(10),
+        )
+        .padding(22)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(transparent),
+        id::PROFILES_PANEL,
+    )
+    .rounded(26.0)
+    .z(0);
+
+    let mut root = column![import_box, profiles_panel]
+        .spacing(14)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     if let Some(msg) = feedback {
-        root = root.push(text(msg).size(13).color(STATUS_ERROR));
+        root = root.push(text(msg).size(13).color(STATUS_ERROR)._boxed());
     }
 
-    root.into()
+    root._boxed()
 }

@@ -1,61 +1,38 @@
+//! Colors and widget styles for the liquid-glass desktop UI.
+//!
+//! The wallpaper, the glass surfaces and their refraction are rendered by the
+//! compositor (`liquid-rust` through the patched `iced_wgpu`); the iced widgets drawn
+//! on top stay transparent so the glass shows through. Only text, small translucent
+//! pills and input fields are painted by iced itself.
+
 use iced::widget::{button, container, text_input};
-use iced::{Alignment, Background, Border, Color, Shadow, Vector};
+use iced::{Alignment, Background, Border, Color};
 use upn_shared::{ConnectionState, TextDirection};
 
-pub const BG_PRIMARY: Color = Color::from_rgb(0.043, 0.059, 0.090); // #0B0F17
-pub const BG_CARD: Color = Color::from_rgb(0.071, 0.094, 0.141); // #121824
-pub const BG_ELEVATED: Color = Color::from_rgb(0.102, 0.133, 0.196); // #1A2232
-pub const BORDER_SUBTLE: Color = Color::from_rgb(0.145, 0.192, 0.267); // #253144
-pub const TEXT_PRIMARY: Color = Color::from_rgb(0.945, 0.961, 0.976); // #F1F5F9
-pub const TEXT_MUTED: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
-pub const ACCENT_CYAN: Color = Color::from_rgb(0.024, 0.714, 0.831); // #06B6D4
-pub const ACCENT_CYAN_HOVER: Color = Color::from_rgb(0.133, 0.827, 0.933); // #22D3EE
-pub const STATUS_CONNECTED: Color = Color::from_rgb(0.063, 0.725, 0.506); // #10B981
-pub const STATUS_WARNING: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
-pub const STATUS_ERROR: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
+pub const TEXT_PRIMARY: Color = Color::from_rgb(0.957, 0.969, 0.988); // #F4F7FC
+pub const TEXT_MUTED: Color = Color::from_rgba(0.788, 0.847, 0.925, 0.72); // #C9D8EC at 72 %
+pub const TEXT_DIM: Color = Color::from_rgba(0.788, 0.847, 0.925, 0.50);
+pub const ACCENT_CYAN: Color = Color::from_rgb(0.133, 0.827, 0.933); // #22D3EE
+pub const STATUS_CONNECTED: Color = Color::from_rgb(0.204, 0.827, 0.600); // #34D399
+pub const STATUS_WARNING: Color = Color::from_rgb(0.984, 0.749, 0.141); // #FBBF24
+pub const STATUS_ERROR: Color = Color::from_rgb(0.973, 0.443, 0.443); // #F87171
 
-pub fn card_style(_theme: &iced::Theme) -> container::Style {
+/// A fully transparent container: the glass behind it is the background.
+pub fn transparent(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_CARD)),
-        border: Border {
-            color: BORDER_SUBTLE,
-            width: 1.0,
-            radius: 14.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 18.0,
-        },
         text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
     }
 }
 
-pub fn hero_card_style(state: ConnectionState) -> impl Fn(&iced::Theme) -> container::Style {
-    let accent = status_color(state);
-    move |_theme: &iced::Theme| container::Style {
-        background: Some(Background::Color(BG_CARD)),
-        border: Border {
-            color: Color::from_rgba(accent.r, accent.g, accent.b, 0.45),
-            width: 1.5,
-            radius: 16.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(accent.r, accent.g, accent.b, 0.12),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
-        text_color: Some(TEXT_PRIMARY),
-    }
-}
-
+/// A translucent pill (status badges, small tags) painted on top of the glass.
 pub fn badge_style(color: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| container::Style {
         background: Some(Background::Color(Color::from_rgba(
-            color.r, color.g, color.b, 0.14,
+            color.r, color.g, color.b, 0.16,
         ))),
         border: Border {
-            color: Color::from_rgba(color.r, color.g, color.b, 0.4),
+            color: Color::from_rgba(color.r, color.g, color.b, 0.42),
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -64,125 +41,124 @@ pub fn badge_style(color: Color) -> impl Fn(&iced::Theme) -> container::Style {
     }
 }
 
-/// Card used for the TUN fallback notice on Home: the regular card with an
-/// amber rim so the fallback reason is hard to miss.
-pub fn warning_banner_style(_theme: &iced::Theme) -> container::Style {
+/// Row / section background used inside a glass panel (a touch lighter than the glass).
+pub fn row_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(BG_CARD)),
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))),
         border: Border {
-            color: Color::from_rgba(STATUS_WARNING.r, STATUS_WARNING.g, STATUS_WARNING.b, 0.55),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
             width: 1.0,
-            radius: 12.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(STATUS_WARNING.r, STATUS_WARNING.g, STATUS_WARNING.b, 0.10),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
+            radius: 14.0.into(),
         },
         text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
     }
 }
 
 pub fn primary_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => ACCENT_CYAN_HOVER,
-        button::Status::Disabled => BG_ELEVATED,
-        button::Status::Active => ACCENT_CYAN,
+        button::Status::Hovered | button::Status::Pressed => {
+            Color::from_rgba(0.36, 0.89, 0.96, 0.92)
+        }
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+        button::Status::Active => Color::from_rgba(0.133, 0.827, 0.933, 0.86),
     };
     let fg = match status {
         button::Status::Disabled => TEXT_MUTED,
-        _ => BG_PRIMARY,
+        _ => Color::from_rgb(0.03, 0.07, 0.12),
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: fg,
         border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 10.0.into(),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+            width: 1.0,
+            radius: 12.0.into(),
         },
-        shadow: Shadow::default(),
+        shadow: Default::default(),
+        snap: false,
     }
 }
 
 pub fn secondary_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.141, 0.184, 0.267),
-        _ => BG_ELEVATED,
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.20),
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+        button::Status::Active => Color::from_rgba(1.0, 1.0, 1.0, 0.12),
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: TEXT_PRIMARY,
         border: Border {
-            color: BORDER_SUBTLE,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.20),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
         },
-        shadow: Shadow::default(),
+        shadow: Default::default(),
+        snap: false,
     }
 }
 
 pub fn danger_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.973, 0.365, 0.365),
-        _ => STATUS_ERROR,
+        button::Status::Hovered | button::Status::Pressed => {
+            Color::from_rgba(0.99, 0.55, 0.55, 0.90)
+        }
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+        button::Status::Active => Color::from_rgba(0.94, 0.34, 0.34, 0.84),
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
+        text_color: Color::from_rgb(1.0, 0.98, 0.98),
         border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 10.0.into(),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            width: 1.0,
+            radius: 12.0.into(),
         },
-        shadow: Shadow::default(),
+        shadow: Default::default(),
+        snap: false,
     }
 }
 
+/// Text-only button used for the nav tabs; the glass pill behind the active tab is
+/// drawn by the compositor, so the button itself is always transparent.
 pub fn nav_button_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme: &iced::Theme, status: button::Status| {
-        let bg = if active {
-            Color::from_rgba(ACCENT_CYAN.r, ACCENT_CYAN.g, ACCENT_CYAN.b, 0.16)
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            BG_ELEVATED
-        } else {
-            Color::TRANSPARENT
-        };
-        let border_color = if active {
-            Color::from_rgba(ACCENT_CYAN.r, ACCENT_CYAN.g, ACCENT_CYAN.b, 0.45)
-        } else {
-            Color::TRANSPARENT
-        };
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if active { ACCENT_CYAN } else { TEXT_MUTED },
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 10.0.into(),
+            background: if hovered && !active {
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08)))
+            } else {
+                None
             },
-            shadow: Shadow::default(),
+            text_color: if active { TEXT_PRIMARY } else { TEXT_MUTED },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            shadow: Default::default(),
+            snap: false,
         }
     }
 }
 
 pub fn input_style(_theme: &iced::Theme, status: text_input::Status) -> text_input::Style {
     let border_color = match status {
-        text_input::Status::Focused => ACCENT_CYAN,
-        text_input::Status::Hovered => Color::from_rgb(0.24, 0.31, 0.42),
-        _ => BORDER_SUBTLE,
+        text_input::Status::Focused { .. } => Color::from_rgba(0.133, 0.827, 0.933, 0.85),
+        text_input::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.30),
+        _ => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
     };
     text_input::Style {
-        background: Background::Color(BG_PRIMARY),
+        background: Background::Color(Color::from_rgba(0.02, 0.03, 0.07, 0.42)),
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
         },
-        icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
+        placeholder: TEXT_DIM,
         value: TEXT_PRIMARY,
-        selection: Color::from_rgba(ACCENT_CYAN.r, ACCENT_CYAN.g, ACCENT_CYAN.b, 0.35),
+        selection: Color::from_rgba(0.133, 0.827, 0.933, 0.35),
     }
 }
 

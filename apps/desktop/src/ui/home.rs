@@ -1,3 +1,4 @@
+use iced::advanced::Widget as _;
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Alignment, Color, Element, Length};
 use upn_shared::{
@@ -5,10 +6,10 @@ use upn_shared::{
 };
 
 use crate::theme::{
-    align_for, badge_style, card_style, danger_button_style, hero_card_style, ltr_isolate,
-    primary_button_style, secondary_button_style, status_color, warning_banner_style, STATUS_ERROR,
-    STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
+    align_for, badge_style, ltr_isolate, secondary_button_style, status_color, transparent,
+    STATUS_ERROR, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::glass::{id, Glass, GlassMaterial};
 
 /// Result of the last on-demand ping, as shown on Home.
 #[derive(Debug, Clone)]
@@ -45,14 +46,59 @@ pub struct HomeCallbacks<Message> {
     pub on_ping: Message,
 }
 
+/// Tint of the Connect glass toggle for a given connection state: cyan when it can
+/// connect, amber while connecting, green when connected, muted while disconnecting.
+pub fn connect_material(state: ConnectionState, has_profile: bool) -> GlassMaterial {
+    match state {
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => {
+            GlassMaterial::tint(0x30D158, 0.84)
+        }
+        ConnectionState::Connecting
+        | ConnectionState::EndpointReachable
+        | ConnectionState::SessionEstablishing
+        | ConnectionState::Authenticated
+        | ConnectionState::Reconnecting => GlassMaterial::tint(0xFBBF24, 0.74),
+        ConnectionState::Disconnecting => GlassMaterial::tint(0x94A3B8, 0.45),
+        ConnectionState::Disconnected | ConnectionState::Error => {
+            if has_profile {
+                GlassMaterial::tint(0x22D3EE, 0.80)
+            } else {
+                GlassMaterial::tint(0x94A3B8, 0.40)
+            }
+        }
+    }
+}
+
+/// The Connect glass toggle is the only surface whose own background is a tinted glass;
+/// its iced button stays transparent so the glass provides the fill.
+fn connect_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Some(iced::Background::Color(
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+        )),
+        _ => None,
+    };
+    button::Style {
+        background,
+        text_color: Color::from_rgb(1.0, 1.0, 1.0),
+        border: iced::Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        shadow: Default::default(),
+        snap: false,
+    }
+}
+
 fn kv_row<'a, Message: 'a>(label: &'a str, value: String, color: Color) -> Element<'a, Message> {
     row![
         text(label).size(13).color(TEXT_MUTED),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         text(value).size(13).color(color),
     ]
     .align_y(Alignment::Center)
-    .into()
+    ._boxed()
 }
 
 /// Human-readable text for a failed ping: the daemon sends "not connected" or
@@ -95,37 +141,50 @@ pub fn view<'a, Message: Clone + 'a>(
         ConnectionState::Error => loc.t("status.error"),
     };
 
-    let primary_btn = match status.state {
-        ConnectionState::Connected | ConnectionState::DataPlaneOperational => {
-            button(text(loc.t("action.disconnect")).size(16))
-                .padding([13, 38])
-                .style(danger_button_style)
-                .on_press(callbacks.on_disconnect)
-        }
+    // The Connect toggle: one glass capsule whose tint springs with the state and
+    // whose glass swells while pressed (liquid-rust `interactive`), with a droplet that
+    // grows out of it on press and shrinks back into it on release.
+    let (connect_label, connect_msg) = match status.state {
+        ConnectionState::Connected | ConnectionState::DataPlaneOperational => (
+            loc.t("action.disconnect").to_string(),
+            Some(callbacks.on_disconnect),
+        ),
         ConnectionState::Connecting
         | ConnectionState::EndpointReachable
         | ConnectionState::SessionEstablishing
         | ConnectionState::Authenticated
-        | ConnectionState::Reconnecting => button(text(loc.t("action.cancel")).size(16))
-            .padding([13, 38])
-            .style(secondary_button_style)
-            .on_press(callbacks.on_cancel),
-        ConnectionState::Disconnecting => button(text(loc.t("status.disconnecting")).size(16))
-            .padding([13, 38])
-            .style(secondary_button_style),
+        | ConnectionState::Reconnecting => (
+            loc.t("action.cancel").to_string(),
+            Some(callbacks.on_cancel),
+        ),
+        ConnectionState::Disconnecting => (loc.t("status.disconnecting").to_string(), None),
         ConnectionState::Disconnected | ConnectionState::Error => {
-            let b = button(text(loc.t("action.connect")).size(16))
-                .padding([13, 38])
-                .style(primary_button_style);
             if home.active_profile.is_some() {
-                b.on_press(callbacks.on_connect)
+                (
+                    loc.t("action.connect").to_string(),
+                    Some(callbacks.on_connect),
+                )
             } else {
-                b
+                (loc.t("action.connect").to_string(), None)
             }
         }
     };
 
-    let status_pill = container(text(state_label).size(13).color(state_col))
+    let connect_button = button(text(connect_label).size(17))
+        .padding([17, 56])
+        .style(connect_button_style)
+        .on_press_maybe(connect_msg);
+
+    let connect_toggle = Glass::new(connect_button, id::CONNECT)
+        .capsule()
+        .interactive()
+        .material(connect_material(
+            status.state,
+            home.active_profile.is_some(),
+        ))
+        .z(3);
+
+    let status_pill = container(text(state_label).size(12).color(state_col))
         .padding([5, 14])
         .style(badge_style(state_col));
 
@@ -134,20 +193,25 @@ pub fn view<'a, Message: Clone + 'a>(
         .map(|p| p.profile_name.as_str())
         .unwrap_or_else(|| loc.t("home.no_profile"));
 
-    let hero = container(
-        column![
-            status_pill,
-            text(hero_subtitle).size(22).color(TEXT_PRIMARY),
-            Space::with_height(6),
-            primary_btn,
-        ]
-        .align_x(Alignment::Center)
-        .spacing(10),
+    let hero = Glass::new(
+        container(
+            column![
+                status_pill,
+                text(hero_subtitle).size(26).color(TEXT_PRIMARY),
+                Space::new().height(8),
+                connect_toggle,
+            ]
+            .align_x(Alignment::Center)
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding([30, 28])
+        .center_x(Length::Fill)
+        .style(transparent),
+        id::HERO,
     )
-    .width(Length::Fill)
-    .padding(28)
-    .center_x(Length::Fill)
-    .style(hero_card_style(status.state));
+    .rounded(30.0)
+    .z(0);
 
     let mode_label = match status.mode {
         ConnectionMode::SystemProxy => loc.t("settings.mode_proxy"),
@@ -160,57 +224,70 @@ pub fn view<'a, Message: Clone + 'a>(
             .first()
             .map(|s| ltr_isolate(s))
             .unwrap_or_else(|| loc.t("home.unavailable").to_string());
-        container(
-            column![
-                text(loc.t("home.selected_profile"))
-                    .size(14)
-                    .color(TEXT_MUTED),
-                text(&p.profile_name).size(18).color(TEXT_PRIMARY),
-                Space::with_height(4),
-                kv_row(loc.t("home.endpoint"), ep, TEXT_PRIMARY),
-                kv_row(
-                    loc.t("home.peer_id"),
-                    ltr_isolate(&p.peer_identity),
-                    TEXT_PRIMARY,
-                ),
-                kv_row(loc.t("home.mode"), mode_label.to_string(), TEXT_PRIMARY),
-                kv_row(
-                    loc.t("home.transport"),
-                    if status.active_transport.is_empty() {
-                        loc.t("home.unavailable").to_string()
-                    } else {
-                        ltr_isolate(&status.active_transport)
-                    },
-                    if status.active_transport.is_empty() {
-                        TEXT_MUTED
-                    } else {
-                        TEXT_PRIMARY
-                    },
-                ),
-            ]
-            .align_x(align)
-            .spacing(8),
+        Glass::new(
+            container(
+                column![
+                    text(loc.t("home.selected_profile"))
+                        .size(12)
+                        .color(TEXT_MUTED),
+                    text(&p.profile_name).size(19).color(TEXT_PRIMARY),
+                    Space::new().height(4),
+                    kv_row(loc.t("home.endpoint"), ep, TEXT_PRIMARY),
+                    kv_row(
+                        loc.t("home.peer_id"),
+                        ltr_isolate(&p.peer_identity),
+                        TEXT_PRIMARY,
+                    ),
+                    kv_row(loc.t("home.mode"), mode_label.to_string(), TEXT_PRIMARY),
+                    kv_row(
+                        loc.t("home.transport"),
+                        if status.active_transport.is_empty() {
+                            loc.t("home.unavailable").to_string()
+                        } else {
+                            ltr_isolate(&status.active_transport)
+                        },
+                        if status.active_transport.is_empty() {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                    ),
+                ]
+                .align_x(align)
+                .spacing(8),
+            )
+            .width(Length::FillPortion(1))
+            .padding(22)
+            .style(transparent),
+            id::PROFILE_CARD,
         )
+        .rounded(26.0)
+        .z(0)
     } else {
-        container(
-            column![
-                text(loc.t("home.selected_profile"))
-                    .size(14)
-                    .color(TEXT_MUTED),
-                text(loc.t("home.no_profile")).size(16).color(TEXT_PRIMARY),
-                Space::with_height(6),
-                button(text(loc.t("nav.configs")).size(14))
-                    .padding([9, 18])
-                    .style(secondary_button_style)
-                    .on_press(callbacks.on_open_configs),
-            ]
-            .align_x(align)
-            .spacing(8),
+        Glass::new(
+            container(
+                column![
+                    text(loc.t("home.selected_profile"))
+                        .size(12)
+                        .color(TEXT_MUTED),
+                    text(loc.t("home.no_profile")).size(17).color(TEXT_PRIMARY),
+                    Space::new().height(6),
+                    button(text(loc.t("nav.configs")).size(14))
+                        .padding([9, 18])
+                        .style(secondary_button_style)
+                        .on_press(callbacks.on_open_configs),
+                ]
+                .align_x(align)
+                .spacing(8),
+            )
+            .width(Length::FillPortion(1))
+            .padding(22)
+            .style(transparent),
+            id::PROFILE_CARD,
         )
-    }
-    .width(Length::FillPortion(1))
-    .padding(20)
-    .style(card_style);
+        .rounded(26.0)
+        .z(0)
+    };
 
     // Ping / RTT row: a real ping result wins over the polled metrics value.
     let (ping_value, ping_color) = if home.ping.pending {
@@ -255,13 +332,13 @@ pub fn view<'a, Message: Clone + 'a>(
         button(text(loc.t("home.pinging")).size(14))
             .padding([9, 18])
             .style(secondary_button_style)
-            .into()
+            ._boxed()
     } else {
         button(text(loc.t("action.ping")).size(14))
             .padding([9, 18])
             .style(secondary_button_style)
             .on_press(callbacks.on_ping)
-            .into()
+            ._boxed()
     };
 
     let dl_str = ltr_isolate(&format!("{} KB/s", metrics.download_bps / 1024));
@@ -269,14 +346,14 @@ pub fn view<'a, Message: Clone + 'a>(
     let dur_str = ltr_isolate(&format!("{} s", metrics.session_duration_secs));
 
     let mut metrics_column = column![
-        text(loc.t("home.metrics")).size(14).color(TEXT_MUTED),
-        Space::with_height(4),
+        text(loc.t("home.metrics")).size(12).color(TEXT_MUTED),
+        Space::new().height(4),
         kv_row(loc.t("home.ping"), ping_value, ping_color),
     ]
     .align_x(align)
     .spacing(8);
     if let Some((note, color)) = ping_note {
-        metrics_column = metrics_column.push(text(note).size(11).color(color));
+        metrics_column = metrics_column.push(text(note).size(11).color(color)._boxed());
     }
     metrics_column = metrics_column.push(
         column![
@@ -284,14 +361,22 @@ pub fn view<'a, Message: Clone + 'a>(
             kv_row(loc.t("home.upload"), ul_str, TEXT_PRIMARY),
             kv_row(loc.t("home.duration"), dur_str, TEXT_PRIMARY),
         ]
-        .spacing(8),
+        .spacing(8)
+        ._boxed(),
     );
-    metrics_column = metrics_column.push(Space::with_height(6)).push(ping_button);
+    metrics_column = metrics_column
+        .push(Space::new().height(6)._boxed())
+        .push(ping_button);
 
-    let metrics_card = container(metrics_column)
-        .width(Length::FillPortion(1))
-        .padding(20)
-        .style(card_style);
+    let metrics_card = Glass::new(
+        container(metrics_column)
+            .width(Length::FillPortion(1))
+            .padding(22)
+            .style(transparent),
+        id::METRICS_CARD,
+    )
+    .rounded(26.0)
+    .z(0);
 
     let details_row = row![profile_card, metrics_card]
         .spacing(16)
@@ -303,37 +388,51 @@ pub fn view<'a, Message: Clone + 'a>(
     // through the system proxy because the UPN adapter could not be created.
     if !status.fallback_reason.is_empty() {
         content = content.push(
-            container(
-                column![
-                    text(loc.t("home.tun_fallback_title"))
-                        .size(14)
-                        .color(STATUS_WARNING),
-                    text(loc.t("home.tun_fallback_note"))
-                        .size(12)
-                        .color(TEXT_MUTED),
-                    text(ltr_isolate(&status.fallback_reason))
-                        .size(12)
-                        .color(TEXT_PRIMARY),
-                ]
-                .align_x(align)
-                .spacing(4),
+            Glass::new(
+                container(
+                    column![
+                        text(loc.t("home.tun_fallback_title"))
+                            .size(14)
+                            .color(STATUS_WARNING),
+                        text(loc.t("home.tun_fallback_note"))
+                            .size(12)
+                            .color(TEXT_MUTED),
+                        text(ltr_isolate(&status.fallback_reason))
+                            .size(12)
+                            .color(TEXT_PRIMARY),
+                    ]
+                    .align_x(align)
+                    .spacing(4),
+                )
+                .padding([14, 18])
+                .width(Length::Fill)
+                .style(transparent),
+                id::BANNER,
             )
-            .padding([12, 16])
-            .width(Length::Fill)
-            .style(warning_banner_style),
+            .rounded(20.0)
+            .material(GlassMaterial::tint(0xFBBF24, 0.22))
+            .z(0)
+            ._boxed(),
         );
     }
 
     if !status.last_error.is_empty() {
         content = content.push(
-            container(text(&status.last_error).size(14).color(STATUS_ERROR))
-                .padding(14)
-                .width(Length::Fill)
-                .style(badge_style(STATUS_ERROR)),
+            Glass::new(
+                container(text(&status.last_error).size(14).color(STATUS_ERROR))
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(transparent),
+                id::ERROR_CARD,
+            )
+            .rounded(20.0)
+            .material(GlassMaterial::tint(0xF87171, 0.24))
+            .z(0)
+            ._boxed(),
         );
     }
 
-    content = content.push(details_row);
+    content = content.push(details_row._boxed());
 
-    content.into()
+    content._boxed()
 }

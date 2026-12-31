@@ -1,12 +1,14 @@
+use iced::advanced::Widget as _;
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 use serde::{Deserialize, Serialize};
 use upn_shared::{ConnectionMode, Localizer, StatsSnapshot, StatusSnapshot};
 
 use crate::theme::{
-    align_for, badge_style, card_style, input_style, primary_button_style, secondary_button_style,
-    STATUS_ERROR, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
+    align_for, badge_style, input_style, primary_button_style, row_style, secondary_button_style,
+    transparent, STATUS_ERROR, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY,
 };
+use crate::ui::glass::{id, Glass};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
@@ -51,11 +53,11 @@ pub struct SettingsCallbacks<'a, Message> {
 fn kv_row<'a, Message: 'a>(label: &'a str, value: String) -> Element<'a, Message> {
     row![
         text(label).size(13).color(TEXT_MUTED),
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         text(value).size(13).color(TEXT_PRIMARY),
     ]
     .align_y(Alignment::Center)
-    .into()
+    ._boxed()
 }
 
 fn rtt_str(ms: f64) -> String {
@@ -148,7 +150,7 @@ fn session_rows<'a, Message: 'a>(
             text(loc.t("settings.session_none"))
                 .size(12)
                 .color(TEXT_MUTED)
-                .into(),
+                ._boxed(),
         );
     }
     rows
@@ -199,7 +201,7 @@ pub fn view<'a, Message: Clone + 'a>(
     )
     .padding(16)
     .width(Length::Fill)
-    .style(card_style);
+    .style(row_style);
 
     let mut session_column = column![text(settings.loc.t("settings.session"))
         .size(16)
@@ -214,14 +216,20 @@ pub fn view<'a, Message: Clone + 'a>(
             .push(
                 text(settings.loc.t("settings.session_dtls"))
                     .size(13)
-                    .color(TEXT_MUTED),
+                    .color(TEXT_MUTED)
+                    ._boxed(),
             )
-            .push(text(settings.dtls_fingerprint).size(12).color(TEXT_PRIMARY));
+            .push(
+                text(settings.dtls_fingerprint)
+                    .size(12)
+                    .color(TEXT_PRIMARY)
+                    ._boxed(),
+            );
     }
     let session_card = container(session_column)
         .padding(16)
         .width(Length::Fill)
-        .style(card_style);
+        .style(row_style);
 
     let split_selected_section: Element<'a, Message> = if settings.split_mode == "selected" {
         column![
@@ -238,9 +246,9 @@ pub fn view<'a, Message: Clone + 'a>(
                 .on_press(callbacks.on_save_split),
         ]
         .spacing(8)
-        .into()
+        ._boxed()
     } else {
-        text("").size(1).into()
+        text("").size(1)._boxed()
     };
 
     let split_card = container(column![
@@ -263,7 +271,7 @@ pub fn view<'a, Message: Clone + 'a>(
             "smart" => "Smart tunneling bypasses .ir domains, Iranian IP ranges and known Iranian apps; everything else uses the UPN tunnel.",
             _ => "All applications use the UPN tunnel.",
         }).size(12).color(TEXT_MUTED),
-    ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(card_style);
+    ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(row_style);
 
     let clienthello_choice = |value: &'a str, key: &'a str| {
         button(text(settings.loc.t(key)).size(14))
@@ -296,35 +304,31 @@ pub fn view<'a, Message: Clone + 'a>(
     )
     .padding(16)
     .width(Length::Fill)
-    .style(card_style);
+    .style(row_style);
 
     let dns_card = container(column![
         text(settings.loc.t("settings.dns")).size(16).color(TEXT_PRIMARY),
         text("DNS settings apply to the Android VPN. Desktop apps use system DNS and the local proxy; DNS settings are not configurable here.")
             .size(13).color(TEXT_MUTED),
-    ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(card_style);
+    ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(row_style);
 
     let preferences = container(
         column![
-            checkbox(
-                settings.loc.t("settings.minimize_tray"),
-                settings.prefs.minimize_to_tray
-            )
-            .on_toggle(callbacks.on_toggle_tray),
-            checkbox(
-                settings.loc.t("settings.auto_reconnect"),
-                settings.prefs.auto_reconnect
-            )
-            .on_toggle(callbacks.on_toggle_reconnect),
+            checkbox(settings.prefs.minimize_to_tray)
+                .label(settings.loc.t("settings.minimize_tray"))
+                .on_toggle(callbacks.on_toggle_tray),
+            checkbox(settings.prefs.auto_reconnect)
+                .label(settings.loc.t("settings.auto_reconnect"))
+                .on_toggle(callbacks.on_toggle_reconnect),
         ]
         .align_x(align)
         .spacing(10),
     )
     .padding(16)
     .width(Length::Fill)
-    .style(card_style);
+    .style(row_style);
 
-    let mut root = column![
+    let mut sections = column![
         text(settings.loc.t("settings.title"))
             .size(22)
             .color(TEXT_PRIMARY),
@@ -338,12 +342,25 @@ pub fn view<'a, Message: Clone + 'a>(
     .align_x(align)
     .spacing(12);
     if let Some(msg) = settings.feedback {
-        root = root.push(
+        sections = sections.push(
             container(text(msg).size(13).color(STATUS_ERROR))
                 .padding(12)
                 .width(Length::Fill)
-                .style(badge_style(STATUS_ERROR)),
+                .style(badge_style(STATUS_ERROR))
+                ._boxed(),
         );
     }
-    scrollable(root).into()
+
+    // One fixed glass panel; the sections scroll inside it as translucent rows.
+    Glass::new(
+        container(scrollable(sections).height(Length::Fill))
+            .padding(22)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(transparent),
+        id::SETTINGS_PANEL,
+    )
+    .rounded(26.0)
+    .z(0)
+    ._boxed()
 }

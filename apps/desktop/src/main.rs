@@ -7,8 +7,10 @@ mod ui;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iced::advanced::Widget as _;
 use iced::widget::{column, container};
 use iced::{Element, Length, Task, Theme};
+use iced_wgpu::glass::{GlassSpec, Spring};
 use upn_shared::configuration::{is_v2_uri, validate_v2_uri};
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
@@ -185,11 +187,21 @@ pub fn main() -> iced::Result {
         .nth(1)
         .filter(|a| upn_shared::configuration::is_upn_uri(a));
 
-    iced::application("UPN", UpnDesktopApp::update, UpnDesktopApp::view)
-        .theme(|_| Theme::Dark)
-        .exit_on_close_request(false)
-        .subscription(UpnDesktopApp::subscription)
-        .run_with(move || UpnDesktopApp::new(initial_uri))
+    iced::application(
+        move || UpnDesktopApp::new(initial_uri.clone()),
+        UpnDesktopApp::update,
+        UpnDesktopApp::view,
+    )
+    .title("UPN")
+    .theme(Theme::Dark)
+    .window(iced::window::Settings {
+        size: iced::Size::new(1120.0, 800.0),
+        min_size: Some(iced::Size::new(920.0, 660.0)),
+        ..iced::window::Settings::default()
+    })
+    .exit_on_close_request(false)
+    .subscription(UpnDesktopApp::subscription)
+    .run()
 }
 
 struct UpnDesktopApp {
@@ -217,6 +229,11 @@ struct UpnDesktopApp {
     connected_since: Option<Instant>,
     stable_connected: bool,
     ping: PingDisplay,
+    /// Redraw ticks left at 60 fps, so the liquid-glass springs keep animating after an
+    /// interaction (in addition to `iced_wgpu::glass::is_animating()`).
+    anim_frames: u32,
+    /// Whether the Connect button's glass droplet is currently expanded.
+    droplet: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +241,14 @@ struct UpnDesktopApp {
 enum Message {
     Tick,
     TrayPoll,
+    /// 60 fps redraw tick while glass springs are settling.
+    AnimTick,
+    /// Window resized: the glass frames spring to the new layout.
+    Resized,
+    /// Left mouse button pressed anywhere in the window (fed to liquid-rust).
+    PointerPressed,
+    /// Left mouse button released.
+    PointerReleased,
     WindowCloseRequested(iced::window::Id),
     ProfilesUpdated(Result<Vec<ProfileSummary>, String>),
     Navigate(Page),
@@ -293,16 +318,28 @@ impl UpnDesktopApp {
             connected_since: None,
             stable_connected: false,
             ping: PingDisplay::default(),
+            anim_frames: 45,
+            droplet: false,
         };
         (app, Task::done(Message::Tick))
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        iced::Subscription::batch([
+        let mut subscriptions = vec![
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
             iced::time::every(Duration::from_millis(250)).map(|_| Message::TrayPoll),
             iced::window::close_requests().map(Message::WindowCloseRequested),
-        ])
+            iced::window::resize_events().map(|_| Message::Resized),
+            iced::event::listen_with(pointer_event),
+        ];
+
+        // Animate the liquid glass at 60 fps while any spring is still settling.
+        if self.anim_frames > 0 || iced_wgpu::glass::is_animating() {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick));
+        }
+
+        iced::Subscription::batch(subscriptions)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -311,9 +348,9 @@ impl UpnDesktopApp {
                 if let Ok(cmd) = self.tray_rx.try_recv() {
                     match cmd {
                         tray::TrayCommand::Show => {
-                            return iced::window::get_latest().and_then(|id| {
+                            return iced::window::latest().and_then(|id| {
                                 Task::batch([
-                                    iced::window::change_mode(id, iced::window::Mode::Windowed),
+                                    iced::window::set_mode(id, iced::window::Mode::Windowed),
                                     iced::window::gain_focus(id),
                                 ])
                             });
@@ -326,9 +363,32 @@ impl UpnDesktopApp {
             }
             Message::WindowCloseRequested(id) => {
                 if self.prefs.minimize_to_tray {
-                    return iced::window::change_mode(id, iced::window::Mode::Hidden);
+                    return iced::window::set_mode(id, iced::window::Mode::Hidden);
                 }
                 return iced::window::close(id);
+            }
+            Message::AnimTick => {
+                if self.anim_frames > 0 {
+                    self.anim_frames -= 1;
+                }
+            }
+            Message::Resized => {
+                self.anim_frames = self.anim_frames.max(45);
+            }
+            Message::PointerPressed => {
+                self.anim_frames = self.anim_frames.max(45);
+                self.start_droplet();
+            }
+            Message::PointerReleased => {
+                self.anim_frames = self.anim_frames.max(45);
+                if self.droplet {
+                    self.droplet = false;
+                    iced_wgpu::glass::shrink_into(
+                        ui::glass::id::CONNECT_DROPLET,
+                        ui::glass::id::CONNECT,
+                        Spring::RECEDE,
+                    );
+                }
             }
             Message::ProfilesUpdated(res) => match res {
                 Ok(list) => {
@@ -462,7 +522,10 @@ impl UpnDesktopApp {
                     );
                 }
             }
-            Message::Navigate(p) => self.page = p,
+            Message::Navigate(p) => {
+                self.page = p;
+                self.anim_frames = self.anim_frames.max(45);
+            }
             Message::Connect => {
                 self.retry_requested = true;
                 self.retry_pending = false;
@@ -804,17 +867,121 @@ impl UpnDesktopApp {
             ),
         };
 
+        // The Connect droplet lives in the compositor, not in the widget tree: while it is
+        // expanded, record it each frame over the Connect button's bounds.
+        if self.droplet {
+            if let Some(bounds) = ui::glass::bounds(ui::glass::id::CONNECT) {
+                // `hold` keeps the compositor from re-targeting the droplet's own morph
+                // spring with the layout frame.
+                iced_wgpu::glass::record(droplet_spec(bounds, self.connect_material()).hold());
+            }
+        }
+
+        // The root is transparent: the compositor draws the wallpaper and the glass
+        // surfaces behind the iced widgets.
         container(column![
             nav,
-            container(body).padding(20).height(Length::Fill)
+            container(body)
+                .padding(20)
+                .height(Length::Fill)
+                .style(theme::transparent),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(theme::BG_PRIMARY)),
-            text_color: Some(theme::TEXT_PRIMARY),
-            ..Default::default()
-        })
-        .into()
+        .style(theme::transparent)
+        ._boxed()
+    }
+
+    fn connect_material(&self) -> ui::glass::GlassMaterial {
+        let has_profile = self.profiles.iter().any(|p| p.active);
+        ui::home::connect_material(self.status.state, has_profile)
+    }
+
+    /// Expands the glass droplet out of the Connect toggle when it is pressed.
+    fn start_droplet(&mut self) {
+        if self.page != Page::Home || self.droplet {
+            return;
+        }
+
+        let Some(bounds) = ui::glass::bounds(ui::glass::id::CONNECT) else {
+            return;
+        };
+
+        let (x, y) = ui::glass::pointer();
+        if x < bounds.x
+            || x > bounds.x + bounds.width
+            || y < bounds.y
+            || y > bounds.y + bounds.height
+        {
+            return;
+        }
+
+        if !self.connect_actionable() {
+            return;
+        }
+
+        self.droplet = true;
+        iced_wgpu::glass::morph_from(
+            ui::glass::id::CONNECT,
+            droplet_spec(bounds, self.connect_material()),
+            Spring::EMERGE,
+        );
+    }
+
+    fn connect_actionable(&self) -> bool {
+        use upn_shared::ConnectionState;
+        match self.status.state {
+            ConnectionState::Connected | ConnectionState::DataPlaneOperational => true,
+            ConnectionState::Connecting
+            | ConnectionState::EndpointReachable
+            | ConnectionState::SessionEstablishing
+            | ConnectionState::Authenticated
+            | ConnectionState::Reconnecting => true,
+            ConnectionState::Disconnected | ConnectionState::Error => {
+                self.profiles.iter().any(|p| p.active)
+            }
+            ConnectionState::Disconnecting => false,
+        }
+    }
+}
+
+/// The droplet glass of the pressed Connect toggle: the button's capsule, swollen by a
+/// ring of glass on both axes and stacked above the button.
+fn droplet_spec(bounds: iced::Rectangle, material: ui::glass::GlassMaterial) -> GlassSpec {
+    GlassSpec::new(
+        ui::glass::id::CONNECT_DROPLET,
+        bounds.x - 10.0,
+        bounds.y - 10.0,
+        bounds.width + 20.0,
+        bounds.height + 20.0,
+    )
+    .capsule()
+    .material(material)
+    .z(4)
+}
+
+/// Feeds pointer events to the liquid-glass scene and turns button presses into messages
+/// so the app can grow / shrink the Connect droplet.
+fn pointer_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            iced_wgpu::glass::pointer_move(position.x, position.y);
+            ui::glass::set_pointer(position.x, position.y);
+            None
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+            let (x, y) = ui::glass::pointer();
+            iced_wgpu::glass::pointer_down(x, y);
+            Some(Message::PointerPressed)
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            iced_wgpu::glass::pointer_up();
+            Some(Message::PointerReleased)
+        }
+        _ => None,
     }
 }

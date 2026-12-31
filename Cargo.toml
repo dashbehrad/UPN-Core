@@ -5,6 +5,7 @@ members = [
     "apps/terminal",
     "apps/desktop",
 ]
+exclude = ["vendor/iced_wgpu"]
 
 [workspace.package]
 version = "1.0.0"
@@ -15,7 +16,19 @@ authors = ["UPN Network"]
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
-iced = { version = "0.13", features = ["tokio", "advanced"] }
+# iced master (0.15.0-dev, wgpu 30, edition 2024). Pinned to a rev because master moves.
+# web-colors is intentionally NOT enabled: without it iced picks an sRGB surface format
+# and packs linear colors, which is what liquid-rust needs for its target.
+iced = { git = "https://github.com/iced-rs/iced", rev = "1778a675d3183f40c2e7cc2ab3234fe03cdba734", default-features = false, features = [
+    "wgpu",
+    "tokio",
+    "advanced",
+    "crisp",
+    "x11",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-decorations",
+] }
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"
@@ -25,3 +38,10 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["full"] }
 uuid = { version = "1.11", features = ["v4"] }
+
+# The desktop app's liquid glass compositing lives in a patched iced_wgpu
+# (vendor/iced_wgpu): it renders the iced UI into an sRGB target and lets
+# liquid-rust draw the glass over a wallpaper before the iced widgets are
+# drawn on top.
+[patch."https://github.com/iced-rs/iced"]
+iced_wgpu = { path = "vendor/iced_wgpu" }
