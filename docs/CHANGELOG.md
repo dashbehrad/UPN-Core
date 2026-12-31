@@ -1,4 +1,27 @@
 # UPN 1.0 — Change summary
+
+## Second v1.0 build — 2026-12-31: Windows TUN fix, real Ping, Android liquid glass
+### Windows TUN (Wintun)
+- Fixed the root cause of the UPN adapter never appearing: `upnd` was started without administrator rights and held the single-instance mutex, so the elevated instance spawned by UAC exited immediately and TUN activation always failed with a privileges error. An elevated `upnd` now signals the unelevated instance (`Local\UPNCoreDaemonYield`) and takes over the IPC.
+- UAC prompts are throttled (at most once every 30 seconds while the desktop keeps respawning the daemon), and selecting TUN mode again re-asks for elevation (up to two attempts) without restarting UPN.
+- Every TUN activation step is logged to `%LOCALAPPDATA%\UPN\upnd.log` with the resolved command line, duration, tool output and a plain-language hint on failure (missing elevation, missing PowerShell modules, missing `wintun.dll`, adapter not ready, Win32 error codes). The failing step is named in one line: `tun step <name>: <tool> failed: <err>: <output> (hint: …)`.
+- Tools are resolved to absolute paths under `%SystemRoot%` (`netsh.exe`, `route.exe`, `powershell.exe`), transient failures are retried (4 attempts with backoff), and activation waits until `netsh interface show interface` lists `UPN` and reads back its address, DNS and MTU.
+- The missing `wintun.dll` error now lists the exact searched paths; the loaded DLL path and driver version are logged on success.
+
+### Ping (Go core, desktop, Android)
+- New real `ping` operation in the Go core: three ping/pong probes on the tunnel control channel, best RTT in milliseconds; exposed over IPC (`ping`) and as `Session.Ping(timeoutMs)` in the mobile binding.
+- Desktop: **Run Diagnostics** is now **Ping**. Each press performs a real ping through the daemon and shows the round-trip time (e.g. `42 ms`) or the reason it failed (`Not connected`, `Ping timed out`, …) in the Network Information row.
+- Desktop: when TUN falls back to System Proxy, Home shows an amber banner with the exact `tun_unavailable: …` reason.
+- Android: **Run Diagnostics** is now **Ping** and runs an in-tunnel ping through `UpnVpnService` (`ACTION_PING` → `WebrtcBridge.ping(4000)`); the Network Information row shows `Pinging…`, the RTT or the failure reason. The old TCP probe to the public endpoint (which always reported Unavailable while connected) was removed.
+
+### Android liquid glass UI
+- Added the [Liquid-Glass-Android](https://github.com/QWEA0/Liquid-Glass-Android) library (`com.github.QWEA0:liquidglass:v2.0.11`, MIT, JitPack; `android.useAndroidX=true`).
+- Connect is now a liquid-glass toggle (`LiquidGlassButton`), cards, inputs and banners are `LiquidGlassView` panels over an aurora backdrop, and the tab bar is the library's iOS 26-style `LiquidGlassTabBar`: press and drag the glass droplet across the tabs, release to spring to the nearest tab.
+- Added `PingResult` helper with unit tests (65 JVM unit tests total).
+
+### Docs
+- README: Windows TUN diagnostics (adapter is an Ethernet-type Wintun adapter, visible in `ncpa.cpl` / `Get-NetAdapter -Name UPN`), Ping behaviour, Android glass UI and acknowledgements.
+
 **DTLS ClientHello mimicry always on, with selectable profiles, and UDP port 443 by default.** The client's first DTLS flight is now a captured browser DTLS 1.2 ClientHello in every build. The mimicry code from Psiphon-Labs/covert-dtls (MIT) is vendored into `core/go/internal/dtlsmimic` (the GPL Psiphon PRNG is replaced by a local xorshift128+ generator and the Chrome/Firefox family lists are added), so the old `-tags covertdtls` / `go.covert.mod` build variant and the optional tag are gone. A new **ClientHello profile** setting (`core/go/internal/clienthello`) picks the browser family: `auto` (default; a random captured Chrome or Firefox hello per session), `chrome`, `firefox`, or `off` (pion's plain hello). Only the client's first flight changes; the certificate, key exchange, fingerprint pinning and AUTH stay pion's and the server is unchanged. The profile is in Android's Tunnel Defaults card (radio buttons, saved with the Save button and stored in `TunnelPrefs` as `clienthello_profile`), in the desktop Settings page (Auto / Chrome / Firefox / Off), and on the CLI with `upn clienthello [profile]`. It is stored in `endpoint-memory.json` next to the endpoint lock and exposed over IPC as `get_clienthello` / `set_clienthello`; `UPN_DTLS_CLIENTHELLO` sets the default for a process with no stored value and the legacy `UPN_WEBRTC_DTLS_MIMICRY=0` forces it off. The default WebRTC UDP port is now **443** (`webrtc_port`, the server wizard, `server.json`, the systemd unit comment and the client's endpoint hints); `8443` and `2053` remain as alternates. The tunnel MTU is unchanged (default 1280, range 1100–1280). iOS/Safari hello is not in the capture set, so the profiles are Chrome and Firefox only.
 
 
