@@ -50,5 +50,7 @@ repository (https://github.com/iced-rs/iced, master branch, revision
 Iced contributors). Its license is kept at vendor/iced_wgpu/LICENSE. It is
 excluded from the Cargo workspace and wired in with a [patch] entry. Local
 changes: the manifest was rewritten, src/glass.rs was added (liquid-rust
-compositing of the glass surfaces), and src/window/compositor.rs routes
-present/screenshot through that glass state.
+compositing of the glass surfaces plus a small desktop.log writer), and
+src/window/compositor.rs routes present/screenshot through that glass state
+and retries once with OpenGL (in the same event loop) when the default
+backend cannot create an adapter or surface.
