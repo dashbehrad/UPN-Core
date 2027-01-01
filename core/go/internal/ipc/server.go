@@ -23,6 +23,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/controller"
+	"github.com/upn-network/upn/core/go/internal/desync"
 	"github.com/upn-network/upn/core/go/internal/dns"
 )
 
@@ -412,6 +413,17 @@ func (s *Server) dispatch(req Request) Response {
 			"clienthello": s.ctrl.ClientHello(),
 			"profiles":    clienthello.Profiles(),
 		})
+	case "get_desync":
+		return okResp(s.ctrl.DesyncConfig())
+	case "set_desync":
+		var cfg desync.Config
+		if err := json.Unmarshal(req.Payload, &cfg); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		if err := s.ctrl.SetDesyncConfig(cfg); err != nil {
+			return errResp("InvalidRequest", "error.invalid_request", err.Error())
+		}
+		return okResp(s.ctrl.DesyncConfig())
 	case "connect":
 		var p struct {
 			ProfileID string `json:"profile_id"`

@@ -342,8 +342,10 @@ func TestSendFake(t *testing.T) {
 		t.Errorf("write events = %v, want %v", got, want)
 	}
 	// The order is: fake TTL, fake send, restore, then the remaining segments.
-	if len(ops.events) < 3 || ops.events[0] != "setttl:8" || ops.events[1] != fmt.Sprintf("fake:%d:ttl=8", len(first)) || ops.events[2] != "restore" {
-		t.Errorf("events start with %v, want setttl:8, fake, restore", ops.events[:min(3, len(ops.events))])
+	wantSetTTL := fmt.Sprintf("setttl:%d", cfg.TTL)
+	wantFake := fmt.Sprintf("fake:%d:ttl=%d", len(first), cfg.TTL)
+	if len(ops.events) < 3 || ops.events[0] != wantSetTTL || ops.events[1] != wantFake || ops.events[2] != "restore" {
+		t.Errorf("events start with %v, want %s, %s, restore", ops.events[:min(3, len(ops.events))], wantSetTTL, wantFake)
 	}
 }
 

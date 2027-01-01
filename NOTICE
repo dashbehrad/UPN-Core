@@ -55,6 +55,9 @@ liquid-rust 0.2.6 (https://github.com/al1h3n/liquid-rust, MIT OR Apache-2.0)
 from crates.io for its liquid-glass rendering, and the Android app uses
 QWEA0/Liquid-Glass-Android (https://github.com/QWEA0/Liquid-Glass-Android,
 MIT) from JitPack.
+The Go module also depends on gVisor's netstack, gvisor.dev/gvisor
+(https://github.com/google/gvisor, Apache-2.0), used by
+core/go/internal/desynctun for the user-space TCP/IP stack of Desync mode.
 
 Vendored source
 ---------------

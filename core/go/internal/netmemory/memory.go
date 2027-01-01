@@ -30,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/upn-network/upn/core/go/internal/desync"
 )
 
 // Environment variables that configure the memory.
@@ -90,6 +92,12 @@ type networkState struct {
 	Candidates map[string]*Candidate `json:"candidates,omitempty"`
 }
 
+// DesyncSettings is the Desync configuration persisted next to the endpoint
+// lock (mode, split mode, fake SNI, TTL) so the daemon keeps it across
+// restarts. It is desync.Config: the JSON field names are the ones the IPC
+// get_desync/set_desync operations use.
+type DesyncSettings = desync.Config
+
 // memoryFile is the on-disk layout. The top-level Candidates/LastWinner
 // fields only exist so an older single-network file still loads (they are
 // merged into the default network and never written again).
@@ -100,10 +108,15 @@ type memoryFile struct {
 	// ClientHello is the user's DTLS ClientHello mimicry profile ("auto",
 	// "chrome", "firefox", "off"), stored next to the endpoint lock so the
 	// daemon keeps it across restarts. Empty means "auto".
-	ClientHello string                   `json:"clienthello,omitempty"`
-	LastWinner  string                   `json:"last_winner,omitempty"`
-	Candidates  map[string]*Candidate    `json:"candidates,omitempty"`
-	Networks    map[string]*networkState `json:"networks,omitempty"`
+	ClientHello string `json:"clienthello,omitempty"`
+	// Mode is the connection mode the user last chose ("system_proxy", "tun"
+	// or "desync"). Empty means the platform default.
+	Mode string `json:"mode,omitempty"`
+	// Desync is the Desync configuration. Nil means the defaults.
+	Desync     *DesyncSettings          `json:"desync,omitempty"`
+	LastWinner string                   `json:"last_winner,omitempty"`
+	Candidates map[string]*Candidate    `json:"candidates,omitempty"`
+	Networks   map[string]*networkState `json:"networks,omitempty"`
 }
 
 // CandidateSummary is one endpoint in Summary.Candidates (the get_stats /
@@ -136,6 +149,8 @@ type Memory struct {
 	path        string
 	lock        string
 	clientHello string
+	mode        string
+	desyncCfg   *DesyncSettings
 	networks    map[string]*networkState
 	now         func() time.Time
 }
@@ -182,6 +197,11 @@ func Open(path string) *Memory {
 		m.lock = f.Lock
 	}
 	m.clientHello = f.ClientHello
+	m.mode = strings.TrimSpace(f.Mode)
+	if f.Desync != nil {
+		cfg := *f.Desync
+		m.desyncCfg = &cfg
+	}
 	if len(f.Candidates) > 0 {
 		def := m.networkLocked(DefaultNetworkKey)
 		for k, c := range f.Candidates {
@@ -603,6 +623,62 @@ func (m *Memory) SetClientHello(profile string) error {
 	return nil
 }
 
+// Mode returns the persisted connection mode ("" when none is stored, which
+// means the platform default).
+func (m *Memory) Mode() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mode
+}
+
+// SetMode stores the connection mode the user chose. Validation is the
+// caller's job: the controller only passes modes it accepts.
+func (m *Memory) SetMode(mode string) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mode = strings.TrimSpace(mode)
+	m.saveLocked()
+	return nil
+}
+
+// Desync returns the persisted Desync configuration, or nil when none is
+// stored (the defaults apply).
+func (m *Memory) Desync() *DesyncSettings {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.desyncCfg == nil {
+		return nil
+	}
+	cfg := *m.desyncCfg
+	return &cfg
+}
+
+// SetDesync stores the Desync configuration; nil clears it.
+func (m *Memory) SetDesync(cfg *DesyncSettings) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cfg == nil {
+		m.desyncCfg = nil
+	} else {
+		c := *cfg
+		m.desyncCfg = &c
+	}
+	m.saveLocked()
+	return nil
+}
+
 // NormalizeLock validates an endpoint lock: empty, "auto" and "none" (any
 // case) clear it; a lock may not contain whitespace and may not be longer
 // than 64 characters.
@@ -654,6 +730,8 @@ func (m *Memory) saveLocked() {
 		UpdatedAt:   m.nowTime().Unix(),
 		Lock:        m.lock,
 		ClientHello: m.clientHello,
+		Mode:        m.mode,
+		Desync:      m.desyncCfg,
 		Networks:    m.networks,
 	}
 	b, err := json.MarshalIndent(f, "", "  ")

@@ -164,6 +164,15 @@ func ipDefaultRoute(skipIface string) (gw, dev string, ok bool) {
 	return parseProcNetRoute(string(raw), skipIface)
 }
 
+// PhysicalDefaultRoute returns the gateway ("" for an on-link default) and the
+// device of the host's IPv4 default route, skipping excludeAdapter and
+// loopback: the physical uplink. Desync mode uses it to bind its upstream
+// sockets to the uplink with SO_BINDTODEVICE, so they do not loop back into
+// the TUN adapter that now carries the default route.
+func PhysicalDefaultRoute(excludeAdapter string) (gateway, device string, ok bool) {
+	return ipDefaultRoute(excludeAdapter)
+}
+
 // bypassRouteArgs returns the iproute2 arguments of the host route that keeps
 // one server endpoint on the physical uplink (gw "" means on-link).
 func bypassRouteArgs(ip, gw, dev string) []string {

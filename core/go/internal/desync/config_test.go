@@ -35,8 +35,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.FakeSNI != "www.google.com" {
 		t.Errorf("default FakeSNI = %q, want www.google.com", cfg.FakeSNI)
 	}
-	if cfg.TTL != 8 {
-		t.Errorf("default TTL = %d, want 8", cfg.TTL)
+	if cfg.TTL != 3 {
+		t.Errorf("default TTL = %d, want 3", cfg.TTL)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("DefaultConfig().Validate() = %v, want nil", err)

@@ -39,8 +39,11 @@ const (
 	// DefaultFakeSNI is the SNI of the fake ClientHello of a zero Config.
 	DefaultFakeSNI = "www.google.com"
 	// DefaultTTL is the TTL used for the fake prefix and for lazy segments of
-	// a zero Config.
-	DefaultTTL uint8 = 8
+	// a zero Config. It is deliberately low: a fake ClientHello must never
+	// reach the real destination, and until hop counting exists a TTL of 3 is
+	// dropped by the routers of any path longer than three hops, while the
+	// retransmitted real segments still travel the full path.
+	DefaultTTL uint8 = 3
 	// DefaultChunkSize is the chunk size of the "chunk" split mode without a
 	// ":N" suffix.
 	DefaultChunkSize = 35
@@ -74,12 +77,14 @@ type Config struct {
 	// FakeSNI is the server name of the fake ClientHello sent in fake and
 	// auto mode. Default: "www.google.com".
 	FakeSNI string `json:"fake_sni"`
-	// TTL is the TTL of the fake prefix and of lazy segments. Default: 8.
+	// TTL is the TTL of the fake prefix and of lazy segments. Default: 3.
+	// Keep it below the hop count to the destination: a fake that reaches
+	// the server is a second ClientHello the server will reject.
 	TTL uint8 `json:"ttl"`
 }
 
 // DefaultConfig returns the configuration of a zero Config: auto mode, split
-// at the SNI bytes, fake SNI www.google.com, TTL 8.
+// at the SNI bytes, fake SNI www.google.com, TTL 3.
 func DefaultConfig() Config {
 	return Config{
 		Mode:      ModeAuto,
@@ -91,7 +96,7 @@ func DefaultConfig() Config {
 
 // Normalize returns c with its empty fields replaced by their defaults: an
 // empty Mode is ModeAuto, an empty SplitMode is "sni", an empty FakeSNI is
-// "www.google.com" and a zero TTL is 8. Mode and SplitMode are trimmed and
+// "www.google.com" and a zero TTL is 3. Mode and SplitMode are trimmed and
 // lower-cased, and FakeSNI is trimmed. Values that are set are left as they
 // are, so Validate can still reject them.
 func (c Config) Normalize() Config {

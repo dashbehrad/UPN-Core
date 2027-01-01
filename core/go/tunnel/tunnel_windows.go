@@ -553,6 +553,15 @@ func windowsDefaultRoute(adapterName string) (nextHop string, ifIndex int, ok bo
 	return "", 0, false, detail
 }
 
+// PhysicalDefaultRoute returns the next hop and interface index of the host's
+// IPv4 default route (the physical uplink), skipping excludeAdapter. detail
+// explains a failure. Desync mode uses it to bind its upstream sockets to the
+// uplink with IP_UNICAST_IF, so they do not loop back into the TUN adapter
+// that now carries the default route.
+func PhysicalDefaultRoute(excludeAdapter string) (nextHop string, ifIndex int, ok bool, detail string) {
+	return windowsDefaultRoute(excludeAdapter)
+}
+
 // platformActivate creates and configures the Wintun adapter.
 func platformActivate(cfg Config) (Device, error) {
 	start := time.Now()

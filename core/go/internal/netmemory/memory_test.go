@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/upn-network/upn/core/go/internal/desync"
 )
 
 func candidateNamed(t *testing.T, s Summary, key string) CandidateSummary {
@@ -387,5 +389,70 @@ func TestClientHelloProfilePersistsAcrossOpen(t *testing.T) {
 	}
 	if got := nilMem.ClientHello(); got != "" {
 		t.Fatalf("nil ClientHello = %q, want empty", got)
+	}
+}
+
+func TestModeAndDesyncPersistAcrossOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "endpoint-memory.json")
+	m := Open(path)
+	if got := m.Mode(); got != "" {
+		t.Fatalf("fresh Mode = %q, want empty", got)
+	}
+	if got := m.Desync(); got != nil {
+		t.Fatalf("fresh Desync = %+v, want nil", got)
+	}
+	if err := m.SetMode(" desync "); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	cfg := desync.Config{Mode: desync.ModeFake, SplitMode: "sni", FakeSNI: "example.com", TTL: 3}
+	if err := m.SetDesync(&cfg); err != nil {
+		t.Fatalf("SetDesync: %v", err)
+	}
+
+	again := Open(path)
+	if got := again.Mode(); got != "desync" {
+		t.Fatalf("Mode after reopen = %q, want desync", got)
+	}
+	got := again.Desync()
+	if got == nil || *got != cfg {
+		t.Fatalf("Desync after reopen = %+v, want %+v", got, cfg)
+	}
+	// The returned config is a copy: changing it does not change the memory.
+	got.TTL = 9
+	if got := again.Desync(); got == nil || got.TTL != 3 {
+		t.Fatalf("Desync after mutating the copy = %+v, want TTL 3", got)
+	}
+
+	// Mode and Desync survive unrelated writes, and each other.
+	if err := again.SetLock("8443"); err != nil {
+		t.Fatalf("SetLock: %v", err)
+	}
+	reopened := Open(path)
+	if reopened.Mode() != "desync" || reopened.Desync() == nil || *reopened.Desync() != cfg {
+		t.Fatalf("after SetLock: mode=%q desync=%+v", reopened.Mode(), reopened.Desync())
+	}
+	if err := reopened.SetMode("tun"); err != nil {
+		t.Fatalf("SetMode(tun): %v", err)
+	}
+	if got := Open(path).Desync(); got == nil || *got != cfg {
+		t.Fatalf("Desync after SetMode = %+v, want %+v", got, cfg)
+	}
+	// nil clears the stored Desync config.
+	if err := reopened.SetDesync(nil); err != nil {
+		t.Fatalf("SetDesync(nil): %v", err)
+	}
+	if got := Open(path); got.Desync() != nil || got.Mode() != "tun" {
+		t.Fatalf("after SetDesync(nil): desync=%+v mode=%q", got.Desync(), got.Mode())
+	}
+
+	var nilMem *Memory
+	if err := nilMem.SetMode("tun"); err != nil {
+		t.Fatalf("nil SetMode: %v", err)
+	}
+	if err := nilMem.SetDesync(&cfg); err != nil {
+		t.Fatalf("nil SetDesync: %v", err)
+	}
+	if nilMem.Mode() != "" || nilMem.Desync() != nil {
+		t.Fatalf("nil memory returned mode=%q desync=%+v", nilMem.Mode(), nilMem.Desync())
 	}
 }

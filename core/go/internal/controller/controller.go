@@ -11,6 +11,8 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
+	"github.com/upn-network/upn/core/go/internal/desync"
+	"github.com/upn-network/upn/core/go/internal/desynctun"
 	"github.com/upn-network/upn/core/go/internal/dns"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
 	"github.com/upn-network/upn/core/go/internal/profile"
@@ -52,6 +54,11 @@ type ConnectionMode string
 const (
 	ModeSystemProxy ConnectionMode = "system_proxy"
 	ModeTUN         ConnectionMode = "tun"
+	// ModeDesync is the spoofdpi-style DPI bypass (UPN 2.0): the OS TUN
+	// adapter feeds a user-space stack (internal/desynctun) whose TCP
+	// connections are opened by the desync dialer. It does not use the VPN
+	// server. It is the default on Windows and Android.
+	ModeDesync ConnectionMode = "desync"
 )
 
 // transportWebRCTTUN is ActiveTransport while TUN mode runs on the WebRTC
@@ -158,6 +165,14 @@ type Controller struct {
 	// OS TUN adapter (owned by c.tun) and c.session's tun channel.
 	tunPump *tunPump
 
+	// desyncRunner is set while Desync mode is active: it is the user-space
+	// TCP/IP stack between the OS TUN adapter (owned by c.tun) and the desync
+	// dialer.
+	desyncRunner *desynctun.Runner
+	// desyncCfg is the Desync configuration (mode, split mode, fake SNI, TTL)
+	// used by the next Desync connection. It is persisted in the memory file.
+	desyncCfg desync.Config
+
 	// connectGen invalidates an in-flight connection attempt whenever the
 	// attempt is cancelled or superseded. Every side effect of performConnect
 	// is guarded by stillConnecting(gen).
@@ -179,8 +194,10 @@ func NewController() *Controller {
 		log.Printf("sysproxy recovery: %v", err)
 	}
 	c := &Controller{
-		state:     StateDisconnected,
-		mode:      ModeTUN, // desktop default for upn://v2 profiles; System Proxy is the fallback
+		state: StateDisconnected,
+		// Desync is the default on Windows and Android, TUN elsewhere; a mode
+		// the user chose is loaded from the memory file below.
+		mode:      defaultConnectionMode(runtime.GOOS),
 		splitMode: splittunnel.ModeAll,
 		profiles:  profile.NewStore(),
 		dns:       dns.NewManager(),
@@ -188,6 +205,7 @@ func NewController() *Controller {
 		tun:       tunnel.NewManager(),
 		subs:      make(map[chan Event]struct{}),
 
+		desyncCfg:       desync.DefaultConfig(),
 		probeTimeout:    defaultProbeTimeout,
 		webrtcTransport: webrtc.NewTransport(),
 	}
@@ -201,6 +219,24 @@ func NewController() *Controller {
 				}
 			} else {
 				log.Printf("controller: ignoring stored ClientHello profile %q: %v", stored, err)
+			}
+		}
+		// The mode the user chose wins over the platform default; an unknown
+		// stored value (an older or newer version's mode) is ignored.
+		if stored := c.memory.Mode(); stored != "" {
+			switch m := ConnectionMode(stored); m {
+			case ModeSystemProxy, ModeTUN, ModeDesync:
+				c.mode = m
+			default:
+				log.Printf("controller: ignoring stored connection mode %q", stored)
+			}
+		}
+		if stored := c.memory.Desync(); stored != nil {
+			cfg := stored.Normalize()
+			if err := cfg.Validate(); err == nil {
+				c.desyncCfg = cfg
+			} else {
+				log.Printf("controller: ignoring stored desync settings: %v", err)
 			}
 		}
 	}
@@ -267,12 +303,17 @@ func (c *Controller) Connect(profileID string) error {
 	}
 	if profileID != "" {
 		if err := c.profiles.Select(profileID); err != nil {
-			c.mu.Unlock()
-			return err
+			// Desync mode does not use the VPN server, so a profile that does
+			// not exist is not an error there: the connection needs none.
+			if c.mode != ModeDesync {
+				c.mu.Unlock()
+				return err
+			}
+			log.Printf("controller: desync connect: ignoring profile %q: %v", profileID, err)
 		}
 	}
 	activeProfile, ok := c.profiles.GetActive()
-	if !ok {
+	if !ok && c.mode != ModeDesync {
 		c.mu.Unlock()
 		return errors.New("no active profile selected")
 	}
@@ -298,11 +339,16 @@ func (c *Controller) Connect(profileID string) error {
 	c.reconnects = 0
 	stalePump := c.tunPump
 	c.tunPump = nil
+	staleRunner := c.desyncRunner
+	c.desyncRunner = nil
 	mode := c.mode
 	splitMode, splitSelected := c.splitModeOrDefault(), append([]string(nil), c.splitSelected...)
 	c.mu.Unlock()
 	if stalePump != nil {
 		stalePump.Close()
+	}
+	if staleRunner != nil {
+		_ = staleRunner.Close()
 	}
 	if stale != nil {
 		c.proxy.SetSession(nil)
@@ -371,6 +417,12 @@ func (c *Controller) performConnect(ctx context.Context, gen uint64, done chan s
 	if ctx.Err() != nil || !c.stillConnecting(gen) {
 		return
 	}
+	if mode == ModeDesync {
+		// Desync mode does not use the VPN server: no profile is needed and
+		// none is validated.
+		c.performConnectDesync(ctx, gen, done, mode)
+		return
+	}
 	// Only WebRTC Direct (upn://v2) profiles exist since M8. A v1 profile has
 	// no WebRTC endpoints, server identity or signature: refuse it with the
 	// migration message instead of pretending to connect.
@@ -409,6 +461,7 @@ func (c *Controller) failConnect(gen uint64, stage, reason string) {
 	}
 	_ = c.proxy.Stop()
 	c.stopTunPump()
+	c.stopDesyncRunner()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
@@ -458,6 +511,7 @@ func (c *Controller) failReconnect(gen uint64, stage, reason string) {
 	}
 	_ = c.proxy.Stop()
 	c.stopTunPump()
+	c.stopDesyncRunner()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
@@ -527,6 +581,7 @@ func (c *Controller) Disconnect() error {
 	}
 	_ = c.proxy.Stop()
 	c.stopTunPump()
+	c.stopDesyncRunner()
 	c.tun.Deactivate()
 	c.dns.RestoreOnDisconnect()
 
@@ -564,7 +619,7 @@ func (c *Controller) CancelConnect() error {
 // SetMode validates the requested mode before changing it. Switching while
 // connected requires a reconnect so the previous data plane is fully torn down.
 func (c *Controller) SetMode(target ConnectionMode) error {
-	if target != ModeSystemProxy && target != ModeTUN {
+	if target != ModeSystemProxy && target != ModeTUN && target != ModeDesync {
 		return fmt.Errorf("invalid mode %q", target)
 	}
 	c.mu.Lock()
@@ -574,7 +629,15 @@ func (c *Controller) SetMode(target ConnectionMode) error {
 	}
 	changed := c.mode != target
 	c.mode = target
+	memory := c.memory
 	c.mu.Unlock()
+	// The user's explicit choice is remembered across restarts. A failed save
+	// is logged, not returned: it must not stop the mode from changing.
+	if memory != nil {
+		if err := memory.SetMode(string(target)); err != nil {
+			log.Printf("controller: saving connection mode: %v", err)
+		}
+	}
 	if changed {
 		c.emit(Event{Type: "state_changed", Payload: c.Status()})
 	}
@@ -590,6 +653,12 @@ func (c *Controller) Metrics() MetricsSnapshot {
 		// channel counters of the active session instead.
 		st := c.session.Stats()
 		rx, tx = st.TunRxBytes, st.TunTxBytes
+	} else if c.desyncRunner != nil {
+		// Desync mode: the LocalProxy is not in the path either; report the
+		// user-space stack counters (rx is what came back from the internet,
+		// tx what the applications sent).
+		st := c.desyncRunner.Stats()
+		rx, tx = st.RxBytes, st.TxBytes
 	}
 	now := time.Now()
 	var dlBPS, ulBPS uint64
@@ -663,8 +732,14 @@ func (c *Controller) Ping() PingResult {
 	sess := c.session
 	state := c.state
 	endpoint := c.endpoint
+	mode := c.effectiveModeLocked()
 	c.mu.RUnlock()
 	if sess == nil || !IsOperational(state) {
+		// Desync mode has no VPN session to probe: say so instead of
+		// reporting a misleading "not connected".
+		if mode == ModeDesync && IsOperational(state) {
+			return PingResult{OK: false, Detail: "desync mode has no VPN session", Target: endpoint}
+		}
 		return PingResult{OK: false, Detail: "not connected", Target: endpoint}
 	}
 	var best time.Duration
