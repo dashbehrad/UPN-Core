@@ -77,7 +77,7 @@ func TestIPCDESyncSettings(t *testing.T) {
 		"fake_sni":   " example.com ",
 		"ttl":        0,
 	}, &cfg)
-	want := desync.Config{Mode: desync.ModeFake, SplitMode: "sni", FakeSNI: "example.com", TTL: desync.DefaultTTL}
+	want := desync.Config{Mode: desync.ModeFake, SplitMode: "sni", FakeSNI: "example.com", TTL: desync.DefaultTTL, DNS: desync.DefaultDNS}
 	if cfg != want {
 		t.Fatalf("set_desync result = %+v, want %+v", cfg, want)
 	}

@@ -415,6 +415,8 @@ func (s *Server) dispatch(req Request) Response {
 		})
 	case "get_desync":
 		return okResp(s.ctrl.DesyncConfig())
+	case "test_desync":
+		return okResp(s.testDesync(req.Payload))
 	case "set_desync":
 		var cfg desync.Config
 		if err := json.Unmarshal(req.Payload, &cfg); err != nil {

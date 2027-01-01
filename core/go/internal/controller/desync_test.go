@@ -148,6 +148,12 @@ func TestDesyncModeConnectsWithoutProfile(t *testing.T) {
 	if st.ActiveTransport != "desync" {
 		t.Errorf("active_transport = %q, want desync", st.ActiveTransport)
 	}
+	if st.Transport != TransportDesync {
+		t.Errorf("transport = %q, want %q while desync is operational", st.Transport, TransportDesync)
+	}
+	if c.Transport() != TransportWebRTC {
+		t.Errorf("Controller.Transport() = %q, want %q", c.Transport(), TransportWebRTC)
+	}
 	if st.Stage != StageDesync {
 		t.Errorf("stage = %q, want %q", st.Stage, StageDesync)
 	}
@@ -168,8 +174,8 @@ func TestDesyncModeConnectsWithoutProfile(t *testing.T) {
 	if cfg.MTU != 1280 {
 		t.Errorf("adapter MTU = %d, want 1280", cfg.MTU)
 	}
-	if len(cfg.DNS) != 1 || cfg.DNS[0] != "9.9.9.9" {
-		t.Errorf("adapter DNS = %v, want [9.9.9.9]", cfg.DNS)
+	if len(cfg.DNS) != 1 || cfg.DNS[0] != desync.DefaultDNS {
+		t.Errorf("adapter DNS = %v, want [%s]", cfg.DNS, desync.DefaultDNS)
 	}
 	if cfg.DefaultRoute {
 		t.Error("adapter default route = true, want false after SetTUNDefaultRoute(false)")
@@ -225,6 +231,9 @@ func TestDesyncModeConnectsWithoutProfile(t *testing.T) {
 	}
 	if st.ActiveTransport != "" {
 		t.Errorf("active_transport after Disconnect = %q, want empty", st.ActiveTransport)
+	}
+	if st.Transport != TransportWebRTC {
+		t.Errorf("transport after Disconnect = %q, want %q", st.Transport, TransportWebRTC)
 	}
 	c.mu.RLock()
 	runner = c.desyncRunner
@@ -297,6 +306,9 @@ func TestDesyncModeTUNFailure(t *testing.T) {
 	if st.ActiveTransport != "" {
 		t.Errorf("active_transport after the failure = %q, want empty", st.ActiveTransport)
 	}
+	if st.Transport != TransportWebRTC {
+		t.Errorf("transport after the failure = %q, want %q", st.Transport, TransportWebRTC)
+	}
 	c.mu.RLock()
 	runner := c.desyncRunner
 	c.mu.RUnlock()
@@ -311,11 +323,11 @@ func TestDesyncModeTUNFailure(t *testing.T) {
 func TestDesyncConfigPersistsAndDefaults(t *testing.T) {
 	memPath := filepath.Join(t.TempDir(), "endpoint-memory.json")
 	c := newDesyncTestController(t, memPath)
-	if got := c.DesyncConfig(); got != desync.DefaultConfig() {
-		t.Fatalf("default DesyncConfig = %+v, want %+v", got, desync.DefaultConfig())
+	if got := c.DesyncConfig(); got != desync.DefaultConfigForGOOS(runtime.GOOS) {
+		t.Fatalf("default DesyncConfig = %+v, want %+v", got, desync.DefaultConfigForGOOS(runtime.GOOS))
 	}
 
-	want := desync.Config{Mode: desync.ModeDisorder, SplitMode: "sni", FakeSNI: "example.org", TTL: 5}
+	want := desync.Config{Mode: desync.ModeDisorder, SplitMode: "sni", FakeSNI: "example.org", TTL: 5, DNS: "1.1.1.1"}
 	if err := c.SetDesyncConfig(want); err != nil {
 		t.Fatalf("SetDesyncConfig: %v", err)
 	}
@@ -333,7 +345,7 @@ func TestDesyncConfigPersistsAndDefaults(t *testing.T) {
 	if err := c.SetDesyncConfig(desync.Config{Mode: desync.ModeSplit}); err != nil {
 		t.Fatalf("SetDesyncConfig(split): %v", err)
 	}
-	if got := c.DesyncConfig(); got.TTL != desync.DefaultTTL || got.SplitMode != desync.DefaultSplitMode || got.Mode != desync.ModeSplit {
+	if got := c.DesyncConfig(); got.TTL != desync.DefaultTTL || got.SplitMode != desync.DefaultSplitMode || got.Mode != desync.ModeSplit || got.DNS != desync.DefaultDNS {
 		t.Fatalf("normalized config = %+v", got)
 	}
 
@@ -351,7 +363,7 @@ func TestDesyncConfigPersistsAndDefaults(t *testing.T) {
 	if err := os.WriteFile(badPath, []byte(`{"version":1,"desync":{"mode":"bogus","ttl":300}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := newDesyncTestController(t, badPath).DesyncConfig(); got != desync.DefaultConfig() {
+	if got := newDesyncTestController(t, badPath).DesyncConfig(); got != desync.DefaultConfigForGOOS(runtime.GOOS) {
 		t.Fatalf("DesyncConfig with an invalid stored config = %+v, want the defaults", got)
 	}
 }

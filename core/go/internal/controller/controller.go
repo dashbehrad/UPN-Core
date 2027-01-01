@@ -205,7 +205,7 @@ func NewController() *Controller {
 		tun:       tunnel.NewManager(),
 		subs:      make(map[chan Event]struct{}),
 
-		desyncCfg:       desync.DefaultConfig(),
+		desyncCfg:       desync.DefaultConfigForGOOS(runtime.GOOS),
 		probeTimeout:    defaultProbeTimeout,
 		webrtcTransport: webrtc.NewTransport(),
 	}
@@ -276,12 +276,21 @@ func (c *Controller) Status() StatusSnapshot {
 	if p, ok := c.profiles.GetActive(); ok {
 		activeID = p.ProfileID
 	}
+	mode := c.effectiveModeLocked()
+	// Desync mode runs on its own data plane, not on the WebRTC session: while
+	// it is operational Status reports transport "desync" so the UIs do not
+	// show a WebRTC session that does not exist. Every other state and mode
+	// keeps the only WebRTC transport.
+	transport := TransportWebRTC
+	if mode == ModeDesync && IsOperational(c.state) && c.activeTransport == transportDesync {
+		transport = TransportDesync
+	}
 	return StatusSnapshot{
 		State:            c.state,
 		Stage:            c.stage,
 		ActiveProfileID:  activeID,
-		Mode:             c.effectiveModeLocked(),
-		Transport:        TransportWebRTC,
+		Mode:             mode,
+		Transport:        transport,
 		SplitMode:        c.splitModeOrDefault(),
 		SplitSelected:    append([]string(nil), c.splitSelected...),
 		ActiveTransport:  c.activeTransport,

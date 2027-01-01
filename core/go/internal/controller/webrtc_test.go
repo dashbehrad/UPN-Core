@@ -465,6 +465,10 @@ func TestWebRTCExitCriteriaProfileConnectProbeAndStreams(t *testing.T) {
 
 	// The state machine must have passed through the intermediate states in
 	// order, and DataPlaneOperational must come after the probe answered.
+	if !rec.waitSaw(StateDataPlaneOperational, 2*time.Second) {
+		states, _ := rec.snapshot()
+		t.Fatalf("recorder did not see DataPlaneOperational: %v", states)
+	}
 	states, _ := rec.snapshot()
 	order := []ConnectionState{StateConnecting, StateEndpointReachable, StateSessionEstablishing, StateAuthenticated, StateDataPlaneOperational}
 	idx := 0

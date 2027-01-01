@@ -49,6 +49,10 @@ const (
 	DefaultChunkSize = 35
 	// MaxChunkSize is the largest chunk size "chunk:N" accepts.
 	MaxChunkSize = 255
+	// DefaultDNS is the IPv4 resolver handed to the OS TUN adapter in Desync
+	// mode when Config.DNS is empty. Queries reach the user-space stack as UDP
+	// to this address and are relayed to it over a plain UDP socket.
+	DefaultDNS = "9.9.9.9"
 )
 
 // Errors returned by Config.Validate and Plan.
@@ -64,6 +68,9 @@ var (
 	// ErrInvalidFakeSNI is returned for an empty, IP-literal or otherwise
 	// unusable fake SNI.
 	ErrInvalidFakeSNI = errors.New("desync: invalid fake SNI")
+	// ErrInvalidDNS is returned for a DNS value that is not an IPv4 address
+	// literal.
+	ErrInvalidDNS = errors.New("desync: invalid DNS address")
 )
 
 // Config is the Desync configuration. The zero value is not valid on its own:
@@ -81,24 +88,42 @@ type Config struct {
 	// Keep it below the hop count to the destination: a fake that reaches
 	// the server is a second ClientHello the server will reject.
 	TTL uint8 `json:"ttl"`
+	// DNS is the IPv4 resolver handed to the OS TUN adapter in Desync mode.
+	// Default: "9.9.9.9".
+	DNS string `json:"dns,omitempty"`
 }
 
 // DefaultConfig returns the configuration of a zero Config: auto mode, split
-// at the SNI bytes, fake SNI www.google.com, TTL 3.
+// at the SNI bytes, fake SNI www.google.com, TTL 3, DNS 9.9.9.9.
 func DefaultConfig() Config {
 	return Config{
 		Mode:      ModeAuto,
 		SplitMode: DefaultSplitMode,
 		FakeSNI:   DefaultFakeSNI,
 		TTL:       DefaultTTL,
+		DNS:       DefaultDNS,
 	}
+}
+
+// DefaultConfigForGOOS returns the default configuration for a platform. The
+// Windows fake-prefix path is not verified on a real machine yet, so Windows
+// defaults to the safe disorder strategy (split at the SNI bytes, every other
+// segment with TTL 1); every other platform keeps DefaultConfig (auto). The
+// caller passes runtime.GOOS, or "android" from the mobile bridge.
+func DefaultConfigForGOOS(goos string) Config {
+	cfg := DefaultConfig()
+	if goos == "windows" {
+		cfg.Mode = ModeDisorder
+	}
+	return cfg
 }
 
 // Normalize returns c with its empty fields replaced by their defaults: an
 // empty Mode is ModeAuto, an empty SplitMode is "sni", an empty FakeSNI is
-// "www.google.com" and a zero TTL is 3. Mode and SplitMode are trimmed and
-// lower-cased, and FakeSNI is trimmed. Values that are set are left as they
-// are, so Validate can still reject them.
+// "www.google.com", a zero TTL is 3 and an empty DNS is "9.9.9.9". Mode and
+// SplitMode are trimmed and lower-cased, and FakeSNI and DNS are trimmed.
+// Values that are set are left as they are, so Validate can still reject
+// them.
 func (c Config) Normalize() Config {
 	c.Mode = Mode(strings.ToLower(strings.TrimSpace(string(c.Mode))))
 	if c.Mode == "" {
@@ -115,14 +140,18 @@ func (c Config) Normalize() Config {
 	if c.TTL == 0 {
 		c.TTL = DefaultTTL
 	}
+	c.DNS = strings.TrimSpace(c.DNS)
+	if c.DNS == "" {
+		c.DNS = DefaultDNS
+	}
 	return c
 }
 
 // Validate checks c as it is, without filling defaults: the mode must be one
-// of the five modes, the TTL must be 1..255, the split mode must be valid and
-// the fake SNI must be a usable host name (required in fake and auto mode).
-// A configuration read from settings or IPC should be normalized first:
-// cfg.Normalize().Validate().
+// of the five modes, the TTL must be 1..255, the split mode must be valid, the
+// DNS must be an IPv4 address literal and the fake SNI must be a usable host
+// name (required in fake and auto mode). A configuration read from settings
+// or IPC should be normalized first: cfg.Normalize().Validate().
 func (c Config) Validate() error {
 	switch c.Mode {
 	case ModeAuto, ModeSplit, ModeDisorder, ModeFake, ModeOff:
@@ -133,6 +162,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: 0", ErrInvalidTTL)
 	}
 	if _, err := parseSplitMode(c.SplitMode); err != nil {
+		return err
+	}
+	if err := validateDNS(c.DNS); err != nil {
 		return err
 	}
 	switch c.Mode {
@@ -168,6 +200,17 @@ func validateFakeSNI(sni string) error {
 		if b := sni[i]; b <= 0x20 || b >= 0x7f {
 			return fmt.Errorf("%w: %q contains a space or control character", ErrInvalidFakeSNI, sni)
 		}
+	}
+	return nil
+}
+
+// validateDNS checks that dns is a plain IPv4 address literal: the adapter
+// resolver is an IPv4 address and nothing else (no host name, no port, no
+// IPv6, no zone, no prefix length).
+func validateDNS(dns string) error {
+	addr, err := netip.ParseAddr(dns)
+	if err != nil || !addr.Is4() || addr.Zone() != "" {
+		return fmt.Errorf("%w: %q is not an IPv4 address", ErrInvalidDNS, dns)
 	}
 	return nil
 }

@@ -25,6 +25,11 @@ const (
 	transportDesync = "desync"
 )
 
+// TransportDesync is the Transport reported by Status while Desync mode is
+// operational: the data plane is the user-space stack and the desync dialer,
+// not the WebRTC Direct session.
+const TransportDesync = "desync"
+
 // The TUN adapter of Desync mode: a point-to-point /30 whose gateway is
 // on-link, so the adapter needs no external next hop. The adapter carries all
 // IPv4 traffic of the machine (when the default route is enabled); the
@@ -33,10 +38,6 @@ const (
 	desyncIPv4CIDR = "198.18.0.1/30"
 	desyncGateway  = "198.18.0.2"
 	desyncMTU      = 1280
-	// desyncDNS is handed to the OS as the adapter's resolver. Queries reach
-	// the user-space stack as UDP to this address and are relayed to it over
-	// a plain UDP socket that bypasses the TUN adapter.
-	desyncDNS = "9.9.9.9"
 )
 
 // defaultConnectionMode is the connection mode used when the user has not
@@ -52,8 +53,8 @@ func defaultConnectionMode(goos string) ConnectionMode {
 }
 
 // DesyncConfig returns the Desync configuration (mode, split mode, fake SNI,
-// TTL) used by the next Desync connection. It is never invalid: a zero or
-// invalid stored configuration falls back to desync.DefaultConfig().
+// TTL, DNS) used by the next Desync connection. It is never invalid: a zero
+// or invalid stored configuration falls back to desync.DefaultConfigForGOOS.
 func (c *Controller) DesyncConfig() desync.Config {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -116,7 +117,7 @@ func (c *Controller) performConnectDesync(ctx context.Context, gen uint64, done 
 		IPv4CIDR:     desyncIPv4CIDR,
 		Gateway:      desyncGateway,
 		MTU:          desyncMTU,
-		DNS:          []string{desyncDNS},
+		DNS:          []string{cfg.DNS},
 		DefaultRoute: c.tun.DefaultRoute(),
 		AdapterName:  "",
 	})
