@@ -1,24 +1,30 @@
 # UPN 2.0 — Change summary
-## v2.0 — 2027-01-01: Desync connection mode (DPI bypass) for Windows and Android, default mode, Desync settings UI
+## v2.0 — 2027-01-01: Smart TUN (WebRTC tunnel + DTLS handshake DPI bypass) on Windows and Android, default mode
 ### Go core
-- `internal/desync`: `ResolveHost`/`queryA` (plain DNS A lookup with the configured resolver, used by Test), TLS ClientHello parser/builder, fake ClientHello with padding extension, split strategies (`sni`, `random`, `chunk:N`, `first-byte`, `none`), disorder sender (TTL=1 lazy segments), fake prefix (Linux/Android `vmsplice`/`splice`, Windows overlapped `TransmitFile`), per-OS TTL, `Dialer`/`Conn` that shapes only the first ClientHello of a TCP connection, configurable `dns` (default `1.1.1.1`), `DefaultConfigForGOOS` (Windows `auto` → `disorder`), `TestTLS`.
-- `internal/desynctun`: gVisor netstack between the TUN device and the desync dialer; TCP forwarder, UDP relay with 60 s idle, QUIC long-header flow to :443 dropped silently.
-- `controller`: `ModeDesync` (TUN 198.18.0.1/30, gateway 198.18.0.2, MTU 1280, DNS from the Desync settings), outbound sockets bound to the physical interface, `StageDesync`/`StageTUNFailed`, `Status.Transport = "desync"`, default mode Desync on Windows and Android when nothing is saved (stored in `endpoint-memory.json`).
-- `ipc`: `get_desync`, `set_desync`, `test_desync`.
-- `mobile`: `ConnectDesync`/`DesyncSession` (TUN fed by the app, outbound sockets protected with `VpnService.protect`), `DefaultDesyncConfigJSON`, `NormalizeDesyncConfigJSON`, `TestDesync`.
-- `CoreVersion` 2.0. Attribution in `NOTICE` and README for spoofdpi (Apache-2.0), gVisor (Apache-2.0) and ByeDPI (MIT, reference only).
+- `internal/smarttun`: shaper on the outer UDP socket of the WebRTC transport. Only epoch-0 DTLS handshake records are touched (fragmentation via the handshake MTU, disorder sending, low-TTL decoy ClientHello, random 40–200 byte junk datagrams); application data stays on the normal zero-copy path. Strategies `auto`, `split`, `disorder`, `fake`, `junk`, `off`; config fields `strategy`, `handshake_mtu` (default 64, 32–1200), `fake_ttl` (default 4, 1–64), `junk_count` (default 0, 3 for `junk`, 0–16). `auto` resolves to `disorder` on Windows and Android and to `split` elsewhere. `off` is the plain WebRTC tunnel.
+- Local fork `core/go/third_party/pion-webrtc` (pion/webrtc v4.2.32, MIT, `UPN_PATCH.md`) adding `SettingEngine.SetDTLSHandshakeMTU` so client and server can fragment the DTLS handshake.
+- `webrtc.Transport.SmartTun`: the shaper is applied on the client's WebRTC transport; the exit IP stays the server's own IP.
+- `controller`: `ModeSmartTun` (TUN 198.18.0.1/30, gateway 198.18.0.2, MTU 1280 up to 1500, DNS 9.9.9.9), outbound sockets bound to the physical interface, `Status.Transport = "smart_tun"`, default mode Smart TUN on Windows and Android when nothing is saved (stored in `endpoint-memory.json`).
+- `netmemory`: `SmartTun` stored per endpoint; saved `desync` mode is migrated to `smart_tun` (the Android app also maps legacy `dpi` / `spoofdpi`).
+- `ipc`: `get_smarttun`, `set_smarttun`, `test_smarttun`.
+- `mobile`: `DefaultSmartTunConfigJSON`, `NormalizeSmartTunConfigJSON`, `TestSmartTun`, `Config.SmartTunConfig`; `Connect` takes the Smart TUN config JSON (empty = plain tunnel) and the session exposes `Ping` in both modes.
+- Removed: standalone Desync mode, `internal/desync`, `internal/desynctun`, gVisor netstack, `ConnectDesync`/`DesyncSession`, `get_desync`/`set_desync`/`test_desync`. TCP/WSS transports are gone; WebRTC/UDP 443 is the only tunnel transport.
+- `cmd/upnd`: `server.json` optional `handshake_mtu` (default 1200 when absent, valid 32–1200, out-of-range warns and falls back to 1200) passed to the WebRTC listeners via `SetDTLSHandshakeMTU`; `CoreVersion` 2.0.
+- Attribution in `NOTICE` and README for pion (MIT), the local pion fork, wlynxg/anet (BSD-3-Clause), Psiphon covert-dtls (MIT) and the Smart TUN ideas from spoofdpi (Apache-2.0), ByeDPI (MIT), AmneziaWG (MIT) and Alan-RIP (ideas only).
+### Server installer
+- `install.sh`: `ensure_handshake_mtu` writes `"handshake_mtu": 64` into `/etc/upn/server.json` on install and on update (keeps the rest of the file); update restarts `upnd`.
 ### Desktop and terminal (Rust, workspace 2.0.0)
-- `ConnectionMode::Desync`, `TransportMode::Desync`, `DesyncSettings`, `DesyncTestResult`; IPC `get_desync`/`set_desync`/`test_desync`.
-- Settings: mode buttons System Proxy / TUN / Desync and a Desync card (strategy, split point, fake SNI, TTL, DNS, Test, Save) in the liquid-glass style; Home shows Desync without the WebRTC wording and connects without a profile.
-- Terminal UI: `M` cycles System Proxy → TUN → Desync; Settings shows the Desync values.
+- `ConnectionMode::SmartTun` (default on Windows; the old `desync` value is accepted as an alias), `SmartTunSettings`, `SmartTunTestResult`; IPC `get_smarttun`/`set_smarttun`/`test_smarttun`.
+- Settings: mode buttons System Proxy / TUN / Smart TUN and a Smart TUN card (strategy, handshake MTU, fake TTL, junk count, Test, Save) in the liquid-glass style; Home shows Smart TUN and needs a `upn://v2` profile.
+- Terminal UI: `M` cycles System Proxy → TUN → Smart TUN; Settings shows the Smart TUN values; connection lines report the Smart TUN tunnel.
 ### Android (versionName 2.0, versionCode 20000)
-- Connection mode Desync (default on first run, saved choice respected) next to WebRTC TUN; Desync connects without a profile.
-- `UpnVpnService` Desync path: IPv4-only interface 198.18.0.1, MTU 1100–1500 (default 1280), route 0.0.0.0/0, DNS from the settings, no IPv6; TUN reader → `DesyncSession.sendTun`, stack → TUN fd; teardown closes the session.
-- New Desync settings card (enable, strategy, split point + chunk size, fake SNI with Save, TTL, DNS, Save Desync settings, Test disabled while connected).
-- Ping reports "only available in WebRTC TUN mode" in Desync mode.
-### Packaging
-- Desync default DNS `1.1.1.1` (Cloudflare) instead of `9.9.9.9`; Android Desync interface captures IPv6 into the sink address (`UPN Desync` session name).
-- Windows installer `AppVersion=2.0`, Debian `Version: 2.0`, release workflow default tag `v2.0`, README rewritten for 2.0.
+- Connection mode Smart TUN is the default on first run (saved choice respected), next to WebRTC TUN and System Proxy; a `upn://v2` profile is required.
+- `UpnVpnService`: Smart TUN path uses the WebRTC tunnel with the Smart TUN config JSON, TUN interface 198.18.0.1, MTU 1280–1500, DNS 9.9.9.9, outbound sockets protected with `VpnService.protect`, status "Connected — Smart TUN active (WebRTC + DPI bypass)".
+- New `SmartTunConfig`, `SmartTunPrefs`, `SmartTunSettingsForm`, `SmartTunTestResult` (+ unit tests) and the Smart TUN card (strategy Auto/Split/Disorder/Fake/Junk/Off, handshake MTU, fake TTL, junk count, Save Smart TUN settings, Test) in the dark liquid-glass style; Desync classes and tests removed; Ping works in both modes.
+### Docs and packaging
+- `docs/SMART_TUN.md` (Persian): how Smart TUN works, the four techniques, server and client settings, modes and limits.
+- README rewritten as a shorter summary that still keeps every command; `docs/RELEASE_HIGHLIGHTS.md`, `NOTICE` and `.github/scripts/build_release_notes.py` updated for Smart TUN.
+- Windows installer `AppVersion=2.0`, Debian `Version: 2.0`, release workflow default tag `v2.0`.
 
 # UPN 1.0 — Change summary
 ## Third v1.0 build — 2026-12-31: Windows TUN firewall fix, Android glass polish, desktop card alignment, MTU up to 1500
