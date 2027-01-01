@@ -1,7 +1,7 @@
 # UPN 2.0 — Change summary
 ## v2.0 — 2027-01-01: Desync connection mode (DPI bypass) for Windows and Android, default mode, Desync settings UI
 ### Go core
-- `internal/desync`: TLS ClientHello parser/builder, fake ClientHello with padding extension, split strategies (`sni`, `random`, `chunk:N`, `first-byte`, `none`), disorder sender (TTL=1 lazy segments), fake prefix (Linux/Android `vmsplice`/`splice`, Windows overlapped `TransmitFile`), per-OS TTL, `Dialer`/`Conn` that shapes only the first ClientHello of a TCP connection, configurable `dns` (default `9.9.9.9`), `DefaultConfigForGOOS` (Windows `auto` → `disorder`), `TestTLS`.
+- `internal/desync`: `ResolveHost`/`queryA` (plain DNS A lookup with the configured resolver, used by Test), TLS ClientHello parser/builder, fake ClientHello with padding extension, split strategies (`sni`, `random`, `chunk:N`, `first-byte`, `none`), disorder sender (TTL=1 lazy segments), fake prefix (Linux/Android `vmsplice`/`splice`, Windows overlapped `TransmitFile`), per-OS TTL, `Dialer`/`Conn` that shapes only the first ClientHello of a TCP connection, configurable `dns` (default `1.1.1.1`), `DefaultConfigForGOOS` (Windows `auto` → `disorder`), `TestTLS`.
 - `internal/desynctun`: gVisor netstack between the TUN device and the desync dialer; TCP forwarder, UDP relay with 60 s idle, QUIC long-header flow to :443 dropped silently.
 - `controller`: `ModeDesync` (TUN 198.18.0.1/30, gateway 198.18.0.2, MTU 1280, DNS from the Desync settings), outbound sockets bound to the physical interface, `StageDesync`/`StageTUNFailed`, `Status.Transport = "desync"`, default mode Desync on Windows and Android when nothing is saved (stored in `endpoint-memory.json`).
 - `ipc`: `get_desync`, `set_desync`, `test_desync`.
@@ -17,6 +17,7 @@
 - New Desync settings card (enable, strategy, split point + chunk size, fake SNI with Save, TTL, DNS, Save Desync settings, Test disabled while connected).
 - Ping reports "only available in WebRTC TUN mode" in Desync mode.
 ### Packaging
+- Desync default DNS `1.1.1.1` (Cloudflare) instead of `9.9.9.9`; Android Desync interface captures IPv6 into the sink address (`UPN Desync` session name).
 - Windows installer `AppVersion=2.0`, Debian `Version: 2.0`, release workflow default tag `v2.0`, README rewritten for 2.0.
 
 # UPN 1.0 — Change summary

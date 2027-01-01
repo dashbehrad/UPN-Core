@@ -51,8 +51,10 @@ const (
 	MaxChunkSize = 255
 	// DefaultDNS is the IPv4 resolver handed to the OS TUN adapter in Desync
 	// mode when Config.DNS is empty. Queries reach the user-space stack as UDP
-	// to this address and are relayed to it over a plain UDP socket.
-	DefaultDNS = "9.9.9.9"
+	// to this address and are relayed to it over a plain UDP socket. Cloudflare
+	// (1.1.1.1) is the default because Quad9 (9.9.9.9) is unreliable on some
+	// Iranian networks; any IPv4 resolver (e.g. 8.8.8.8) can be set instead.
+	DefaultDNS = "1.1.1.1"
 )
 
 // Errors returned by Config.Validate and Plan.
@@ -89,12 +91,12 @@ type Config struct {
 	// the server is a second ClientHello the server will reject.
 	TTL uint8 `json:"ttl"`
 	// DNS is the IPv4 resolver handed to the OS TUN adapter in Desync mode.
-	// Default: "9.9.9.9".
+	// Default: "1.1.1.1".
 	DNS string `json:"dns,omitempty"`
 }
 
 // DefaultConfig returns the configuration of a zero Config: auto mode, split
-// at the SNI bytes, fake SNI www.google.com, TTL 3, DNS 9.9.9.9.
+// at the SNI bytes, fake SNI www.google.com, TTL 3, DNS 1.1.1.1.
 func DefaultConfig() Config {
 	return Config{
 		Mode:      ModeAuto,
@@ -120,7 +122,7 @@ func DefaultConfigForGOOS(goos string) Config {
 
 // Normalize returns c with its empty fields replaced by their defaults: an
 // empty Mode is ModeAuto, an empty SplitMode is "sni", an empty FakeSNI is
-// "www.google.com", a zero TTL is 3 and an empty DNS is "9.9.9.9". Mode and
+// "www.google.com", a zero TTL is 3 and an empty DNS is "1.1.1.1". Mode and
 // SplitMode are trimmed and lower-cased, and FakeSNI and DNS are trimmed.
 // Values that are set are left as they are, so Validate can still reject
 // them.

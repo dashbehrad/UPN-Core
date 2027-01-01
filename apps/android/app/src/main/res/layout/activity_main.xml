@@ -979,7 +979,7 @@
                                 android:background="@drawable/bg_input"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:hint="9.9.9.9"
+                                android:hint="1.1.1.1"
                                 android:importantForAutofill="no"
                                 android:inputType="textNoSuggestions|textVisiblePassword"
                                 android:maxLength="15"
@@ -996,7 +996,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
                             android:lineSpacingMultiplier="1.3"
-                            android:text="Desync splits the first TLS ClientHello of every connection so DPI cannot recognise it, and works without a UPN server. Auto picks the best strategy for this device, Split only cuts the hello, Disorder sends some segments late, Fake sends a fake hello for the Fake SNI first, and Off sends the hello untouched. Fake SNI is the name put in the fake hello (for example www.google.com); TTL 1-255 is how far the fake segments may travel; DNS is the IPv4 resolver written to the VPN interface (default 9.9.9.9, for example 1.1.1.1 or 8.8.8.8). Press Save to validate and store the settings; they apply on the next connect. Test runs a real TLS handshake through the desync dialer and is only available while the VPN is disconnected."
+                            android:text="Desync splits the first TLS ClientHello of every connection so DPI cannot recognise it, and works without a UPN server. Auto picks the best strategy for this device, Split only cuts the hello, Disorder sends some segments late, Fake sends a fake hello for the Fake SNI first, and Off sends the hello untouched. Fake SNI is the name put in the fake hello (for example www.google.com); TTL 1-255 is how far the fake segments may travel; DNS is the IPv4 resolver written to the VPN interface (default 1.1.1.1, for example 8.8.8.8). Press Save to validate and store the settings; they apply on the next connect. Test runs a real TLS handshake through the desync dialer and is only available while the VPN is disconnected."
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
 

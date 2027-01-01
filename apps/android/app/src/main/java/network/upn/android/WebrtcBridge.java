@@ -79,7 +79,7 @@ final class WebrtcBridge {
         }
     }
 
-    /** Default Desync settings JSON of the Go core (auto, sni, www.google.com, ttl 3, 9.9.9.9). */
+    /** Default Desync settings JSON of the Go core (auto, sni, www.google.com, ttl 3, 1.1.1.1). */
     static String defaultDesyncConfigJson() {
         try {
             return Mobile.defaultDesyncConfigJSON();

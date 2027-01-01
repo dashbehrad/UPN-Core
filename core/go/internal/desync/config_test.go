@@ -39,8 +39,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.TTL != 3 {
 		t.Errorf("default TTL = %d, want 3", cfg.TTL)
 	}
-	if cfg.DNS != "9.9.9.9" {
-		t.Errorf("default DNS = %q, want 9.9.9.9", cfg.DNS)
+	if cfg.DNS != "1.1.1.1" {
+		t.Errorf("default DNS = %q, want 1.1.1.1", cfg.DNS)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("DefaultConfig().Validate() = %v, want nil", err)
@@ -159,7 +159,7 @@ func TestConfigJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != `{"mode":"auto","split_mode":"sni","fake_sni":"www.google.com","ttl":3,"dns":"9.9.9.9"}` {
+	if string(b) != `{"mode":"auto","split_mode":"sni","fake_sni":"www.google.com","ttl":3,"dns":"1.1.1.1"}` {
 		t.Errorf("DefaultConfig JSON = %s", b)
 	}
 	var old Config

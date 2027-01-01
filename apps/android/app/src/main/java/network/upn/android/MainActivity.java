@@ -1399,7 +1399,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
                     prefs.getAppConfig(),
                     active == null ? null : prefs.getProfileOverride(active.id),
                     serverDns,
-                    "9.9.9.9");
+                    "1.1.1.1");
             StringBuilder text = new StringBuilder(eff.serversDisplay())
                     .append(" (")
                     .append(eff.sourceLabel())

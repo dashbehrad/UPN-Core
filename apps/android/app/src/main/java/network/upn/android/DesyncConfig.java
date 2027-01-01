@@ -11,7 +11,7 @@ import java.util.Locale;
  *
  * <p>The defaults and the validation rules mirror {@code internal/desync} in
  * the Go core (defaults: auto, split at the SNI bytes, fake SNI
- * www.google.com, TTL 3, DNS 9.9.9.9). {@link #validate()} gives the settings
+ * www.google.com, TTL 3, DNS 1.1.1.1). {@link #validate()} gives the settings
  * screen an immediate inline error; the Go core's
  * {@code Mobile.normalizeDesyncConfigJSON} stays the authority on Save.
  *
@@ -38,7 +38,7 @@ public final class DesyncConfig {
     public static final String DEFAULT_SPLIT_MODE = SPLIT_SNI;
     public static final String DEFAULT_FAKE_SNI = "www.google.com";
     public static final int DEFAULT_TTL = 3;
-    public static final String DEFAULT_DNS = "9.9.9.9";
+    public static final String DEFAULT_DNS = "1.1.1.1";
     /** Chunk size used by "chunk" without a ":N" suffix. */
     public static final int DEFAULT_CHUNK_SIZE = 35;
     public static final int MAX_CHUNK_SIZE = 255;
@@ -50,7 +50,7 @@ public final class DesyncConfig {
     static final String ERROR_TTL = "TTL must be a whole number between 1 and 255.";
     static final String ERROR_SPLIT = "Unsupported split mode. Use SNI, Random, Chunk (1-255), First byte or None.";
     static final String ERROR_FAKE_SNI = "Fake SNI must be a hostname such as www.google.com (not an IP address, no spaces).";
-    static final String ERROR_DNS = "DNS must be an IPv4 address such as 9.9.9.9.";
+    static final String ERROR_DNS = "DNS must be an IPv4 address such as 1.1.1.1.";
 
     public String mode = DEFAULT_MODE;
     public String splitMode = DEFAULT_SPLIT_MODE;
@@ -69,7 +69,7 @@ public final class DesyncConfig {
         this.dns = dns;
     }
 
-    /** Auto, split at the SNI bytes, fake SNI www.google.com, TTL 3, DNS 9.9.9.9. */
+    /** Auto, split at the SNI bytes, fake SNI www.google.com, TTL 3, DNS 1.1.1.1. */
     public static DesyncConfig defaults() {
         return new DesyncConfig();
     }

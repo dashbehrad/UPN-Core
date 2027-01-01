@@ -1270,12 +1270,31 @@ public class UpnVpnService extends VpnService {
             // there is no IPv6 address, no IPv6 route and no allowFamily(AF_INET6),
             // so the kernel assigns no IPv6 address and apps use IPv4 through the
             // tunnel. DNS servers go through the tunnel (server gateway / :53 proxy).
+            //
+            // Desync: the core's user-space stack is IPv4-only as well, but the
+            // interface additionally captures IPv6 into a black-hole sink
+            // address (fd00:7570:6e::2, ::/0 or 2000::/3 with Bypass LAN) and
+            // the TUN reader drops it, so IPv6 traffic on mobile networks with
+            // native IPv6 cannot bypass Desync through the physical network.
+            final boolean desync = desyncMode;
             Builder builder = new Builder();
-            builder.setSession("UPN");
+            builder.setSession(desync ? "UPN Desync" : "UPN");
             builder.setMtu(WebrtcInterfacePolicy.effectiveMtu(mtu, tunnelPrefs.getMtu()));
             builder.addAddress(vpnIp, 32);
             for (String cidr : WebrtcInterfacePolicy.routes(bypassLan, ROUTED_IPV4)) {
                 addRouteCidr(builder, cidr);
+            }
+            if (desync) {
+                try {
+                    builder.addAddress(IPV6_SINK_ADDRESS, 128);
+                    if (bypassLan) {
+                        builder.addRoute("2000::", 3);
+                    } else {
+                        builder.addRoute("::", 0);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Desync IPv6 leak protection route could not be added: " + e.getMessage());
+                }
             }
             for (String server : WebrtcInterfacePolicy.dnsServers(dnsServers)) {
                 builder.addDnsServer(server);

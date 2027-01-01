@@ -31,7 +31,7 @@ public class DesyncSettingsFormTest {
         assertEquals("sni", r.config.splitMode);
         assertEquals("www.google.com", r.config.fakeSni);
         assertEquals(3, r.config.ttl);
-        assertEquals("9.9.9.9", r.config.dns);
+        assertEquals("1.1.1.1", r.config.dns);
     }
 
     @Test

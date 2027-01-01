@@ -529,7 +529,7 @@ mod tests {
                 "split_mode": "sni",
                 "fake_sni": "www.google.com",
                 "ttl": 3,
-                "dns": "9.9.9.9"
+                "dns": "1.1.1.1"
             })
         );
     }

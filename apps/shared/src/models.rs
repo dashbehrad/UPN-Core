@@ -117,13 +117,13 @@ fn default_desync_ttl() -> u8 {
 }
 
 fn default_desync_dns() -> String {
-    "9.9.9.9".to_string()
+    "1.1.1.1".to_string()
 }
 
 /// `get_desync` / `set_desync` payload: the Desync (DPI bypass) configuration
 /// of the Go core (`desync.Config`). Defaults mirror `desync.DefaultConfig`:
 /// mode "auto", split mode "sni", fake SNI "www.google.com", TTL 3, DNS
-/// "9.9.9.9".
+/// "1.1.1.1".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesyncSettings {
     /// What happens to the ClientHello: "auto", "split", "disorder", "fake"
@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(d.split_mode, "sni");
         assert_eq!(d.fake_sni, "www.google.com");
         assert_eq!(d.ttl, 3);
-        assert_eq!(d.dns, "9.9.9.9");
+        assert_eq!(d.dns, "1.1.1.1");
         // The serialized shape is what set_desync expects.
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(
@@ -620,7 +620,7 @@ mod tests {
                 "split_mode": "sni",
                 "fake_sni": "www.google.com",
                 "ttl": 3,
-                "dns": "9.9.9.9"
+                "dns": "1.1.1.1"
             })
         );
         // A get_desync response with every field present decodes to the same.
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(partial.ttl, 7);
         assert_eq!(partial.split_mode, "sni");
         assert_eq!(partial.fake_sni, "www.google.com");
-        assert_eq!(partial.dns, "9.9.9.9");
+        assert_eq!(partial.dns, "1.1.1.1");
         let empty: DesyncSettings = serde_json::from_str("{}").expect("empty desync");
         assert_eq!(empty, DesyncSettings::default());
     }

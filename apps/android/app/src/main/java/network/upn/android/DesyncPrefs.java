@@ -12,7 +12,7 @@ import android.content.SharedPreferences;
  * never writes a value the core rejected, so the connection can only ever read
  * settings the core accepts. A missing or corrupt stored value reads back as
  * the defaults (auto, split at the SNI bytes, www.google.com, TTL 3,
- * 9.9.9.9), the same values as {@code Mobile.defaultDesyncConfigJSON()}.
+ * 1.1.1.1), the same values as {@code Mobile.defaultDesyncConfigJSON()}.
  */
 public final class DesyncPrefs {
     private static final String PREFS = "upn_desync_settings";

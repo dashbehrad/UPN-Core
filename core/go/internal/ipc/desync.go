@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,7 +81,18 @@ func (s *Server) testDesync(payload json.RawMessage) testDesyncResult {
 	if testDesyncTLSConfig != nil {
 		tlsCfg = testDesyncTLSConfig(host)
 	}
-	rtt, err := desync.TestTLSWithConfig(ctx, cfg, dialer.DialContext, host, port, tlsCfg)
+	// A hostname is resolved with the DNS server of the Desync settings (the
+	// test socket is unprotected and does not follow the system resolver);
+	// the handshake still uses the hostname as ServerName.
+	addr, err := desync.ResolveHost(ctx, cfg.DNS, host)
+	if err != nil {
+		return testDesyncResult{OK: false, Detail: err.Error()}
+	}
+	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, target)
+	}
+	rtt, err := desync.TestTLSWithConfig(ctx, cfg, dial, host, port, tlsCfg)
 	if err != nil {
 		return testDesyncResult{OK: false, Detail: err.Error()}
 	}

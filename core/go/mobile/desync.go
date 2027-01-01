@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -213,7 +214,7 @@ func parseDesyncConfig(configJSON string) (desync.Config, error) {
 
 // DefaultDesyncConfigJSON returns the default Desync settings of the Android
 // app as normalized JSON ({"mode":"auto","split_mode":"sni",
-// "fake_sni":"www.google.com","ttl":3,"dns":"9.9.9.9"}).
+// "fake_sni":"www.google.com","ttl":3,"dns":"1.1.1.1"}).
 func DefaultDesyncConfigJSON() string {
 	b, err := json.Marshal(desync.DefaultConfigForGOOS("android"))
 	if err != nil {
@@ -478,7 +479,18 @@ func TestDesync(configJSON string, host string, port int, timeoutMs int) string 
 	if testDesyncTLSConfig != nil {
 		tlsCfg = testDesyncTLSConfig(host)
 	}
-	rtt, err := desync.TestTLSWithConfig(ctx, cfg, dialer.DialContext, host, port, tlsCfg)
+	// A hostname is resolved with the DNS server of the Desync settings; the
+	// handshake still uses the hostname as ServerName.
+	addr, err := desync.ResolveHost(ctx, cfg.DNS, host)
+	if err != nil {
+		res.Detail = err.Error()
+		return finish()
+	}
+	target := net.JoinHostPort(addr.String(), strconv.Itoa(port))
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, target)
+	}
+	rtt, err := desync.TestTLSWithConfig(ctx, cfg, dial, host, port, tlsCfg)
 	if err != nil {
 		res.Detail = err.Error()
 		return finish()

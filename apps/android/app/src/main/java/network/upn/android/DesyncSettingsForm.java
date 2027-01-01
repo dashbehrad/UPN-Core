@@ -43,7 +43,7 @@ final class DesyncSettingsForm {
      * @param chunkText   chunk size text, only read when splitChoice is "chunk"
      * @param fakeSniText the fake SNI field
      * @param ttlText     the TTL field (empty = default 3)
-     * @param dnsText     the DNS field (empty = default 9.9.9.9)
+     * @param dnsText     the DNS field (empty = default 1.1.1.1)
      */
     static Result build(String mode, String splitChoice, String chunkText, String fakeSniText,
             String ttlText, String dnsText) {

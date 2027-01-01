@@ -22,7 +22,7 @@ public class DesyncPrefsTest {
         assertEquals("sni", cfg.splitMode);
         assertEquals("www.google.com", cfg.fakeSni);
         assertEquals(3, cfg.ttl);
-        assertEquals("9.9.9.9", cfg.dns);
+        assertEquals("1.1.1.1", cfg.dns);
         assertTrue(prefs.isEnabled());
         assertEquals(cfg.toJson(), prefs.getConfigJson());
     }
@@ -33,12 +33,12 @@ public class DesyncPrefsTest {
         raw.putRaw("desync_config", "{not json");
         DesyncPrefs prefs = new DesyncPrefs(raw);
         assertEquals("auto", prefs.getConfig().mode);
-        assertEquals("9.9.9.9", prefs.getConfig().dns);
+        assertEquals("1.1.1.1", prefs.getConfig().dns);
         raw.putRaw("desync_config", "{\"mode\":\"fake\",\"ttl\":0,\"dns\":\"\"}");
         DesyncConfig cfg = prefs.getConfig();
         assertEquals("fake", cfg.mode);
         assertEquals(3, cfg.ttl);
-        assertEquals("9.9.9.9", cfg.dns);
+        assertEquals("1.1.1.1", cfg.dns);
     }
 
     @Test

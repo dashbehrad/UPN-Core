@@ -17,7 +17,7 @@ public class DesyncConfigTest {
         assertEquals("sni", c.splitMode);
         assertEquals("www.google.com", c.fakeSni);
         assertEquals(3, c.ttl);
-        assertEquals("9.9.9.9", c.dns);
+        assertEquals("1.1.1.1", c.dns);
         assertNull(c.validate());
     }
 
@@ -37,7 +37,7 @@ public class DesyncConfigTest {
         assertEquals("sni", c.splitMode);
         assertEquals("www.google.com", c.fakeSni);
         assertEquals(3, c.ttl);
-        assertEquals("9.9.9.9", c.dns);
+        assertEquals("1.1.1.1", c.dns);
         assertNull(c.validate());
     }
 
@@ -61,7 +61,7 @@ public class DesyncConfigTest {
         assertEquals("sni", c.splitMode);
         assertEquals("www.google.com", c.fakeSni);
         assertEquals(3, c.ttl);
-        assertEquals("9.9.9.9", c.dns);
+        assertEquals("1.1.1.1", c.dns);
     }
 
     @Test
@@ -165,7 +165,7 @@ public class DesyncConfigTest {
         assertEquals("sni", n.splitMode);
         assertEquals("www.google.com", n.fakeSni);
         assertEquals(3, n.ttl);
-        assertEquals("9.9.9.9", n.dns);
+        assertEquals("1.1.1.1", n.dns);
         // Validation still sees the bad values of the original.
         assertNotNull(new DesyncConfig("  FAKE ", " SNI ", "  ", 0, "  ").validate());
     }
@@ -175,6 +175,6 @@ public class DesyncConfigTest {
         assertEquals("sni", c.splitMode);
         assertEquals("www.google.com", c.fakeSni);
         assertEquals(3, c.ttl);
-        assertEquals("9.9.9.9", c.dns);
+        assertEquals("1.1.1.1", c.dns);
     }
 }
