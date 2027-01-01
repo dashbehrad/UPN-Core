@@ -20,6 +20,29 @@ included in UPN-Core, and UPN-Core's own code remains under the Apache
 License, Version 2.0. UPN-Core does not use the name or logo of that project,
 and is not affiliated with or endorsed by it.
 
+UPN 2.0's Desync mode, the DPI bypass for the TLS ClientHello on Windows and
+Android (core/go/internal/desync), is based on the methods of:
+
+    xvzc/spoofdpi
+    https://github.com/xvzc/spoofdpi
+    (Apache-2.0)
+
+Its user-space TCP/IP stack uses gVisor's netstack:
+
+    google/gvisor
+    https://github.com/google/gvisor
+    (Apache-2.0)
+
+The socket-level fake and disorder approach is informed by:
+
+    hufrea/byedpi
+    https://github.com/hufrea/byedpi
+    (MIT)
+
+No code was copied from ByeDPI; its methods were re-implemented for
+UPN-Core. spoofdpi and gVisor are Apache-2.0 projects, and the Desync code
+in UPN-Core is original Go written for this repository.
+
 Third-party components
 ----------------------
 
