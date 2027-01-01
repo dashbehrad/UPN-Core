@@ -54,8 +54,11 @@ type Shaper struct {
 	rawConn *net.UDPConn
 
 	// writeMu serialises the shaped writes (prelude, fragments of one
-	// message, the TTL change). It is never taken by ReadFrom.
-	writeMu sync.Mutex
+	// message, the TTL change). Non-handshake writes (STUN, application
+	// data) take the read side for the duration of the syscall only: they
+	// never observe the temporarily lowered TTL of the fake, and they do
+	// not wait for one another. It is never taken by ReadFrom.
+	writeMu sync.RWMutex
 	// preludeSent is set once junk and fake have been sent for this
 	// connection.
 	preludeSent bool
@@ -124,7 +127,10 @@ func (s *Shaper) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
 func (s *Shaper) WriteTo(p []byte, addr net.Addr) (int, error) {
 	rec, isHandshake := parseHandshakeRecord(p)
 	if !isHandshake {
-		return s.conn.WriteTo(p, addr)
+		s.writeMu.RLock()
+		n, err := s.conn.WriteTo(p, addr)
+		s.writeMu.RUnlock()
+		return n, err
 	}
 	// Copy: the caller may reuse p as soon as WriteTo returns, while the
 	// fragments may be held for reordering.
@@ -155,6 +161,8 @@ func (s *Shaper) WriteTo(p []byte, addr net.Addr) (int, error) {
 // socket's allocation-free path.
 func (s *Shaper) WriteToAddrPort(p []byte, addr netip.AddrPort) (int, error) {
 	if _, ok := parseHandshakeRecord(p); !ok {
+		s.writeMu.RLock()
+		defer s.writeMu.RUnlock()
 		if rw, ok := s.conn.(interface {
 			WriteToAddrPort([]byte, netip.AddrPort) (int, error)
 		}); ok {

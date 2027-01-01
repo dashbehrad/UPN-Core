@@ -9,8 +9,9 @@ import (
 )
 
 // setTTL sets the IPv4 TTL of the wrapped socket to ttl and returns a
-// function that restores the previous value. The shaper's writeMu is held
-// by the caller, so no other shaped write can observe the low TTL.
+// function that restores the previous value. The caller holds the write side
+// of the shaper's writeMu for the whole low-TTL window, so no shaped write
+// and no non-handshake write (which takes the read side) can observe it.
 func (s *Shaper) setTTL(ttl int) (func(), error) {
 	raw, err := s.rawConn.SyscallConn()
 	if err != nil {
