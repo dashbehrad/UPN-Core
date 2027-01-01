@@ -420,6 +420,9 @@ async fn tui_loop(
         if let Ok(dn) = ipc.get_dns().await {
             app.dns = dn;
         }
+        if let Ok(ds) = ipc.get_desync().await {
+            app.desync = ds;
+        }
 
         terminal.draw(|f| ui::draw(f, app))?;
 

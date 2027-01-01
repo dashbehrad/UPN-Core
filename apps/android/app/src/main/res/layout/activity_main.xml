@@ -626,20 +626,48 @@
                             android:textStyle="bold" />
 
                         <TextView
+                            android:id="@+id/connectionModeTitle"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
-                            android:text="VPN Tunnel — WebRTC"
+                            android:text="Desync — DPI bypass"
                             android:textColor="@color/text_primary"
                             android:textSize="17sp"
                             android:textStyle="bold" />
 
+                        <RadioGroup
+                            android:id="@+id/connectionModeGroup"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:orientation="vertical">
+
+                            <RadioButton
+                                android:id="@+id/connectionModeDesync"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Desync (default — no server needed)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/connectionModeTun"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="WebRTC TUN (needs a upn://v2 profile)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+                        </RadioGroup>
+
                         <TextView
+                            android:id="@+id/connectionModeDescription"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
                             android:lineSpacingMultiplier="1.3"
-                            android:text="Android captures all device IPv4 traffic with its VPN service. Packets are carried to your UPN server over WebRTC (UDP) only; the server assigns a private IPv4 address and NATs traffic to the internet. Old upn://v1 profiles are no longer supported: reissue a upn://v2 profile from the server."
+                            android:text="Desync splits the TLS ClientHello so DPI cannot block the connection. It works without a server or a profile. WebRTC TUN sends all IPv4 traffic to your UPN server over WebRTC (UDP) and needs an imported upn://v2 profile. Android captures all device IPv4 traffic with its VPN service in both modes; old upn://v1 profiles are no longer supported."
                             android:textColor="@color/text_muted"
                             android:textSize="13sp" />
 
@@ -649,9 +677,375 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
                             android:fontFamily="monospace"
-                            android:text="Tunnel transport: WebRTC (UDP)"
+                            android:text="Selected mode: Desync (DPI bypass, no server)"
                             android:textColor="@color/accent_cyan"
                             android:textSize="12sp" />
+                    </LinearLayout>
+                </com.example.liquidglass.LiquidGlassView>
+
+                <!-- UPN 2.0 Desync (spoofdpi-style DPI bypass) settings -->
+                <com.example.liquidglass.LiquidGlassView
+                    style="@style/GlassCard"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:padding="18dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:letterSpacing="0.1"
+                            android:text="Desync"
+                            android:textColor="@color/text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <CheckBox
+                            android:id="@+id/desyncEnable"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:buttonTint="@color/accent_cyan"
+                            android:text="Enable Desync (DPI bypass without a server)"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="Mode"
+                            android:textColor="@color/text_muted"
+                            android:textSize="13sp" />
+
+                        <RadioGroup
+                            android:id="@+id/desyncModeGroup"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:orientation="vertical">
+
+                            <RadioButton
+                                android:id="@+id/desyncModeAuto"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Auto (recommended)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncModeSplit"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Split"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncModeDisorder"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Disorder"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncModeFake"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Fake"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncModeOff"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Off (no bypass)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+                        </RadioGroup>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="Split mode"
+                            android:textColor="@color/text_muted"
+                            android:textSize="13sp" />
+
+                        <RadioGroup
+                            android:id="@+id/desyncSplitGroup"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:orientation="vertical">
+
+                            <RadioButton
+                                android:id="@+id/desyncSplitSni"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="SNI (cut at the server name)"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncSplitRandom"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Random"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncSplitChunk"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="Chunk"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncSplitFirstByte"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="First byte"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+
+                            <RadioButton
+                                android:id="@+id/desyncSplitNone"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:buttonTint="@color/accent_cyan"
+                                android:text="None"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+                        </RadioGroup>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Chunk size"
+                                android:textColor="@color/text_muted"
+                                android:textSize="13sp" />
+
+                            <EditText
+                                android:id="@+id/desyncChunkSizeInput"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="end"
+                                android:hint="35"
+                                android:importantForAutofill="no"
+                                android:inputType="number"
+                                android:maxLength="3"
+                                android:paddingHorizontal="10dp"
+                                android:paddingVertical="6dp"
+                                android:singleLine="true"
+                                android:textColor="@color/text_primary"
+                                android:textColorHint="@color/text_muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Fake SNI"
+                                android:textColor="@color/text_muted"
+                                android:textSize="13sp" />
+
+                            <EditText
+                                android:id="@+id/desyncFakeSniInput"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="end"
+                                android:hint="www.google.com"
+                                android:importantForAutofill="no"
+                                android:inputType="textNoSuggestions|textUri"
+                                android:maxLength="253"
+                                android:paddingHorizontal="10dp"
+                                android:paddingVertical="6dp"
+                                android:singleLine="true"
+                                android:textColor="@color/text_primary"
+                                android:textColorHint="@color/text_muted"
+                                android:textSize="13sp" />
+
+                            <com.example.liquidglass.LiquidGlassButton
+                                android:id="@+id/desyncFakeSniSaveButton"
+                                style="@style/GlassButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:text="Save"
+                                android:textColor="@color/text_primary"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="TTL"
+                                android:textColor="@color/text_muted"
+                                android:textSize="13sp" />
+
+                            <EditText
+                                android:id="@+id/desyncTtlInput"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="end"
+                                android:hint="3"
+                                android:importantForAutofill="no"
+                                android:inputType="number"
+                                android:maxLength="3"
+                                android:paddingHorizontal="10dp"
+                                android:paddingVertical="6dp"
+                                android:singleLine="true"
+                                android:textColor="@color/text_primary"
+                                android:textColorHint="@color/text_muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="DNS"
+                                android:textColor="@color/text_muted"
+                                android:textSize="13sp" />
+
+                            <EditText
+                                android:id="@+id/desyncDnsInput"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="10dp"
+                                android:layout_weight="1"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="end"
+                                android:hint="9.9.9.9"
+                                android:importantForAutofill="no"
+                                android:inputType="textNoSuggestions|textVisiblePassword"
+                                android:maxLength="15"
+                                android:paddingHorizontal="10dp"
+                                android:paddingVertical="6dp"
+                                android:singleLine="true"
+                                android:textColor="@color/text_primary"
+                                android:textColorHint="@color/text_muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:lineSpacingMultiplier="1.3"
+                            android:text="Desync splits the first TLS ClientHello of every connection so DPI cannot recognise it, and works without a UPN server. Auto picks the best strategy for this device, Split only cuts the hello, Disorder sends some segments late, Fake sends a fake hello for the Fake SNI first, and Off sends the hello untouched. Fake SNI is the name put in the fake hello (for example www.google.com); TTL 1-255 is how far the fake segments may travel; DNS is the IPv4 resolver written to the VPN interface (default 9.9.9.9, for example 1.1.1.1 or 8.8.8.8). Press Save to validate and store the settings; they apply on the next connect. Test runs a real TLS handshake through the desync dialer and is only available while the VPN is disconnected."
+                            android:textColor="@color/text_muted"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:orientation="horizontal">
+
+                            <com.example.liquidglass.LiquidGlassButton
+                                android:id="@+id/desyncSaveButton"
+                                style="@style/GlassPrimaryButton"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="Save Desync settings"
+                                android:textColor="@color/button_text_dark"
+                                android:textSize="14sp" />
+
+                            <com.example.liquidglass.LiquidGlassButton
+                                android:id="@+id/desyncTestButton"
+                                style="@style/GlassButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:text="Test"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/desyncTestResult"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:fontFamily="monospace"
+                            android:lineSpacingMultiplier="1.2"
+                            android:textSize="12sp"
+                            android:visibility="gone" />
+
+                        <TextView
+                            android:id="@+id/desyncFeedback"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:accessibilityLiveRegion="polite"
+                            android:lineSpacingMultiplier="1.2"
+                            android:textSize="12sp"
+                            android:visibility="gone" />
                     </LinearLayout>
                 </com.example.liquidglass.LiquidGlassView>
 
@@ -1242,7 +1636,7 @@
                                 android:layout_weight="1"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:text="1.0"
+                                android:text="2.0"
                                 android:textColor="@color/text_primary"
                                 android:textSize="13sp" />
                         </LinearLayout>
@@ -1266,7 +1660,7 @@
                                 android:layout_weight="1"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:text="WebRTC (IPv4 over UDP)"
+                                android:text="Desync (DPI bypass) + WebRTC TUN"
                                 android:textColor="@color/text_primary"
                                 android:textSize="13sp" />
                         </LinearLayout>

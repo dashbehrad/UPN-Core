@@ -2990,7 +2990,7 @@ checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
 
 [[package]]
 name = "upn-desktop"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "iced",
  "iced_wgpu",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "upn-shared"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "libc",
  "rand",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "upn-terminal"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "clap",
  "crossterm",

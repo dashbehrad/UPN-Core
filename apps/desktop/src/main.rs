@@ -14,13 +14,20 @@ use iced_wgpu::glass::{GlassSpec, Spring};
 use upn_shared::configuration::{is_v2_uri, validate_v2_uri};
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
-    ConnectionMode, Language, Localizer, MetricsSnapshot, ProfileSummary, StatsSnapshot,
-    StatusSnapshot,
+    ConnectionMode, ConnectionState, DesyncSettings, DesyncTestResult, Language, Localizer,
+    MetricsSnapshot, ProfileSummary, StatsSnapshot, StatusSnapshot,
 };
 
 use crate::ui::home::{HomeCallbacks, HomeView, PingDisplay, PingOutcome};
-use crate::ui::settings::AppPreferences;
+use crate::ui::settings::{AppPreferences, DesyncFeedback, DesyncTestOutcome};
 use crate::ui::Page;
+
+/// Target of the Desync "Test" button: a real TLS handshake through the Desync
+/// dialer to a well-known host. The core applies the same defaults for empty
+/// values and clamps the timeout to 1000..15000 ms.
+const DESYNC_TEST_HOST: &str = "www.google.com";
+const DESYNC_TEST_PORT: u16 = 443;
+const DESYNC_TEST_TIMEOUT_MS: u32 = 5000;
 
 fn preferences_path() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
@@ -81,6 +88,15 @@ fn parse_split_selected(input: &str) -> Vec<String> {
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+/// Parses the TTL input of the Desync card: a whole number in 1..=255, the
+/// range the core accepts (`desync.ErrInvalidTTL`).
+fn parse_desync_ttl(input: &str) -> Option<u8> {
+    match input.trim().parse::<u8>() {
+        Ok(ttl) if ttl >= 1 => Some(ttl),
+        _ => None,
+    }
 }
 
 fn is_core_unavailable_message(message: &str) -> bool {
@@ -283,6 +299,16 @@ struct UpnDesktopApp {
     split_selected_input: String,
     split_input_touched: bool,
     clienthello: String,
+    /// Desync (DPI bypass) form state, loaded from `get_desync` and edited in
+    /// the Desync card. `desync_dirty` is set by any edit so the one-second
+    /// poll does not overwrite what the user is typing.
+    desync: DesyncSettings,
+    desync_ttl_input: String,
+    desync_dirty: bool,
+    desync_saving: bool,
+    desync_testing: bool,
+    desync_test: Option<DesyncTestOutcome>,
+    desync_feedback: Option<DesyncFeedback>,
     retry_requested: bool,
     retry_pending: bool,
     retry_attempts: u32,
@@ -321,6 +347,15 @@ enum Message {
     SaveSplit,
     SelectClientHello(String),
     ClientHelloResult(Result<upn_shared::ClientHelloState, String>),
+    DesyncModeChanged(String),
+    DesyncSplitModeChanged(String),
+    DesyncFakeSniChanged(String),
+    DesyncTtlChanged(String),
+    DesyncDnsChanged(String),
+    SaveDesync,
+    DesyncSaved(Result<DesyncSettings, String>),
+    TestDesync,
+    DesyncTested(Result<DesyncTestResult, String>),
     Ping,
     PingFinished(Result<upn_shared::PingResult, String>),
     SearchChanged(String),
@@ -341,6 +376,7 @@ enum Message {
         Result<Vec<ProfileSummary>, String>,
         Result<StatsSnapshot, String>,
         Option<upn_shared::ClientHelloState>,
+        Option<DesyncSettings>,
     ),
     ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
@@ -372,6 +408,13 @@ impl UpnDesktopApp {
             split_selected_input: String::new(),
             split_input_touched: false,
             clienthello: "auto".to_string(),
+            desync: DesyncSettings::default(),
+            desync_ttl_input: DesyncSettings::default().ttl.to_string(),
+            desync_dirty: false,
+            desync_saving: false,
+            desync_testing: false,
+            desync_test: None,
+            desync_feedback: None,
             retry_requested: false,
             retry_pending: false,
             retry_attempts: 0,
@@ -472,18 +515,20 @@ impl UpnDesktopApp {
                                 Err(msg.clone()),
                                 Err(msg),
                                 None,
+                                None,
                             );
                         }
                         let mt = ipc.get_metrics().await.map_err(|e| e.to_string());
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
                         let stt = ipc.get_stats().await.map_err(|e| e.to_string());
                         let ch = ipc.get_clienthello().await.ok();
-                        (st, mt, pr, stt, ch)
+                        let ds = ipc.get_desync().await.ok();
+                        (st, mt, pr, stt, ch, ds)
                     },
-                    |(st, mt, pr, stt, ch)| Message::Polled(st, mt, pr, stt, ch),
+                    |(st, mt, pr, stt, ch, ds)| Message::Polled(st, mt, pr, stt, ch, ds),
                 );
             }
-            Message::Polled(st, mt, pr, stt, ch) => {
+            Message::Polled(st, mt, pr, stt, ch, ds) => {
                 let core_ok = st.is_ok();
                 let status_err = st.as_ref().err().cloned();
                 let was_connected = self.status.state.is_operational();
@@ -535,6 +580,14 @@ impl UpnDesktopApp {
                 if let Some(c) = ch {
                     if !c.clienthello.is_empty() {
                         self.clienthello = c.clienthello;
+                    }
+                }
+                if let Some(d) = ds {
+                    // Load the Desync settings on start (and follow changes made
+                    // elsewhere) unless the user is editing the card.
+                    if !self.desync_dirty {
+                        self.desync_ttl_input = d.ttl.to_string();
+                        self.desync = d;
                     }
                 }
                 if core_ok {
@@ -753,6 +806,99 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
+            Message::DesyncModeChanged(mode) => {
+                self.desync.mode = mode;
+                self.desync_edited();
+            }
+            Message::DesyncSplitModeChanged(mode) => {
+                self.desync.split_mode = mode;
+                self.desync_edited();
+            }
+            Message::DesyncFakeSniChanged(value) => {
+                self.desync.fake_sni = value;
+                self.desync_edited();
+            }
+            Message::DesyncTtlChanged(value) => {
+                self.desync_ttl_input = value;
+                self.desync_edited();
+            }
+            Message::DesyncDnsChanged(value) => {
+                self.desync.dns = value;
+                self.desync_edited();
+            }
+            Message::SaveDesync => {
+                if self.desync_saving || self.desync_testing {
+                    return Task::none();
+                }
+                // The TTL input is free text while editing; validate it here so
+                // the core never sees a value it would only reject.
+                let ttl = match parse_desync_ttl(&self.desync_ttl_input) {
+                    Some(ttl) => ttl,
+                    None => {
+                        self.desync_feedback = Some(DesyncFeedback::Error(
+                            Localizer::new(self.lang)
+                                .t("settings.desync_ttl_invalid")
+                                .to_string(),
+                        ));
+                        return Task::none();
+                    }
+                };
+                self.desync.ttl = ttl;
+                self.desync_saving = true;
+                self.desync_feedback = None;
+                let settings = self.desync.clone();
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move { ipc.set_desync(&settings).await.map_err(|e| e.to_string()) },
+                    Message::DesyncSaved,
+                );
+            }
+            Message::DesyncSaved(result) => {
+                self.desync_saving = false;
+                match result {
+                    Ok(saved) => {
+                        // The core answers with the stored (normalized) config.
+                        self.desync_ttl_input = saved.ttl.to_string();
+                        self.desync = saved;
+                        self.desync_dirty = false;
+                        self.desync_feedback = Some(DesyncFeedback::Saved);
+                    }
+                    Err(err) => self.desync_feedback = Some(DesyncFeedback::Error(err)),
+                }
+            }
+            Message::TestDesync => {
+                if self.desync_saving || self.desync_testing || self.desync_test_blocked() {
+                    return Task::none();
+                }
+                self.desync_testing = true;
+                self.desync_test = None;
+                let ipc = self.ipc.clone();
+                return Task::perform(
+                    async move {
+                        ipc.test_desync(DESYNC_TEST_HOST, DESYNC_TEST_PORT, DESYNC_TEST_TIMEOUT_MS)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DesyncTested,
+                );
+            }
+            Message::DesyncTested(result) => {
+                self.desync_testing = false;
+                self.desync_test = Some(match result {
+                    Ok(r) if r.ok => DesyncTestOutcome::Success {
+                        rtt_ms: r.rtt_ms,
+                        detail: r.detail,
+                    },
+                    Ok(r) => DesyncTestOutcome::Failure {
+                        detail: if r.detail.is_empty() {
+                            "test failed".to_string()
+                        } else {
+                            r.detail
+                        },
+                    },
+                    Err(err) => DesyncTestOutcome::Failure { detail: err },
+                });
+            }
             Message::SearchChanged(q) => self.search_query = q,
             Message::UriChanged(u) => self.uri_input = u,
             Message::PasswordChanged(p) => self.password_input = p,
@@ -912,6 +1058,13 @@ impl UpnDesktopApp {
                     split_mode: &self.status.split_mode,
                     split_selected_input: &self.split_selected_input,
                     clienthello: &self.clienthello,
+                    desync: &self.desync,
+                    desync_ttl_input: &self.desync_ttl_input,
+                    desync_saving: self.desync_saving,
+                    desync_testing: self.desync_testing,
+                    desync_test_blocked: self.desync_test_blocked(),
+                    desync_test: self.desync_test.as_ref(),
+                    desync_feedback: self.desync_feedback.as_ref(),
                     prefs: &self.prefs,
                     feedback: self.feedback.as_deref(),
                 },
@@ -923,6 +1076,13 @@ impl UpnDesktopApp {
                     on_toggle_tray: Box::new(Message::ToggleTray),
                     on_toggle_reconnect: Box::new(Message::ToggleReconnect),
                     on_select_clienthello: Box::new(Message::SelectClientHello),
+                    on_desync_mode: Box::new(Message::DesyncModeChanged),
+                    on_desync_split_mode: Box::new(Message::DesyncSplitModeChanged),
+                    on_desync_fake_sni: Box::new(Message::DesyncFakeSniChanged),
+                    on_desync_ttl: Box::new(Message::DesyncTtlChanged),
+                    on_desync_dns: Box::new(Message::DesyncDnsChanged),
+                    on_desync_test: Message::TestDesync,
+                    on_desync_save: Message::SaveDesync,
                 },
             ),
         };
@@ -954,7 +1114,25 @@ impl UpnDesktopApp {
 
     fn connect_material(&self) -> ui::glass::GlassMaterial {
         let has_profile = self.profiles.iter().any(|p| p.active);
-        ui::home::connect_material(self.status.state, has_profile)
+        // Desync needs no profile, so its Connect toggle is actionable without one.
+        let can_connect = has_profile || self.status.mode == ConnectionMode::Desync;
+        ui::home::connect_material(self.status.state, can_connect)
+    }
+
+    /// Test is refused while a session is active or starting: `test_desync`
+    /// dials through an unprotected socket outside the tunnel.
+    fn desync_test_blocked(&self) -> bool {
+        self.status.state.is_operational()
+            || self.status.state.is_in_progress()
+            || self.status.state == ConnectionState::Disconnecting
+    }
+
+    /// Any edit of the Desync card: keep the poll from overwriting the form and
+    /// drop the now stale Test / Saved feedback.
+    fn desync_edited(&mut self) {
+        self.desync_dirty = true;
+        self.desync_feedback = None;
+        self.desync_test = None;
     }
 
     /// Expands the glass droplet out of the Connect toggle when it is pressed.
@@ -989,7 +1167,6 @@ impl UpnDesktopApp {
     }
 
     fn connect_actionable(&self) -> bool {
-        use upn_shared::ConnectionState;
         match self.status.state {
             ConnectionState::Connected | ConnectionState::DataPlaneOperational => true,
             ConnectionState::Connecting
@@ -998,7 +1175,7 @@ impl UpnDesktopApp {
             | ConnectionState::Authenticated
             | ConnectionState::Reconnecting => true,
             ConnectionState::Disconnected | ConnectionState::Error => {
-                self.profiles.iter().any(|p| p.active)
+                self.profiles.iter().any(|p| p.active) || self.status.mode == ConnectionMode::Desync
             }
             ConnectionState::Disconnecting => false,
         }
@@ -1080,5 +1257,19 @@ mod startup_tests {
         assert!(!should(true, Backends::all()));
         assert!(!should(false, Backends::GL));
         assert!(!should(false, Backends::DX12));
+    }
+
+    #[test]
+    fn desync_ttl_accepts_only_the_range_the_core_allows() {
+        assert_eq!(parse_desync_ttl("3"), Some(3));
+        assert_eq!(parse_desync_ttl(" 255 "), Some(255));
+        assert_eq!(parse_desync_ttl("1"), Some(1));
+        // 0 and 256 are outside 1..=255 (ErrInvalidTTL in the core).
+        assert_eq!(parse_desync_ttl("0"), None);
+        assert_eq!(parse_desync_ttl("256"), None);
+        assert_eq!(parse_desync_ttl("-3"), None);
+        assert_eq!(parse_desync_ttl(""), None);
+        assert_eq!(parse_desync_ttl("abc"), None);
+        assert_eq!(parse_desync_ttl("3.5"), None);
     }
 }

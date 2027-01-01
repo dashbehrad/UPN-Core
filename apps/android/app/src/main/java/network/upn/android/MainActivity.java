@@ -92,6 +92,37 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private TextView transportActive;
 
+    // UPN 2.0 connection mode selector (Desync is the default on first run).
+    private TextView connectionModeTitle;
+    private RadioGroup connectionModeGroup;
+    private RadioButton connectionModeDesync;
+    private RadioButton connectionModeTun;
+    private TextView connectionModeDescription;
+
+    // UPN 2.0 Desync (spoofdpi-style DPI bypass) settings.
+    private CheckBox desyncEnable;
+    private RadioGroup desyncModeGroup;
+    private RadioButton desyncModeAuto;
+    private RadioButton desyncModeSplit;
+    private RadioButton desyncModeDisorder;
+    private RadioButton desyncModeFake;
+    private RadioButton desyncModeOff;
+    private RadioGroup desyncSplitGroup;
+    private RadioButton desyncSplitSni;
+    private RadioButton desyncSplitRandom;
+    private RadioButton desyncSplitChunk;
+    private RadioButton desyncSplitFirstByte;
+    private RadioButton desyncSplitNone;
+    private EditText desyncChunkSizeInput;
+    private EditText desyncFakeSniInput;
+    private LiquidGlassButton desyncFakeSniSaveButton;
+    private EditText desyncTtlInput;
+    private EditText desyncDnsInput;
+    private LiquidGlassButton desyncSaveButton;
+    private LiquidGlassButton desyncTestButton;
+    private TextView desyncTestResult;
+    private TextView desyncFeedback;
+
     private RadioGroup splitModeGroup;
     private RadioButton splitAll;
     private RadioButton splitSelected;
@@ -120,6 +151,16 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private boolean dnsLoadingForm = false;
     private boolean dnsPendingApply = false;
     private long dnsPendingRevision = 0;
+
+    private TunnelPrefs tunnelPrefs;
+    /** True while the mode widgets are being set from code, so their listeners stay quiet. */
+    private boolean connectionModeSyncing = false;
+    /** True while the Desync form is being filled from the stored settings. */
+    private boolean desyncLoadingForm = false;
+    private boolean desyncTestRunning = false;
+    private boolean desyncSaving = false;
+    /** True while the "Test is disabled" note is what desyncTestResult shows. */
+    private boolean desyncBlockedHintShown = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -173,6 +214,35 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         transportActive = findViewById(R.id.transportActive);
 
+        connectionModeTitle = findViewById(R.id.connectionModeTitle);
+        connectionModeGroup = findViewById(R.id.connectionModeGroup);
+        connectionModeDesync = findViewById(R.id.connectionModeDesync);
+        connectionModeTun = findViewById(R.id.connectionModeTun);
+        connectionModeDescription = findViewById(R.id.connectionModeDescription);
+
+        desyncEnable = findViewById(R.id.desyncEnable);
+        desyncModeGroup = findViewById(R.id.desyncModeGroup);
+        desyncModeAuto = findViewById(R.id.desyncModeAuto);
+        desyncModeSplit = findViewById(R.id.desyncModeSplit);
+        desyncModeDisorder = findViewById(R.id.desyncModeDisorder);
+        desyncModeFake = findViewById(R.id.desyncModeFake);
+        desyncModeOff = findViewById(R.id.desyncModeOff);
+        desyncSplitGroup = findViewById(R.id.desyncSplitGroup);
+        desyncSplitSni = findViewById(R.id.desyncSplitSni);
+        desyncSplitRandom = findViewById(R.id.desyncSplitRandom);
+        desyncSplitChunk = findViewById(R.id.desyncSplitChunk);
+        desyncSplitFirstByte = findViewById(R.id.desyncSplitFirstByte);
+        desyncSplitNone = findViewById(R.id.desyncSplitNone);
+        desyncChunkSizeInput = findViewById(R.id.desyncChunkSizeInput);
+        desyncFakeSniInput = findViewById(R.id.desyncFakeSniInput);
+        desyncFakeSniSaveButton = findViewById(R.id.desyncFakeSniSaveButton);
+        desyncTtlInput = findViewById(R.id.desyncTtlInput);
+        desyncDnsInput = findViewById(R.id.desyncDnsInput);
+        desyncSaveButton = findViewById(R.id.desyncSaveButton);
+        desyncTestButton = findViewById(R.id.desyncTestButton);
+        desyncTestResult = findViewById(R.id.desyncTestResult);
+        desyncFeedback = findViewById(R.id.desyncFeedback);
+
         splitModeGroup = findViewById(R.id.splitModeGroup);
         splitAll = findViewById(R.id.splitAll);
         splitSelected = findViewById(R.id.splitSelected);
@@ -193,7 +263,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         tunnelSaveButton = findViewById(R.id.tunnelSaveButton);
         tunnelFeedback = findViewById(R.id.tunnelFeedback);
 
-        final TunnelPrefs tunnelPrefs = new TunnelPrefs(this);
+        tunnelPrefs = new TunnelPrefs(this);
         int storedMtu = tunnelPrefs.getMtu();
         if (storedMtu > 0) {
             vpnMtuInput.setText(String.valueOf(storedMtu));
@@ -280,7 +350,59 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         });
         splitSelectAppsButton.setOnClickListener(v -> showSplitAppPicker(splitPrefs));
 
+        // UPN 2.0 connection mode: Desync (the Android default while nothing was
+        // saved) or WebRTC TUN. The stored choice is shown as-is; Desync is only
+        // the fallback for "nothing saved", so an explicit choice is never
+        // overwritten. A change is stored when the user makes it and applies on
+        // the next connect.
+        applyConnectionModeToUi(tunnelPrefs.getConnectionMode());
+        connectionModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            if (connectionModeSyncing) {
+                return;
+            }
+            onConnectionModeChosen(checkedId == R.id.connectionModeTun
+                    ? ConnectionModes.MODE_TUN
+                    : ConnectionModes.MODE_DESYNC);
+        });
+        desyncEnable.setOnCheckedChangeListener((buttonView, checked) -> {
+            if (connectionModeSyncing || desyncLoadingForm) {
+                return;
+            }
+            onConnectionModeChosen(checked ? ConnectionModes.MODE_DESYNC : ConnectionModes.MODE_TUN);
+        });
+
+        // Desync settings: nothing is written on a keystroke; Save validates the
+        // whole form through the Go core and only then stores it.
+        TextWatcher desyncWatcher = new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                onDesyncFormEdited();
+            }
+        };
+        desyncChunkSizeInput.addTextChangedListener(desyncWatcher);
+        desyncFakeSniInput.addTextChangedListener(desyncWatcher);
+        desyncTtlInput.addTextChangedListener(desyncWatcher);
+        desyncDnsInput.addTextChangedListener(desyncWatcher);
+        desyncModeGroup.setOnCheckedChangeListener((group, checkedId) -> onDesyncFormEdited());
+        desyncSplitGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            updateDesyncFieldState();
+            onDesyncFormEdited();
+        });
+        desyncFakeSniSaveButton.setOnClickListener(v -> onDesyncSaveClicked());
+        desyncSaveButton.setOnClickListener(v -> onDesyncSaveClicked());
+        desyncTestButton.setOnClickListener(v -> onDesyncTestClicked());
+        loadDesyncForm(new DesyncPrefs(this).getConfig());
+
         updateTransportStatus();
+        updateDesyncTestButton(TunnelState.get());
 
         // iOS 26-style tab bar (QWEA0/Liquid-Glass-Android LiquidGlassTabBar): the
         // selected tab is marked by a real glass droplet. A tap selects the tab
@@ -422,6 +544,17 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private void refreshHome() {
         Profile profile = store.active();
+        if (tunnelPrefs != null && ConnectionModes.isDesync(tunnelPrefs.getConnectionMode())) {
+            // Desync needs no profile and no server: the home card describes the
+            // DPI bypass instead of an imported configuration.
+            heroProfileName.setText(UpnVpnService.DESYNC_PROFILE_NAME);
+            heroEndpoint.setText("Ready — connects without a profile or server");
+            cardProfileName.setText(UpnVpnService.DESYNC_PROFILE_NAME);
+            rowEndpoint.setText(profile == null ? "—" : profile.endpoint + " (not used in Desync mode)");
+            rowPeer.setText("Desync — DPI bypass (no server)");
+            clientIdWarning.setVisibility(View.GONE);
+            return;
+        }
         if (profile == null) {
             heroProfileName.setText("No profile selected");
             heroEndpoint.setText("Import a configuration to get started");
@@ -566,6 +699,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         refreshDnsActiveDisplay();
         handlePendingDnsResult(snapshot);
         updateTransportStatus();
+        updateDesyncTestButton(snapshot);
     }
 
     private void notifyTunnelSettingsChanged() {
@@ -750,8 +884,331 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     }
 
     private void updateTransportStatus() {
-        if (transportActive != null) {
-            transportActive.setText("Tunnel transport: WebRTC (UDP)");
+        if (transportActive == null) {
+            return;
+        }
+        TunnelState.Snapshot snapshot = TunnelState.get();
+        boolean desyncSelected = tunnelPrefs != null
+                && ConnectionModes.isDesync(tunnelPrefs.getConnectionMode());
+        if (TunnelState.isOperational(snapshot.status)) {
+            transportActive.setText(UpnVpnService.TRANSPORT_DESYNC.equals(snapshot.transport)
+                    ? "Tunnel transport: Desync (DPI bypass, no server)"
+                    : "Tunnel transport: WebRTC (UDP)");
+        } else if (desyncSelected) {
+            transportActive.setText("Selected mode: Desync (DPI bypass, no server)");
+        } else {
+            transportActive.setText("Selected mode: WebRTC TUN (UDP)");
+        }
+    }
+
+    // ---- UPN 2.0 connection mode and Desync settings ----
+
+    /** Shows a connection mode in the Connection Mode card and the Desync enable box. */
+    private void applyConnectionModeToUi(String mode) {
+        if (connectionModeTitle == null) {
+            return;
+        }
+        connectionModeSyncing = true;
+        try {
+            String m = ConnectionModes.normalize(mode);
+            boolean desync = ConnectionModes.isDesync(m);
+            if (desync) {
+                connectionModeDesync.setChecked(true);
+            } else {
+                connectionModeTun.setChecked(true);
+            }
+            desyncEnable.setChecked(desync);
+            connectionModeTitle.setText(desync ? "Desync — DPI bypass" : "WebRTC TUN — WebRTC (UDP)");
+            connectionModeDescription.setText(ConnectionModes.description(m));
+        } finally {
+            connectionModeSyncing = false;
+        }
+        updateTransportStatus();
+    }
+
+    /**
+     * The user picked a connection mode (radio button or the Desync enable box).
+     * The choice is stored as the user made it; Desync is only the default while
+     * nothing was saved. An active tunnel keeps its mode until the next connect.
+     */
+    private void onConnectionModeChosen(String mode) {
+        String m = ConnectionModes.normalize(mode);
+        tunnelPrefs.setConnectionMode(m);
+        // The enable box of the Desync card is the same switch as the mode
+        // selector; keep the Desync preference in step with it.
+        new DesyncPrefs(this).setEnabled(ConnectionModes.isDesync(m));
+        applyConnectionModeToUi(m);
+        refreshHome();
+        if (TunnelState.isActive(TunnelState.get().status)) {
+            Toast.makeText(this, "Connection mode saved. Disconnect and reconnect to apply.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** A new edit makes the previous Save result or Test result stale. */
+    private void onDesyncFormEdited() {
+        if (desyncLoadingForm) {
+            return;
+        }
+        desyncBlockedHintShown = false;
+        if (desyncFeedback != null) {
+            desyncFeedback.setVisibility(View.GONE);
+        }
+        if (desyncTestResult != null) {
+            desyncTestResult.setVisibility(View.GONE);
+        }
+    }
+
+    /** Fills the Desync form from a stored configuration. */
+    private void loadDesyncForm(DesyncConfig cfg) {
+        DesyncConfig c = cfg == null ? DesyncConfig.defaults() : cfg;
+        desyncLoadingForm = true;
+        try {
+            selectDesyncMode(c.mode);
+            selectDesyncSplit(DesyncSettingsForm.splitChoiceOf(c));
+            desyncChunkSizeInput.setText(String.valueOf(DesyncSettingsForm.chunkSizeOf(c)));
+            desyncFakeSniInput.setText(c.fakeSni);
+            desyncTtlInput.setText(String.valueOf(c.ttl));
+            desyncDnsInput.setText(c.dns);
+            updateDesyncFieldState();
+        } finally {
+            desyncLoadingForm = false;
+        }
+    }
+
+    private void selectDesyncMode(String mode) {
+        String m = mode == null ? "" : mode.trim().toLowerCase(Locale.ROOT);
+        if (DesyncConfig.MODE_SPLIT.equals(m)) {
+            desyncModeSplit.setChecked(true);
+        } else if (DesyncConfig.MODE_DISORDER.equals(m)) {
+            desyncModeDisorder.setChecked(true);
+        } else if (DesyncConfig.MODE_FAKE.equals(m)) {
+            desyncModeFake.setChecked(true);
+        } else if (DesyncConfig.MODE_OFF.equals(m)) {
+            desyncModeOff.setChecked(true);
+        } else {
+            desyncModeAuto.setChecked(true);
+        }
+    }
+
+    /** The Desync mode picked in the form. */
+    private String selectedDesyncMode() {
+        int id = desyncModeGroup.getCheckedRadioButtonId();
+        if (id == R.id.desyncModeSplit) {
+            return DesyncConfig.MODE_SPLIT;
+        }
+        if (id == R.id.desyncModeDisorder) {
+            return DesyncConfig.MODE_DISORDER;
+        }
+        if (id == R.id.desyncModeFake) {
+            return DesyncConfig.MODE_FAKE;
+        }
+        if (id == R.id.desyncModeOff) {
+            return DesyncConfig.MODE_OFF;
+        }
+        return DesyncConfig.MODE_AUTO;
+    }
+
+    private void selectDesyncSplit(String choice) {
+        if (DesyncConfig.SPLIT_RANDOM.equals(choice)) {
+            desyncSplitRandom.setChecked(true);
+        } else if (DesyncSettingsForm.SPLIT_CHOICE_CHUNK.equals(choice)) {
+            desyncSplitChunk.setChecked(true);
+        } else if (DesyncConfig.SPLIT_FIRST_BYTE.equals(choice)) {
+            desyncSplitFirstByte.setChecked(true);
+        } else if (DesyncConfig.SPLIT_NONE.equals(choice)) {
+            desyncSplitNone.setChecked(true);
+        } else {
+            desyncSplitSni.setChecked(true);
+        }
+    }
+
+    /** The split mode radio picked in the form ("chunk" when the Chunk radio is on). */
+    private String selectedDesyncSplitChoice() {
+        int id = desyncSplitGroup.getCheckedRadioButtonId();
+        if (id == R.id.desyncSplitRandom) {
+            return DesyncConfig.SPLIT_RANDOM;
+        }
+        if (id == R.id.desyncSplitChunk) {
+            return DesyncSettingsForm.SPLIT_CHOICE_CHUNK;
+        }
+        if (id == R.id.desyncSplitFirstByte) {
+            return DesyncConfig.SPLIT_FIRST_BYTE;
+        }
+        if (id == R.id.desyncSplitNone) {
+            return DesyncConfig.SPLIT_NONE;
+        }
+        return DesyncConfig.SPLIT_SNI;
+    }
+
+    /** The chunk size only matters for the Chunk split mode. */
+    private void updateDesyncFieldState() {
+        if (desyncChunkSizeInput == null) {
+            return;
+        }
+        boolean chunk = DesyncSettingsForm.SPLIT_CHOICE_CHUNK.equals(selectedDesyncSplitChoice());
+        desyncChunkSizeInput.setEnabled(chunk);
+        desyncChunkSizeInput.setAlpha(chunk ? 1f : 0.45f);
+    }
+
+    private DesyncSettingsForm.Result readDesyncForm() {
+        return DesyncSettingsForm.build(
+                selectedDesyncMode(),
+                selectedDesyncSplitChoice(),
+                desyncChunkSizeInput.getText().toString(),
+                desyncFakeSniInput.getText().toString(),
+                desyncTtlInput.getText().toString(),
+                desyncDnsInput.getText().toString());
+    }
+
+    private void showDesyncFeedback(String message, boolean success) {
+        if (desyncFeedback == null) {
+            return;
+        }
+        desyncFeedback.setText(message);
+        desyncFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
+        desyncFeedback.setVisibility(View.VISIBLE);
+    }
+
+    /**
+     * Validates the Desync form (TTL, DNS, fake SNI, split mode) and stores it
+     * only after the Go core normalised it. Invalid input shows an inline error
+     * and leaves the stored settings untouched. The "Save" button next to the
+     * fake SNI field runs the same save, so a new SNI is stored the same way.
+     */
+    private void onDesyncSaveClicked() {
+        if (desyncSaving) {
+            return;
+        }
+        DesyncSettingsForm.Result result = readDesyncForm();
+        if (!result.isValid()) {
+            showDesyncFeedback(result.error, false);
+            return;
+        }
+        final String candidate = result.config.toJson();
+        final DesyncPrefs prefs = new DesyncPrefs(this);
+        desyncSaving = true;
+        desyncSaveButton.setEnabled(false);
+        desyncSaveButton.setAlpha(0.6f);
+        desyncFakeSniSaveButton.setEnabled(false);
+        desyncFakeSniSaveButton.setAlpha(0.6f);
+        showDesyncFeedback("Validating Desync settings…", true);
+        new Thread(() -> {
+            try {
+                final String normalized = prefs.save(candidate, WebrtcBridge::normalizeDesyncConfigJson);
+                final DesyncConfig saved = DesyncConfig.fromJson(normalized);
+                runOnUiThread(() -> {
+                    finishDesyncSave();
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    loadDesyncForm(saved);
+                    boolean active = TunnelState.isActive(TunnelState.get().status);
+                    showDesyncFeedback(active
+                            ? "Saved. Disconnect and reconnect to apply."
+                            : "Saved. Applies on the next Desync connect.", true);
+                });
+            } catch (final DesyncPrefs.InvalidConfigException e) {
+                runOnUiThread(() -> {
+                    finishDesyncSave();
+                    if (!isFinishing() && !isDestroyed()) {
+                        showDesyncFeedback(e.getMessage(), false);
+                    }
+                });
+            } catch (final Throwable t) {
+                runOnUiThread(() -> {
+                    finishDesyncSave();
+                    if (!isFinishing() && !isDestroyed()) {
+                        showDesyncFeedback("Could not save Desync settings: " + t.getMessage(), false);
+                    }
+                });
+            }
+        }, "upn-desync-save").start();
+    }
+
+    private void finishDesyncSave() {
+        desyncSaving = false;
+        desyncSaveButton.setEnabled(true);
+        desyncSaveButton.setAlpha(1f);
+        desyncFakeSniSaveButton.setEnabled(true);
+        desyncFakeSniSaveButton.setAlpha(1f);
+    }
+
+    /**
+     * "Test": runs a real TLS handshake to www.google.com:443 through the Go
+     * core's desync dialer and shows the round-trip time or the failure detail.
+     * It dials outside the VPN interface, so it is blocked while the VPN is
+     * connected (the socket would otherwise loop back into the tunnel).
+     */
+    private void onDesyncTestClicked() {
+        if (desyncTestRunning) {
+            return;
+        }
+        TunnelState.Snapshot snapshot = TunnelState.get();
+        if (TunnelState.isActive(snapshot.status)) {
+            showDesyncFeedback("Disconnect first: Test dials outside the VPN interface and cannot run while the tunnel is up.", false);
+            return;
+        }
+        DesyncSettingsForm.Result result = readDesyncForm();
+        if (!result.isValid()) {
+            showDesyncFeedback(result.error, false);
+            return;
+        }
+        final String json = result.config.toJson();
+        desyncTestRunning = true;
+        desyncBlockedHintShown = false;
+        updateDesyncTestButton(snapshot);
+        desyncTestResult.setVisibility(View.GONE);
+        showDesyncFeedback("Testing a TLS handshake to www.google.com:443 through the desync dialer…", true);
+        new Thread(() -> {
+            String raw = null;
+            String failure = null;
+            try {
+                raw = WebrtcBridge.testDesync(json, "www.google.com", 443, 5000L);
+            } catch (Throwable t) {
+                failure = t.getMessage() == null ? String.valueOf(t) : t.getMessage();
+            }
+            final DesyncTestResult outcome = raw != null
+                    ? DesyncTestResult.parse(raw)
+                    : DesyncTestResult.fromFailure(failure);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                desyncTestRunning = false;
+                desyncBlockedHintShown = false;
+                updateDesyncTestButton(TunnelState.get());
+                desyncFeedback.setVisibility(View.GONE);
+                desyncTestResult.setVisibility(View.VISIBLE);
+                desyncTestResult.setTextColor(color(outcome.ok ? R.color.status_success : R.color.status_error));
+                desyncTestResult.setText(outcome.summary());
+            });
+        }, "upn-desync-test").start();
+    }
+
+    /**
+     * Test needs an unprotected socket, so the button is disabled (with a note)
+     * while the VPN is connected and only enabled again after a disconnect.
+     */
+    private void updateDesyncTestButton(TunnelState.Snapshot snapshot) {
+        if (desyncTestButton == null) {
+            return;
+        }
+        boolean blocked = snapshot != null && TunnelState.isActive(snapshot.status);
+        boolean enabled = !blocked && !desyncTestRunning;
+        desyncTestButton.setEnabled(enabled);
+        desyncTestButton.setAlpha(enabled ? 1f : 0.5f);
+        if (desyncTestRunning) {
+            return;
+        }
+        if (blocked) {
+            desyncBlockedHintShown = true;
+            desyncTestResult.setVisibility(View.VISIBLE);
+            desyncTestResult.setTextColor(color(R.color.text_muted));
+            desyncTestResult.setText("Test is disabled while the VPN is connected. Disconnect, then press Test.");
+        } else if (desyncBlockedHintShown) {
+            desyncBlockedHintShown = false;
+            desyncTestResult.setVisibility(View.GONE);
+            desyncTestResult.setText("");
         }
     }
 
@@ -984,6 +1441,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         TunnelState.Snapshot snapshot = TunnelState.get();
         if (TunnelState.isActive(snapshot.status)) {
             startService(new Intent(this, UpnVpnService.class).setAction(UpnVpnService.ACTION_DISCONNECT));
+            return;
+        }
+        if (ConnectionModes.isDesync(tunnelPrefs.getConnectionMode())) {
+            // Desync (UPN 2.0 DPI bypass) needs no profile and no server.
+            maybeRequestNotificationsThenConnect();
             return;
         }
         Profile profile = store.active();

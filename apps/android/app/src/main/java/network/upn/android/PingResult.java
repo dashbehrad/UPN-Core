@@ -18,6 +18,8 @@ final class PingResult {
     static final String NOT_CONNECTED = "Not connected";
     /** The ping button was pressed while the tunnel is still connecting. */
     static final String CONNECTING = "Still connecting…";
+    /** The ping button was pressed in Desync mode, which has no tunnel session to ping. */
+    static final String NOT_AVAILABLE_DESYNC = "Ping is only available in WebRTC TUN mode";
     /** The ping did not complete within {@link #TIMEOUT_MS}. */
     static final String TIMEOUT = "Ping timed out";
     /** The ping failed for another reason. */

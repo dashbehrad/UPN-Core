@@ -1,3 +1,24 @@
+# UPN 2.0 — Change summary
+## v2.0 — 2027-01-01: Desync connection mode (DPI bypass) for Windows and Android, default mode, Desync settings UI
+### Go core
+- `internal/desync`: TLS ClientHello parser/builder, fake ClientHello with padding extension, split strategies (`sni`, `random`, `chunk:N`, `first-byte`, `none`), disorder sender (TTL=1 lazy segments), fake prefix (Linux/Android `vmsplice`/`splice`, Windows overlapped `TransmitFile`), per-OS TTL, `Dialer`/`Conn` that shapes only the first ClientHello of a TCP connection, configurable `dns` (default `9.9.9.9`), `DefaultConfigForGOOS` (Windows `auto` → `disorder`), `TestTLS`.
+- `internal/desynctun`: gVisor netstack between the TUN device and the desync dialer; TCP forwarder, UDP relay with 60 s idle, QUIC long-header flow to :443 dropped silently.
+- `controller`: `ModeDesync` (TUN 198.18.0.1/30, gateway 198.18.0.2, MTU 1280, DNS from the Desync settings), outbound sockets bound to the physical interface, `StageDesync`/`StageTUNFailed`, `Status.Transport = "desync"`, default mode Desync on Windows and Android when nothing is saved (stored in `endpoint-memory.json`).
+- `ipc`: `get_desync`, `set_desync`, `test_desync`.
+- `mobile`: `ConnectDesync`/`DesyncSession` (TUN fed by the app, outbound sockets protected with `VpnService.protect`), `DefaultDesyncConfigJSON`, `NormalizeDesyncConfigJSON`, `TestDesync`.
+- `CoreVersion` 2.0. Attribution in `NOTICE` and README for spoofdpi (Apache-2.0), gVisor (Apache-2.0) and ByeDPI (MIT, reference only).
+### Desktop and terminal (Rust, workspace 2.0.0)
+- `ConnectionMode::Desync`, `TransportMode::Desync`, `DesyncSettings`, `DesyncTestResult`; IPC `get_desync`/`set_desync`/`test_desync`.
+- Settings: mode buttons System Proxy / TUN / Desync and a Desync card (strategy, split point, fake SNI, TTL, DNS, Test, Save) in the liquid-glass style; Home shows Desync without the WebRTC wording and connects without a profile.
+- Terminal UI: `M` cycles System Proxy → TUN → Desync; Settings shows the Desync values.
+### Android (versionName 2.0, versionCode 20000)
+- Connection mode Desync (default on first run, saved choice respected) next to WebRTC TUN; Desync connects without a profile.
+- `UpnVpnService` Desync path: IPv4-only interface 198.18.0.1, MTU 1100–1500 (default 1280), route 0.0.0.0/0, DNS from the settings, no IPv6; TUN reader → `DesyncSession.sendTun`, stack → TUN fd; teardown closes the session.
+- New Desync settings card (enable, strategy, split point + chunk size, fake SNI with Save, TTL, DNS, Save Desync settings, Test disabled while connected).
+- Ping reports "only available in WebRTC TUN mode" in Desync mode.
+### Packaging
+- Windows installer `AppVersion=2.0`, Debian `Version: 2.0`, release workflow default tag `v2.0`, README rewritten for 2.0.
+
 # UPN 1.0 — Change summary
 ## Third v1.0 build — 2026-12-31: Windows TUN firewall fix, Android glass polish, desktop card alignment, MTU up to 1500
 ### Windows TUN: IPv6 firewall rule

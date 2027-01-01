@@ -6,8 +6,8 @@ def keystorePath = System.getenv('UPN_KEYSTORE_PATH')
 def releaseKeystorePassword = System.getenv('UPN_KEYSTORE_PASSWORD')
 def releaseKeyAlias = System.getenv('UPN_KEY_ALIAS')
 def releaseKeyPassword = System.getenv('UPN_KEY_PASSWORD')
-def versionCodeValue = (System.getenv('UPN_VERSION_CODE') ?: '10000').toInteger()
-def versionNameValue = System.getenv('UPN_VERSION_NAME') ?: '1.0'
+def versionCodeValue = (System.getenv('UPN_VERSION_CODE') ?: '20000').toInteger()
+def versionNameValue = System.getenv('UPN_VERSION_NAME') ?: '2.0'
 
 android {
     namespace 'network.upn.android'

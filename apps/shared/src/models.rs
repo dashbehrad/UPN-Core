@@ -46,19 +46,41 @@ impl ConnectionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
-    #[default]
     SystemProxy,
     Tun,
+    /// UPN 2.0 DPI bypass: a local TUN adapter relays traffic through the
+    /// user-space stack and the Desync dialer splits or disguises each TLS
+    /// ClientHello. It needs no profile.
+    ///
+    /// This is the default of the desktop app when nothing is known yet (the
+    /// core's own default on Windows). A mode the core reports is always
+    /// displayed instead, so a saved user choice is never overwritten.
+    #[default]
+    Desync,
+}
+
+impl ConnectionMode {
+    /// Wire name used by the Go core (`get_mode` / `set_mode`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectionMode::SystemProxy => "system_proxy",
+            ConnectionMode::Tun => "tun",
+            ConnectionMode::Desync => "desync",
+        }
+    }
 }
 
 /// Upstream transport used by the core to reach the UPN server. Since M8
 /// WebRTC Direct over UDP is the only transport; the legacy `tcp`/`wss`
-/// variants were removed.
+/// variants were removed. While Desync mode is operational the core reports
+/// `desync`: its data plane is the user-space TUN stack and the Desync
+/// dialer, not a WebRTC session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
     #[default]
     Webrtc,
+    Desync,
 }
 
 impl TransportMode {
@@ -66,8 +88,86 @@ impl TransportMode {
     pub fn as_str(self) -> &'static str {
         match self {
             TransportMode::Webrtc => "webrtc",
+            TransportMode::Desync => "desync",
         }
     }
+}
+
+/// Values accepted by the core for [`DesyncSettings::mode`], in UI order.
+pub const DESYNC_MODES: [&str; 5] = ["auto", "split", "disorder", "fake", "off"];
+/// Preset values offered for [`DesyncSettings::split_mode`]; the core also
+/// accepts `chunk` and `chunk:N` (N 1..255), which the UI keeps as a custom
+/// value if the stored configuration already uses one.
+pub const DESYNC_SPLIT_MODES: [&str; 4] = ["sni", "random", "first-byte", "none"];
+
+fn default_desync_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_desync_split_mode() -> String {
+    "sni".to_string()
+}
+
+fn default_desync_fake_sni() -> String {
+    "www.google.com".to_string()
+}
+
+fn default_desync_ttl() -> u8 {
+    3
+}
+
+fn default_desync_dns() -> String {
+    "9.9.9.9".to_string()
+}
+
+/// `get_desync` / `set_desync` payload: the Desync (DPI bypass) configuration
+/// of the Go core (`desync.Config`). Defaults mirror `desync.DefaultConfig`:
+/// mode "auto", split mode "sni", fake SNI "www.google.com", TTL 3, DNS
+/// "9.9.9.9".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesyncSettings {
+    /// What happens to the ClientHello: "auto", "split", "disorder", "fake"
+    /// or "off".
+    #[serde(default = "default_desync_mode")]
+    pub mode: String,
+    /// Where the ClientHello is cut: "sni", "random", "chunk", "chunk:N",
+    /// "first-byte" or "none".
+    #[serde(default = "default_desync_split_mode")]
+    pub split_mode: String,
+    /// Server name of the fake ClientHello (Auto and Fake modes).
+    #[serde(default = "default_desync_fake_sni")]
+    pub fake_sni: String,
+    /// TTL of the fake prefix and of the disorder segments (1..=255).
+    #[serde(default = "default_desync_ttl")]
+    pub ttl: u8,
+    /// IPv4 resolver handed to the TUN adapter in Desync mode.
+    #[serde(default = "default_desync_dns")]
+    pub dns: String,
+}
+
+impl Default for DesyncSettings {
+    fn default() -> Self {
+        Self {
+            mode: default_desync_mode(),
+            split_mode: default_desync_split_mode(),
+            fake_sni: default_desync_fake_sni(),
+            ttl: default_desync_ttl(),
+            dns: default_desync_dns(),
+        }
+    }
+}
+
+/// `test_desync` payload: outcome of a real TLS handshake through the Desync
+/// dialer with the controller's current settings. Every failure comes back as
+/// `ok: false` with a `detail`, not as an IPC error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DesyncTestResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub rtt_ms: i64,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -446,9 +546,120 @@ mod tests {
         let t: TransportMode = serde_json::from_str("\"webrtc\"").unwrap();
         assert_eq!(t, TransportMode::Webrtc);
         assert_eq!(t.as_str(), "webrtc");
+        // Desync mode reports transport "desync" while it is operational.
+        let d: TransportMode = serde_json::from_str("\"desync\"").unwrap();
+        assert_eq!(d, TransportMode::Desync);
+        assert_eq!(d.as_str(), "desync");
+        assert_eq!(
+            serde_json::to_string(&TransportMode::Desync).unwrap(),
+            "\"desync\""
+        );
         // Legacy transport names are no longer accepted.
         assert!(serde_json::from_str::<TransportMode>("\"wss\"").is_err());
         assert!(serde_json::from_str::<TransportMode>("\"tcp\"").is_err());
+    }
+
+    #[test]
+    fn connection_mode_round_trips_desync_and_keeps_snake_case() {
+        for (name, mode) in [
+            ("system_proxy", ConnectionMode::SystemProxy),
+            ("tun", ConnectionMode::Tun),
+            ("desync", ConnectionMode::Desync),
+        ] {
+            let json = format!("\"{name}\"");
+            let parsed: ConnectionMode = serde_json::from_str(&json).expect(name);
+            assert_eq!(parsed, mode);
+            assert_eq!(parsed.as_str(), name);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+        }
+        // set_mode("desync") is the request the core accepts for Desync.
+        assert_eq!(
+            serde_json::to_string(&ConnectionMode::Desync).unwrap(),
+            "\"desync\""
+        );
+    }
+
+    #[test]
+    fn desync_status_deserializes_without_webrtc_transport() {
+        // Shape of the core's get_status while Desync mode is operational.
+        let raw = r#"{
+            "state": "DataPlaneOperational",
+            "stage": "desync",
+            "active_profile_id": "",
+            "mode": "desync",
+            "transport": "desync",
+            "split_mode": "all",
+            "active_transport": "desync",
+            "exit_node": "",
+            "session_started_at": 0,
+            "local_proxy_addr": "",
+            "last_error": ""
+        }"#;
+        let s: StatusSnapshot = serde_json::from_str(raw).expect("desync status");
+        assert_eq!(s.mode, ConnectionMode::Desync);
+        assert_eq!(s.transport, TransportMode::Desync);
+        assert_eq!(s.active_transport, "desync");
+        assert!(s.state.is_operational());
+        assert_eq!(s.transport.as_str(), "desync");
+    }
+
+    #[test]
+    fn desync_settings_default_to_the_core_defaults() {
+        let d = DesyncSettings::default();
+        assert_eq!(d.mode, "auto");
+        assert_eq!(d.split_mode, "sni");
+        assert_eq!(d.fake_sni, "www.google.com");
+        assert_eq!(d.ttl, 3);
+        assert_eq!(d.dns, "9.9.9.9");
+        // The serialized shape is what set_desync expects.
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "mode": "auto",
+                "split_mode": "sni",
+                "fake_sni": "www.google.com",
+                "ttl": 3,
+                "dns": "9.9.9.9"
+            })
+        );
+        // A get_desync response with every field present decodes to the same.
+        let back: DesyncSettings = serde_json::from_value(json).expect("desync settings");
+        assert_eq!(back, d);
+    }
+
+    #[test]
+    fn desync_settings_fill_missing_fields_with_defaults() {
+        // A core that omits `dns` (omitempty) or a partial object still decodes.
+        let partial: DesyncSettings =
+            serde_json::from_str(r#"{"mode":"fake","ttl":7}"#).expect("partial desync");
+        assert_eq!(partial.mode, "fake");
+        assert_eq!(partial.ttl, 7);
+        assert_eq!(partial.split_mode, "sni");
+        assert_eq!(partial.fake_sni, "www.google.com");
+        assert_eq!(partial.dns, "9.9.9.9");
+        let empty: DesyncSettings = serde_json::from_str("{}").expect("empty desync");
+        assert_eq!(empty, DesyncSettings::default());
+    }
+
+    #[test]
+    fn desync_test_result_deserializes_go_success_and_failure() {
+        let ok: DesyncTestResult =
+            serde_json::from_str(r#"{"ok":true,"rtt_ms":128,"detail":"tls handshake ok"}"#)
+                .expect("desync test success");
+        assert!(ok.ok);
+        assert_eq!(ok.rtt_ms, 128);
+        assert_eq!(ok.detail, "tls handshake ok");
+        let fail: DesyncTestResult =
+            serde_json::from_str(r#"{"ok":false,"rtt_ms":0,"detail":"dial tcp: i/o timeout"}"#)
+                .expect("desync test failure");
+        assert!(!fail.ok);
+        assert_eq!(fail.rtt_ms, 0);
+        assert_eq!(fail.detail, "dial tcp: i/o timeout");
+        let bare: DesyncTestResult = serde_json::from_str("{}").expect("bare result");
+        assert!(!bare.ok);
+        assert_eq!(bare.rtt_ms, 0);
+        assert!(bare.detail.is_empty());
     }
 
     #[test]

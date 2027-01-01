@@ -14,6 +14,7 @@ public final class TunnelPrefs {
     private static final String KEY_BYPASS_LAN = "bypass_lan";
     private static final String KEY_ENDPOINT_LOCK = "endpoint_lock";
     private static final String KEY_CLIENTHELLO = "clienthello_profile";
+    private static final String KEY_CONNECTION_MODE = "connection_mode";
     /** DTLS ClientHello mimicry profiles accepted by the Go core. */
     public static final String CLIENTHELLO_AUTO = "auto";
     public static final String CLIENTHELLO_CHROME = "chrome";
@@ -24,6 +25,11 @@ public final class TunnelPrefs {
 
     public TunnelPrefs(Context context) {
         prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** Test seam: the same logic over any SharedPreferences implementation. */
+    TunnelPrefs(SharedPreferences prefs) {
+        this.prefs = prefs;
     }
 
     /**
@@ -81,6 +87,27 @@ public final class TunnelPrefs {
     /** Stores the ClientHello profile normalized ("auto"/"chrome"/"firefox"/"off"). */
     public void setClientHelloProfile(String profile) {
         prefs.edit().putString(KEY_CLIENTHELLO, normalizeClientHello(profile)).apply();
+    }
+
+    /**
+     * The connection mode the user chose: {@link ConnectionModes#MODE_DESYNC}
+     * or {@link ConnectionModes#MODE_TUN}. When nothing was ever saved the
+     * Android default is returned (Desync); a saved choice is returned as it
+     * is and this getter never writes, so the default can never overwrite it.
+     */
+    public String getConnectionMode() {
+        return ConnectionModes.normalize(prefs.getString(KEY_CONNECTION_MODE, ""));
+    }
+
+    /** True when the user has saved an explicit connection mode choice. */
+    public boolean hasSavedConnectionMode() {
+        String stored = prefs.getString(KEY_CONNECTION_MODE, "");
+        return stored != null && !stored.trim().isEmpty();
+    }
+
+    /** Stores the user's explicit connection mode choice ("desync" or "tun"). */
+    public void setConnectionMode(String mode) {
+        prefs.edit().putString(KEY_CONNECTION_MODE, ConnectionModes.normalize(mode)).apply();
     }
     /**
      * Normalises a ClientHello profile like the Go core's clienthello.Normalize:

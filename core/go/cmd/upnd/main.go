@@ -24,7 +24,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/webrtc"
 )
 
-const CoreVersion = "1.0"
+const CoreVersion = "2.0"
 
 const (
 	defaultMaxPeers       = 250

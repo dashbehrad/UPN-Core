@@ -7,6 +7,7 @@ import java.io.File;
 import java.io.IOException;
 
 import mobile.Config;
+import mobile.DesyncSession;
 import mobile.Events;
 import mobile.Mobile;
 import mobile.Protector;
@@ -45,6 +46,8 @@ final class WebrtcBridge {
     private final VpnService service;
     private final Listener listener;
     private volatile Session session;
+    /** UPN 2.0 Desync session (Mobile.connectDesync), null unless a Desync connect ran. */
+    private volatile DesyncSession desyncSession;
     private volatile boolean closed;
     /** Network key of the active physical network (NetworkKeys.of(...)); empty lets Go derive it. */
     private volatile String networkKey = "";
@@ -74,6 +77,36 @@ final class WebrtcBridge {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    /** Default Desync settings JSON of the Go core (auto, sni, www.google.com, ttl 3, 9.9.9.9). */
+    static String defaultDesyncConfigJson() {
+        try {
+            return Mobile.defaultDesyncConfigJSON();
+        } catch (Throwable t) {
+            Log.w(TAG, "defaultDesyncConfigJSON failed: " + t.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * Validates and normalises Desync settings JSON through the Go core.
+     * Throws when the settings are invalid; the exception message names the
+     * offending field.
+     */
+    static String normalizeDesyncConfigJson(String configJson) throws Exception {
+        return Mobile.normalizeDesyncConfigJSON(configJson == null ? "" : configJson);
+    }
+
+    /**
+     * Runs the "Test" button of the Desync settings: a real TLS handshake to
+     * host:port through the desync dialer, returning the Go core's JSON
+     * {"ok":bool,"rtt_ms":int,"detail":string}. The socket is a plain,
+     * unprotected socket, so it must run while the VPN interface is down.
+     */
+    static String testDesync(String configJson, String host, int port, long timeoutMs) {
+        return Mobile.testDesync(configJson == null ? "" : configJson,
+                host == null ? "" : host, port, timeoutMs);
     }
 
     /**
@@ -106,6 +139,71 @@ final class WebrtcBridge {
      */
     void connect(String profileJson, String localIP, String ifaceName, int ifaceIndex, int ifaceMtu, int mtu)
             throws Exception {
+        Config cfg = baseConfig();
+        cfg.setLocalIP(localIP == null ? "" : localIP);
+        cfg.setInterfaceName(ifaceName == null ? "" : ifaceName);
+        cfg.setInterfaceIndex(ifaceIndex);
+        cfg.setInterfaceMTU(ifaceMtu);
+        cfg.setMTU(mtu);
+        // Endpoint memory: learned per network in the app's private files dir,
+        // with the user's manual endpoint lock from the settings screen.
+        cfg.setMemoryPath(new File(service.getFilesDir(), ENDPOINT_MEMORY_FILE).getAbsolutePath());
+        cfg.setNetworkKey(networkKey);
+        cfg.setEndpointLock(new TunnelPrefs(service).getEndpointLock());
+        cfg.setClientHelloProfile(new TunnelPrefs(service).getClientHelloProfile());
+        Session s = Mobile.connect(profileJson, cfg);
+        session = s;
+        if (closed) {
+            closeSession(s);
+            throw new IOException("WebRTC session closed while connecting.");
+        }
+    }
+
+    /**
+     * Opens a UPN 2.0 Desync session: a user-space TCP/IP stack whose TCP
+     * connections go through the desync dialer (the first TLS ClientHello of
+     * each connection is sent with the configured DPI-bypass strategy) and
+     * whose every TCP and UDP socket is protected with VpnService.protect so it
+     * leaves the device outside the VPN interface. There is no server, no
+     * handshake and no profile: the Go core reports
+     * {@code data_plane_operational} with stage {@code desync} once the stack is
+     * running.
+     *
+     * @param configJson the Desync settings JSON (mode, split_mode, fake_sni, ttl, dns)
+     * @param mtu        the tunnel MTU (0 = the core's 1280 default, clamped 1100..1500)
+     */
+    void connectDesync(String configJson, int mtu) throws Exception {
+        Config cfg = baseConfig();
+        cfg.setMTU(mtu);
+        DesyncSession s = Mobile.connectDesync(cfg, configJson == null ? "" : configJson);
+        desyncSession = s;
+        if (closed) {
+            closeDesyncSession(s);
+            throw new IOException("Desync session closed while connecting.");
+        }
+    }
+
+    /** True while a Desync session (not a WebRTC one) is held by this bridge. */
+    boolean isDesync() {
+        return desyncSession != null;
+    }
+
+    /** The Go core's Desync session counters as JSON ({} when no Desync session is up). */
+    String desyncInfoJson() {
+        DesyncSession s = desyncSession;
+        if (s == null) {
+            return "{}";
+        }
+        try {
+            return s.info();
+        } catch (Throwable t) {
+            Log.w(TAG, "desync info failed: " + t.getMessage());
+            return "{}";
+        }
+    }
+
+    /** The shared callbacks of a session: VpnService.protect, state events and the TUN sink. */
+    private Config baseConfig() {
         Config cfg = new Config();
         cfg.setProtector(new Protector() {
             @Override
@@ -137,23 +235,7 @@ final class WebrtcBridge {
                 }
             }
         });
-        cfg.setLocalIP(localIP == null ? "" : localIP);
-        cfg.setInterfaceName(ifaceName == null ? "" : ifaceName);
-        cfg.setInterfaceIndex(ifaceIndex);
-        cfg.setInterfaceMTU(ifaceMtu);
-        cfg.setMTU(mtu);
-        // Endpoint memory: learned per network in the app's private files dir,
-        // with the user's manual endpoint lock from the settings screen.
-        cfg.setMemoryPath(new File(service.getFilesDir(), ENDPOINT_MEMORY_FILE).getAbsolutePath());
-        cfg.setNetworkKey(networkKey);
-        cfg.setEndpointLock(new TunnelPrefs(service).getEndpointLock());
-        cfg.setClientHelloProfile(new TunnelPrefs(service).getClientHelloProfile());
-        Session s = Mobile.connect(profileJson, cfg);
-        session = s;
-        if (closed) {
-            closeSession(s);
-            throw new IOException("WebRTC session closed while connecting.");
-        }
+        return cfg;
     }
 
     private boolean protectFd(long fd) {
@@ -196,8 +278,17 @@ final class WebrtcBridge {
         }
     }
 
-    /** Sends one IPv4 packet read from the TUN interface into the tun data channel. */
+    /**
+     * Sends one IPv4 packet read from the TUN interface to the active session:
+     * the Desync stack when a Desync session is up, the WebRTC tun data
+     * channel otherwise.
+     */
     void sendTun(byte[] packet) throws Exception {
+        DesyncSession d = desyncSession;
+        if (d != null) {
+            d.sendTun(packet);
+            return;
+        }
         Session s = session;
         if (s == null) {
             throw new IOException("WebRTC session is not connected.");
@@ -279,6 +370,9 @@ final class WebrtcBridge {
         Session s = session;
         session = null;
         closeSession(s);
+        DesyncSession d = desyncSession;
+        desyncSession = null;
+        closeDesyncSession(d);
     }
 
     private static void closeSession(Session s) {
@@ -289,6 +383,17 @@ final class WebrtcBridge {
             s.close();
         } catch (Throwable t) {
             Log.w(TAG, "session close failed: " + t.getMessage());
+        }
+    }
+
+    private static void closeDesyncSession(DesyncSession s) {
+        if (s == null) {
+            return;
+        }
+        try {
+            s.close();
+        } catch (Throwable t) {
+            Log.w(TAG, "desync session close failed: " + t.getMessage());
         }
     }
 }

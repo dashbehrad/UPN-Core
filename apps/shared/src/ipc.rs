@@ -8,9 +8,9 @@ use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
 use crate::models::{
-    ClientHelloState, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
-    EndpointMemorySnapshot, MetricsSnapshot, ModeInfo, PingResult, ProfileSummary, StatsSnapshot,
-    StatusSnapshot,
+    ClientHelloState, ConnectionMode, CoreVersionInfo, DesyncSettings, DesyncTestResult,
+    DiagnosticCheck, DnsConfig, DnsState, EndpointMemorySnapshot, MetricsSnapshot, ModeInfo,
+    PingResult, ProfileSummary, StatsSnapshot, StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -18,6 +18,21 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The daemon's `ping` does three control-channel probes with 2s timeouts
 /// each, so it can take up to ~6 seconds before it answers.
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// `test_desync` runs a real TLS handshake and the core clamps its own timeout
+/// to 15 s, so the IPC deadline has to sit above that.
+const DESYNC_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Request body of `set_desync`: the core unmarshals it straight into
+/// `desync.Config`, so the field names are the struct's own.
+fn desync_payload(settings: &DesyncSettings) -> Value {
+    serde_json::to_value(settings).unwrap_or_else(|_| json!({}))
+}
+
+/// Request body of `test_desync`. The core fills in defaults for empty host,
+/// zero port and zero timeout and clamps the timeout to 1000..15000 ms.
+fn desync_test_payload(host: &str, port: u16, timeout_ms: u32) -> Value {
+    json!({ "host": host, "port": port, "timeout_ms": timeout_ms })
+}
 
 async fn exchange<S>(mut stream: S, encoded: &[u8]) -> Result<String>
 where
@@ -420,6 +435,39 @@ impl IpcClient {
         self.call("get_mode", json!({})).await
     }
 
+    /// The Desync (DPI bypass) configuration (`get_desync`): strategy, split
+    /// mode, fake SNI, TTL and the TUN DNS. The core always answers with a
+    /// complete, valid configuration.
+    pub async fn get_desync(&self) -> Result<DesyncSettings> {
+        self.call("get_desync", json!({})).await
+    }
+
+    /// Store the Desync configuration (`set_desync`). The core validates it
+    /// (an invalid value comes back as an IPC error with a message) and
+    /// refuses the change while a connection is active, so the running stack
+    /// keeps the settings it started with. Returns the stored configuration.
+    pub async fn set_desync(&self, settings: &DesyncSettings) -> Result<DesyncSettings> {
+        self.call("set_desync", desync_payload(settings)).await
+    }
+
+    /// Try a real TLS handshake to `host:port` through the Desync dialer with
+    /// the controller's current Desync settings (`test_desync`). Success and
+    /// failure both come back as a result (`ok`, `rtt_ms`, `detail`); only a
+    /// broken IPC link is an `Err`.
+    pub async fn test_desync(
+        &self,
+        host: &str,
+        port: u16,
+        timeout_ms: u32,
+    ) -> Result<DesyncTestResult> {
+        self.call_with_timeout(
+            "test_desync",
+            desync_test_payload(host, port, timeout_ms),
+            DESYNC_TEST_TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn run_diagnostics(&self) -> Result<Vec<DiagnosticCheck>> {
         self.call("run_diagnostics", json!({})).await
     }
@@ -451,6 +499,46 @@ mod tests {
         assert_eq!(
             mac,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn desync_payload_uses_the_go_config_field_names() {
+        let settings = DesyncSettings {
+            mode: "disorder".into(),
+            split_mode: "chunk:20".into(),
+            fake_sni: "example.com".into(),
+            ttl: 5,
+            dns: "1.1.1.1".into(),
+        };
+        assert_eq!(
+            desync_payload(&settings),
+            json!({
+                "mode": "disorder",
+                "split_mode": "chunk:20",
+                "fake_sni": "example.com",
+                "ttl": 5,
+                "dns": "1.1.1.1"
+            })
+        );
+        // The default settings produce the core's default object.
+        assert_eq!(
+            desync_payload(&DesyncSettings::default()),
+            json!({
+                "mode": "auto",
+                "split_mode": "sni",
+                "fake_sni": "www.google.com",
+                "ttl": 3,
+                "dns": "9.9.9.9"
+            })
+        );
+    }
+
+    #[test]
+    fn desync_test_payload_carries_host_port_and_timeout() {
+        assert_eq!(
+            desync_test_payload("www.google.com", 443, 5000),
+            json!({ "host": "www.google.com", "port": 443, "timeout_ms": 5000 })
         );
     }
 

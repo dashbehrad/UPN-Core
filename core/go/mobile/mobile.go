@@ -36,8 +36,8 @@ import (
 )
 
 // CoreVersion is the product version reported by Version. It matches upnd's
-// CoreVersion and the product version (1.0).
-const CoreVersion = "1.0"
+// CoreVersion and the product version (2.0).
+const CoreVersion = "2.0"
 
 // Version returns the core version.
 func Version() string { return CoreVersion }

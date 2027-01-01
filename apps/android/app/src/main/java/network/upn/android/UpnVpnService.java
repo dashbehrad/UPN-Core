@@ -138,9 +138,23 @@ public class UpnVpnService extends VpnService {
     // is a WebRTC session owned by WebrtcBridge: the TUN interface carries only
     // IPv4, and packets flow TUN <-> bridge.sendTun / bridge TunSink.
     static final String TRANSPORT_WEBRTC = "webrtc";
+    /** Transport name reported while a Desync (UPN 2.0 DPI bypass) session is up. */
+    static final String TRANSPORT_DESYNC = "desync";
+    /**
+     * IPv4 address of the VPN interface in Desync mode. The Go core's
+     * user-space stack answers for every destination (the adapter is the
+     * machine's default route), so the address only has to be a private,
+     * non-routable one; 198.18.0.1 is the benchmark range the desktop
+     * adapter of Desync mode also uses (198.18.0.1/30 there).
+     */
+    private static final String DESYNC_VPN_IP = "198.18.0.1";
+    /** Name shown for a Desync session in the UI and the notification. */
+    static final String DESYNC_PROFILE_NAME = "Desync (DPI bypass)";
     private volatile boolean ipv4Only = false;
     private volatile WebrtcBridge bridge;
     private volatile boolean webrtcEstablished = false;
+    /** True while the active tunnel is a Desync session (UPN 2.0 DPI bypass). */
+    private volatile boolean desyncMode = false;
     private volatile String webrtcLocalIp = "";
     private volatile String webrtcIfaceName = "";
     private volatile int webrtcIfaceIndex = 0;
@@ -215,8 +229,12 @@ public class UpnVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // Connection mode: Desync (UPN 2.0 DPI bypass, the Android default)
+        // works without a server and therefore without a profile; WebRTC TUN
+        // needs an imported upn://v2 profile.
+        final String mode = new TunnelPrefs(this).getConnectionMode();
         Profile profile = new ProfileStore(this).active();
-        if (profile == null) {
+        if (!ConnectionModes.isDesync(mode) && profile == null) {
             startForegroundNotification("UPN");
             TunnelState.update(s -> {
                 s.status = TunnelState.Status.ERROR;
@@ -226,7 +244,7 @@ public class UpnVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startTunnel(profile);
+        startTunnel(profile, mode);
         return START_STICKY;
     }
 
@@ -244,13 +262,21 @@ public class UpnVpnService extends VpnService {
         WebrtcBridge b = bridge;
         boolean running;
         boolean established;
+        boolean desync;
         synchronized (lock) {
             running = active && !stopping;
             established = webrtcEstablished;
+            desync = desyncMode;
         }
         if (!running || b == null) {
             publishPingFailure(PingResult.NOT_CONNECTED);
             stopIfIdle();
+            return;
+        }
+        if (desync) {
+            // Desync has no UPN server and no tunnel session to ping: the ping
+            // travels inside the WebRTC session only.
+            publishPingFailure(PingResult.NOT_AVAILABLE_DESYNC);
             return;
         }
         if (!established) {
@@ -304,8 +330,10 @@ public class UpnVpnService extends VpnService {
         }
     }
 
-    private void startTunnel(final Profile profile) {
-        startForegroundNotification(profile.name);
+    private void startTunnel(final Profile profile, final String mode) {
+        final boolean desync = ConnectionModes.isDesync(mode);
+        final String profileName = desync ? DESYNC_PROFILE_NAME : (profile == null ? "UPN" : profile.name);
+        startForegroundNotification(profileName);
         final long gen;
         synchronized (lock) {
             if (active) {
@@ -318,6 +346,7 @@ public class UpnVpnService extends VpnService {
         }
 
         ipv4Only = true;
+        desyncMode = desync;
         webrtcEstablished = false;
         webrtcLocalIp = "";
         webrtcIfaceName = "";
@@ -340,8 +369,8 @@ public class UpnVpnService extends VpnService {
             s.status = TunnelState.Status.CONNECTING;
             s.message = "";
             s.stage = "";
-            s.transport = TRANSPORT_WEBRTC;
-            s.profileName = profile.name;
+            s.transport = desync ? TRANSPORT_DESYNC : TRANSPORT_WEBRTC;
+            s.profileName = profileName;
             s.vpnIp = "";
             s.publicIp = "";
             s.dataPathState = TunnelState.DATA_PATH_CHECKING;
@@ -367,7 +396,7 @@ public class UpnVpnService extends VpnService {
 
         Thread thread = new Thread(() -> {
             try {
-                runConnect(profile);
+                runConnect(profile, mode);
             } catch (Throwable t) {
                 // Never let an uncaught throwable from the connect worker kill
                 // the process; surface it as a normal tunnel error instead.
@@ -388,7 +417,15 @@ public class UpnVpnService extends VpnService {
         thread.start();
     }
 
-    private void runConnect(Profile profile) {
+    private void runConnect(Profile profile, String mode) {
+        if (ConnectionModes.isDesync(mode)) {
+            runConnectDesync(profile);
+            return;
+        }
+        if (profile == null) {
+            failTunnel("No profile configured. Import a configuration first.");
+            return;
+        }
         if (!profile.isV2()) {
             // Only signed upn://v2 (WebRTC) profiles exist since M8. A stored
             // upn://v1 profile is refused with the reissue instructions.
@@ -583,6 +620,173 @@ public class UpnVpnService extends VpnService {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    /**
+     * Connects in Desync mode (UPN 2.0): the spoofdpi-style DPI bypass. There
+     * is no UPN server and no profile: the app brings up the IPv4-only VPN
+     * interface (same builder path as WebRTC TUN, so no IPv6 address or route
+     * can leak), with the MTU from the tunnel defaults (1100..1500, default
+     * 1280) and the DNS server of the Desync settings, and hands the interface
+     * to the Go core's user-space TCP/IP stack ({@code Mobile.connectDesync}).
+     * Every TCP and UDP socket of that stack is protected with
+     * {@code VpnService.protect} through the bridge, so the outer connections
+     * leave the device outside the VPN interface.
+     *
+     * <p>Data path: the TUN reader hands every IPv4 packet read from the fd to
+     * {@code DesyncSession.sendTun}, and the core's {@code TunSink} writes its
+     * downstream packets back to the fd ({@link #onWebrtcTunPacket}).
+     */
+    private void runConnectDesync(final Profile profile) {
+        final long gen = generation;
+        ipv4Only = true;
+        final DesyncPrefs desyncPrefs = new DesyncPrefs(this);
+        final DesyncConfig dcfg = desyncPrefs.getConfig();
+        // Enabled: the configured strategy; disabled: the same settings with
+        // mode "off" (ClientHello written untouched).
+        final String configJson = desyncPrefs.connectConfigJson();
+        final String vpnIp = DESYNC_VPN_IP;
+        final int mtu = WebrtcInterfacePolicy.clampMtu(new TunnelPrefs(this).getMtu());
+        final String dns = DnsConfig.isValidIpv4(dcfg.dns) ? dcfg.dns.trim() : FALLBACK_DNS;
+        final String profileName = DESYNC_PROFILE_NAME;
+        final String profileId = profile == null ? "" : profile.id;
+        final WebrtcBridge b = new WebrtcBridge(this, new WebrtcBridge.Listener() {
+            @Override
+            public void onWebrtcState(String state, String stage, String detail) {
+                onDesyncStateEvent(gen, state, stage, detail);
+            }
+
+            @Override
+            public void onTunPacket(byte[] packet) {
+                onWebrtcTunPacket(gen, packet);
+            }
+        });
+        synchronized (lock) {
+            if (gen != generation || stopping || !active) {
+                // A newer connect or a disconnect replaced this attempt (review M17).
+                return;
+            }
+            bridge = b;
+        }
+        ParcelFileDescriptor pfd = null;
+        try {
+            if (gen != generation || stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
+            // Interface first: the Go stack starts writing to the TUN fd as soon
+            // as ConnectDesync returns, and the TUN reader starts right after.
+            pfd = establishInterface(vpnIp, mtu, Collections.singletonList(dns));
+            if (pfd == null) {
+                throw new IOException("Android did not grant the VPN interface. Connect again and accept the VPN request.");
+            }
+            final long myIfaceGen;
+            synchronized (lock) {
+                if (gen != generation || stopping || !active) {
+                    throw new IOException("Connection cancelled.");
+                }
+                tunPfd = pfd;
+                currentTunFd = pfd.getFileDescriptor();
+                ifaceGen++;
+                myIfaceGen = ifaceGen;
+                activeDnsServers = Collections.unmodifiableList(new ArrayList<>(Collections.singletonList(dns)));
+                activeDnsSource = "desync";
+                activeVpnIp = vpnIp;
+                activeMtu = mtu;
+                activeServerDns = dns;
+                activeProfileId = profileId;
+                // tunPfd owns the descriptor now; a later failure must not close it.
+                pfd = null;
+            }
+            Log.i(TAG, "Desync connect: core=" + WebrtcBridge.coreVersion() + " mtu=" + mtu + " dns=" + dns
+                    + " enabled=" + desyncPrefs.isEnabled() + " config=" + configJson);
+            b.connectDesync(configJson, mtu);
+            if (gen != generation || stopping || !active) {
+                throw new IOException("Connection cancelled.");
+            }
+            final long connectedAt = System.currentTimeMillis();
+            TunnelState.update(s -> {
+                s.status = TunnelState.Status.DATA_PLANE_OPERATIONAL;
+                s.message = "Connected — Desync DPI bypass active";
+                s.stage = "";
+                s.profileName = profileName;
+                s.vpnIp = vpnIp;
+                s.publicIp = "";
+                s.dataPathState = TunnelState.DATA_PATH_CHECKING;
+                s.transport = TRANSPORT_DESYNC;
+                s.mtu = mtu;
+                s.dns = dns;
+                s.dnsSource = "desync";
+                s.dnsError = "";
+                s.rttMs = -1;
+                s.rxBytes = 0;
+                s.txBytes = 0;
+                s.tunPacketsRead = 0;
+                s.socketBytesWritten = 0;
+                s.socketBytesRead = 0;
+                s.tunPacketsWritten = 0;
+                s.rxSpeed = 0;
+                s.txSpeed = 0;
+                s.connectedAt = connectedAt;
+            });
+            updateNotification(profileName + " • " + vpnIp);
+            Log.i(TAG, "Desync session operational: ip=" + vpnIp + " mtu=" + mtu + " dns=" + dns
+                    + " config=" + configJson);
+            startTunReader(gen, myIfaceGen);
+            startSampler(gen);
+            startPublicIpLookup(gen);
+        } catch (Throwable t) {
+            closeQuietly(pfd);
+            if (gen != generation) {
+                // Review M17: this attempt was cancelled or replaced by a newer
+                // connect. Its failure must not touch the newer attempt's state.
+                try {
+                    b.close();
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+            if (!stopping) {
+                String message;
+                if (t instanceof Exception) {
+                    message = safeMessage((Exception) t);
+                } else {
+                    Log.e(TAG, "Desync connect failed with " + t, t);
+                    message = "Connection failed: " + t;
+                }
+                failTunnel(message);
+            } else {
+                try {
+                    b.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Handles a state event of the Desync session. Runs on a Go goroutine,
+     * never the main thread. The Go core reports data_plane_operational with
+     * stage "desync" once the stack is running, error with stage
+     * "connect_failed" when it could not start, and disconnected when the
+     * session is closed.
+     */
+    private void onDesyncStateEvent(long gen, String state, String stage, String detail) {
+        if (stopping || gen != generation || !active || !desyncMode) {
+            return;
+        }
+        String st = state == null ? "" : state.trim();
+        if (WebrtcState.STATE_ERROR.equals(st)) {
+            String d = detail == null ? "" : detail.trim();
+            failTunnel(d.isEmpty() ? "Desync could not start the DPI bypass." : "Desync failed: " + d + ".");
+        } else if (WebrtcState.STATE_DISCONNECTED.equals(st)) {
+            if (!stopping) {
+                failTunnel("The Desync session ended unexpectedly.");
+            }
+        } else if (WebrtcState.STATE_DATA_PLANE_OPERATIONAL.equals(st)) {
+            // Connected: runConnectDesync publishes the operational state once
+            // the VPN interface and the TUN reader are in place.
+            Log.i(TAG, "Desync stack operational: " + (detail == null ? "" : detail));
         }
     }
 
@@ -1247,12 +1451,16 @@ public class UpnVpnService extends VpnService {
                     // report the data path as failed instead of disconnecting.
                     Log.w(TAG, "Outbound traffic sent but nothing received from server after 10s; "
                             + "keeping the interface up and reporting the data path as failed");
+                    final String stalled = desyncMode
+                            ? "Connected, but no traffic is coming back through the Desync stack. "
+                                    + "The tunnel stays up; if it persists, check the Desync settings."
+                            : "Connected, but the server is not returning any traffic through the WebRTC tunnel. "
+                                    + "The tunnel stays up while it retries; if it persists the server may be dropping tun packets.";
                     TunnelState.update(s -> {
                         if (!TunnelState.isOperational(s.status)) {
                             return;
                         }
-                        s.message = "Connected, but the server is not returning any traffic through the WebRTC tunnel. "
-                                + "The tunnel stays up while it retries; if it persists the server may be dropping tun packets.";
+                        s.message = stalled;
                         s.dataPathState = TunnelState.DATA_PATH_FAILED;
                     });
                     updateNotification("UPN: no traffic from the server");
@@ -1889,6 +2097,7 @@ public class UpnVpnService extends VpnService {
         WebrtcBridge b = bridge;
         bridge = null;
         webrtcEstablished = false;
+        desyncMode = false;
         if (b != null) {
             try {
                 b.close();
