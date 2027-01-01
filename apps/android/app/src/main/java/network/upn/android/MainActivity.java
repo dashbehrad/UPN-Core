@@ -92,37 +92,27 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private TextView transportActive;
 
-    // UPN 2.0 connection mode selector (Desync is the default on first run).
+    // UPN 2.0 connection mode selector (Smart TUN is the default on first run).
     private TextView connectionModeTitle;
     private RadioGroup connectionModeGroup;
-    private RadioButton connectionModeDesync;
+    private RadioButton connectionModeSmartTun;
     private RadioButton connectionModeTun;
     private TextView connectionModeDescription;
-
-    // UPN 2.0 Desync (spoofdpi-style DPI bypass) settings.
-    private CheckBox desyncEnable;
-    private RadioGroup desyncModeGroup;
-    private RadioButton desyncModeAuto;
-    private RadioButton desyncModeSplit;
-    private RadioButton desyncModeDisorder;
-    private RadioButton desyncModeFake;
-    private RadioButton desyncModeOff;
-    private RadioGroup desyncSplitGroup;
-    private RadioButton desyncSplitSni;
-    private RadioButton desyncSplitRandom;
-    private RadioButton desyncSplitChunk;
-    private RadioButton desyncSplitFirstByte;
-    private RadioButton desyncSplitNone;
-    private EditText desyncChunkSizeInput;
-    private EditText desyncFakeSniInput;
-    private LiquidGlassButton desyncFakeSniSaveButton;
-    private EditText desyncTtlInput;
-    private EditText desyncDnsInput;
-    private LiquidGlassButton desyncSaveButton;
-    private LiquidGlassButton desyncTestButton;
-    private TextView desyncTestResult;
-    private TextView desyncFeedback;
-
+    // UPN 2.0 Smart TUN settings: DTLS handshake shaping on the WebRTC tunnel.
+    private RadioGroup smartTunStrategyGroup;
+    private RadioButton smartTunStrategyAuto;
+    private RadioButton smartTunStrategySplit;
+    private RadioButton smartTunStrategyDisorder;
+    private RadioButton smartTunStrategyFake;
+    private RadioButton smartTunStrategyJunk;
+    private RadioButton smartTunStrategyOff;
+    private EditText smartTunMtuInput;
+    private EditText smartTunTtlInput;
+    private EditText smartTunJunkInput;
+    private LiquidGlassButton smartTunSaveButton;
+    private LiquidGlassButton smartTunTestButton;
+    private TextView smartTunTestResult;
+    private TextView smartTunFeedback;
     private RadioGroup splitModeGroup;
     private RadioButton splitAll;
     private RadioButton splitSelected;
@@ -155,12 +145,12 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     private TunnelPrefs tunnelPrefs;
     /** True while the mode widgets are being set from code, so their listeners stay quiet. */
     private boolean connectionModeSyncing = false;
-    /** True while the Desync form is being filled from the stored settings. */
-    private boolean desyncLoadingForm = false;
-    private boolean desyncTestRunning = false;
-    private boolean desyncSaving = false;
-    /** True while the "Test is disabled" note is what desyncTestResult shows. */
-    private boolean desyncBlockedHintShown = false;
+    /** True while the Smart TUN form is being filled from the stored settings. */
+    private boolean smartTunLoadingForm = false;
+    private boolean smartTunTestRunning = false;
+    private boolean smartTunSaving = false;
+    /** True while the "Test is disabled" note is what smartTunTestResult shows. */
+    private boolean smartTunBlockedHintShown = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -216,32 +206,24 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
         connectionModeTitle = findViewById(R.id.connectionModeTitle);
         connectionModeGroup = findViewById(R.id.connectionModeGroup);
-        connectionModeDesync = findViewById(R.id.connectionModeDesync);
+        connectionModeSmartTun = findViewById(R.id.connectionModeSmartTun);
         connectionModeTun = findViewById(R.id.connectionModeTun);
         connectionModeDescription = findViewById(R.id.connectionModeDescription);
 
-        desyncEnable = findViewById(R.id.desyncEnable);
-        desyncModeGroup = findViewById(R.id.desyncModeGroup);
-        desyncModeAuto = findViewById(R.id.desyncModeAuto);
-        desyncModeSplit = findViewById(R.id.desyncModeSplit);
-        desyncModeDisorder = findViewById(R.id.desyncModeDisorder);
-        desyncModeFake = findViewById(R.id.desyncModeFake);
-        desyncModeOff = findViewById(R.id.desyncModeOff);
-        desyncSplitGroup = findViewById(R.id.desyncSplitGroup);
-        desyncSplitSni = findViewById(R.id.desyncSplitSni);
-        desyncSplitRandom = findViewById(R.id.desyncSplitRandom);
-        desyncSplitChunk = findViewById(R.id.desyncSplitChunk);
-        desyncSplitFirstByte = findViewById(R.id.desyncSplitFirstByte);
-        desyncSplitNone = findViewById(R.id.desyncSplitNone);
-        desyncChunkSizeInput = findViewById(R.id.desyncChunkSizeInput);
-        desyncFakeSniInput = findViewById(R.id.desyncFakeSniInput);
-        desyncFakeSniSaveButton = findViewById(R.id.desyncFakeSniSaveButton);
-        desyncTtlInput = findViewById(R.id.desyncTtlInput);
-        desyncDnsInput = findViewById(R.id.desyncDnsInput);
-        desyncSaveButton = findViewById(R.id.desyncSaveButton);
-        desyncTestButton = findViewById(R.id.desyncTestButton);
-        desyncTestResult = findViewById(R.id.desyncTestResult);
-        desyncFeedback = findViewById(R.id.desyncFeedback);
+        smartTunStrategyGroup = findViewById(R.id.smartTunStrategyGroup);
+        smartTunStrategyAuto = findViewById(R.id.smartTunStrategyAuto);
+        smartTunStrategySplit = findViewById(R.id.smartTunStrategySplit);
+        smartTunStrategyDisorder = findViewById(R.id.smartTunStrategyDisorder);
+        smartTunStrategyFake = findViewById(R.id.smartTunStrategyFake);
+        smartTunStrategyJunk = findViewById(R.id.smartTunStrategyJunk);
+        smartTunStrategyOff = findViewById(R.id.smartTunStrategyOff);
+        smartTunMtuInput = findViewById(R.id.smartTunMtuInput);
+        smartTunTtlInput = findViewById(R.id.smartTunTtlInput);
+        smartTunJunkInput = findViewById(R.id.smartTunJunkInput);
+        smartTunSaveButton = findViewById(R.id.smartTunSaveButton);
+        smartTunTestButton = findViewById(R.id.smartTunTestButton);
+        smartTunTestResult = findViewById(R.id.smartTunTestResult);
+        smartTunFeedback = findViewById(R.id.smartTunFeedback);
 
         splitModeGroup = findViewById(R.id.splitModeGroup);
         splitAll = findViewById(R.id.splitAll);
@@ -350,11 +332,11 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         });
         splitSelectAppsButton.setOnClickListener(v -> showSplitAppPicker(splitPrefs));
 
-        // UPN 2.0 connection mode: Desync (the Android default while nothing was
-        // saved) or WebRTC TUN. The stored choice is shown as-is; Desync is only
-        // the fallback for "nothing saved", so an explicit choice is never
-        // overwritten. A change is stored when the user makes it and applies on
-        // the next connect.
+        // UPN 2.0 connection mode: Smart TUN (the Android default while nothing
+        // was saved) or WebRTC TUN. The stored choice is shown as-is; Smart TUN
+        // is only the fallback for "nothing saved", so an explicit choice is
+        // never overwritten. A change is stored when the user makes it and
+        // applies on the next connect.
         applyConnectionModeToUi(tunnelPrefs.getConnectionMode());
         connectionModeGroup.setOnCheckedChangeListener((group, checkedId) -> {
             if (connectionModeSyncing) {
@@ -362,48 +344,31 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             }
             onConnectionModeChosen(checkedId == R.id.connectionModeTun
                     ? ConnectionModes.MODE_TUN
-                    : ConnectionModes.MODE_DESYNC);
+                    : ConnectionModes.MODE_SMART_TUN);
         });
-        desyncEnable.setOnCheckedChangeListener((buttonView, checked) -> {
-            if (connectionModeSyncing || desyncLoadingForm) {
-                return;
-            }
-            onConnectionModeChosen(checked ? ConnectionModes.MODE_DESYNC : ConnectionModes.MODE_TUN);
-        });
-
-        // Desync settings: nothing is written on a keystroke; Save validates the
-        // whole form through the Go core and only then stores it.
-        TextWatcher desyncWatcher = new TextWatcher() {
+        // Smart TUN settings: nothing is written on a keystroke; Save validates
+        // the whole form through the Go core and only then stores it.
+        TextWatcher smartTunWatcher = new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
             }
-
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
             }
-
             @Override
             public void afterTextChanged(Editable s) {
-                onDesyncFormEdited();
+                onSmartTunFormEdited();
             }
         };
-        desyncChunkSizeInput.addTextChangedListener(desyncWatcher);
-        desyncFakeSniInput.addTextChangedListener(desyncWatcher);
-        desyncTtlInput.addTextChangedListener(desyncWatcher);
-        desyncDnsInput.addTextChangedListener(desyncWatcher);
-        desyncModeGroup.setOnCheckedChangeListener((group, checkedId) -> onDesyncFormEdited());
-        desyncSplitGroup.setOnCheckedChangeListener((group, checkedId) -> {
-            updateDesyncFieldState();
-            onDesyncFormEdited();
-        });
-        desyncFakeSniSaveButton.setOnClickListener(v -> onDesyncSaveClicked());
-        desyncSaveButton.setOnClickListener(v -> onDesyncSaveClicked());
-        desyncTestButton.setOnClickListener(v -> onDesyncTestClicked());
-        loadDesyncForm(new DesyncPrefs(this).getConfig());
-
+        smartTunMtuInput.addTextChangedListener(smartTunWatcher);
+        smartTunTtlInput.addTextChangedListener(smartTunWatcher);
+        smartTunJunkInput.addTextChangedListener(smartTunWatcher);
+        smartTunStrategyGroup.setOnCheckedChangeListener((group, checkedId) -> onSmartTunFormEdited());
+        smartTunSaveButton.setOnClickListener(v -> onSmartTunSaveClicked());
+        smartTunTestButton.setOnClickListener(v -> onSmartTunTestClicked());
+        loadSmartTunForm(new SmartTunPrefs(this).getConfig());
         updateTransportStatus();
-        updateDesyncTestButton(TunnelState.get());
-
+        updateSmartTunTestButton(TunnelState.get());
         // iOS 26-style tab bar (QWEA0/Liquid-Glass-Android LiquidGlassTabBar): the
         // selected tab is marked by a real glass droplet. A tap selects the tab
         // under the finger; holding a finger down and dragging moves the droplet
@@ -544,17 +509,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
 
     private void refreshHome() {
         Profile profile = store.active();
-        if (tunnelPrefs != null && ConnectionModes.isDesync(tunnelPrefs.getConnectionMode())) {
-            // Desync needs no profile and no server: the home card describes the
-            // DPI bypass instead of an imported configuration.
-            heroProfileName.setText(UpnVpnService.DESYNC_PROFILE_NAME);
-            heroEndpoint.setText("Ready — connects without a profile or server");
-            cardProfileName.setText(UpnVpnService.DESYNC_PROFILE_NAME);
-            rowEndpoint.setText(profile == null ? "—" : profile.endpoint + " (not used in Desync mode)");
-            rowPeer.setText("Desync — DPI bypass (no server)");
-            clientIdWarning.setVisibility(View.GONE);
-            return;
-        }
         if (profile == null) {
             heroProfileName.setText("No profile selected");
             heroEndpoint.setText("Import a configuration to get started");
@@ -699,7 +653,7 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         refreshDnsActiveDisplay();
         handlePendingDnsResult(snapshot);
         updateTransportStatus();
-        updateDesyncTestButton(snapshot);
+        updateSmartTunTestButton(snapshot);
     }
 
     private void notifyTunnelSettingsChanged() {
@@ -888,22 +842,22 @@ public class MainActivity extends Activity implements TunnelState.Listener {
             return;
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
-        boolean desyncSelected = tunnelPrefs != null
-                && ConnectionModes.isDesync(tunnelPrefs.getConnectionMode());
+        boolean smartTunSelected = tunnelPrefs != null
+                && ConnectionModes.isSmartTun(tunnelPrefs.getConnectionMode());
         if (TunnelState.isOperational(snapshot.status)) {
-            transportActive.setText(UpnVpnService.TRANSPORT_DESYNC.equals(snapshot.transport)
-                    ? "Tunnel transport: Desync (DPI bypass, no server)"
+            transportActive.setText(smartTunSelected
+                    ? "Tunnel transport: WebRTC (UDP) · Smart TUN"
                     : "Tunnel transport: WebRTC (UDP)");
-        } else if (desyncSelected) {
-            transportActive.setText("Selected mode: Desync (DPI bypass, no server)");
+        } else if (smartTunSelected) {
+            transportActive.setText("Selected mode: Smart TUN (WebRTC + DPI bypass)");
         } else {
             transportActive.setText("Selected mode: WebRTC TUN (UDP)");
         }
     }
 
-    // ---- UPN 2.0 connection mode and Desync settings ----
+    // ---- UPN 2.0 connection mode and Smart TUN settings ----
 
-    /** Shows a connection mode in the Connection Mode card and the Desync enable box. */
+    /** Shows a connection mode in the Connection Mode card. */
     private void applyConnectionModeToUi(String mode) {
         if (connectionModeTitle == null) {
             return;
@@ -911,14 +865,15 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         connectionModeSyncing = true;
         try {
             String m = ConnectionModes.normalize(mode);
-            boolean desync = ConnectionModes.isDesync(m);
-            if (desync) {
-                connectionModeDesync.setChecked(true);
+            boolean smartTun = ConnectionModes.isSmartTun(m);
+            if (smartTun) {
+                connectionModeSmartTun.setChecked(true);
             } else {
                 connectionModeTun.setChecked(true);
             }
-            desyncEnable.setChecked(desync);
-            connectionModeTitle.setText(desync ? "Desync — DPI bypass" : "WebRTC TUN — WebRTC (UDP)");
+            connectionModeTitle.setText(smartTun
+                    ? "Smart TUN — WebRTC + DPI bypass"
+                    : "WebRTC TUN — WebRTC (UDP)");
             connectionModeDescription.setText(ConnectionModes.description(m));
         } finally {
             connectionModeSyncing = false;
@@ -927,16 +882,13 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     }
 
     /**
-     * The user picked a connection mode (radio button or the Desync enable box).
-     * The choice is stored as the user made it; Desync is only the default while
-     * nothing was saved. An active tunnel keeps its mode until the next connect.
+     * The user picked a connection mode. The choice is stored as the user made
+     * it; Smart TUN is only the default while nothing was saved. An active
+     * tunnel keeps its mode until the next connect.
      */
     private void onConnectionModeChosen(String mode) {
         String m = ConnectionModes.normalize(mode);
         tunnelPrefs.setConnectionMode(m);
-        // The enable box of the Desync card is the same switch as the mode
-        // selector; keep the Desync preference in step with it.
-        new DesyncPrefs(this).setEnabled(ConnectionModes.isDesync(m));
         applyConnectionModeToUi(m);
         refreshHome();
         if (TunnelState.isActive(TunnelState.get().status)) {
@@ -945,270 +897,232 @@ public class MainActivity extends Activity implements TunnelState.Listener {
     }
 
     /** A new edit makes the previous Save result or Test result stale. */
-    private void onDesyncFormEdited() {
-        if (desyncLoadingForm) {
+    private void onSmartTunFormEdited() {
+        if (smartTunLoadingForm) {
             return;
         }
-        desyncBlockedHintShown = false;
-        if (desyncFeedback != null) {
-            desyncFeedback.setVisibility(View.GONE);
+        smartTunBlockedHintShown = false;
+        if (smartTunFeedback != null) {
+            smartTunFeedback.setVisibility(View.GONE);
         }
-        if (desyncTestResult != null) {
-            desyncTestResult.setVisibility(View.GONE);
+        if (smartTunTestResult != null) {
+            smartTunTestResult.setVisibility(View.GONE);
         }
     }
 
-    /** Fills the Desync form from a stored configuration. */
-    private void loadDesyncForm(DesyncConfig cfg) {
-        DesyncConfig c = cfg == null ? DesyncConfig.defaults() : cfg;
-        desyncLoadingForm = true;
+    /** Fills the Smart TUN form from a stored configuration. */
+    private void loadSmartTunForm(SmartTunConfig cfg) {
+        SmartTunConfig c = cfg == null ? SmartTunConfig.defaults() : cfg;
+        smartTunLoadingForm = true;
         try {
-            selectDesyncMode(c.mode);
-            selectDesyncSplit(DesyncSettingsForm.splitChoiceOf(c));
-            desyncChunkSizeInput.setText(String.valueOf(DesyncSettingsForm.chunkSizeOf(c)));
-            desyncFakeSniInput.setText(c.fakeSni);
-            desyncTtlInput.setText(String.valueOf(c.ttl));
-            desyncDnsInput.setText(c.dns);
-            updateDesyncFieldState();
+            selectSmartTunStrategy(c.strategy);
+            smartTunMtuInput.setText(String.valueOf(c.handshakeMtu));
+            smartTunTtlInput.setText(String.valueOf(c.fakeTtl));
+            smartTunJunkInput.setText(String.valueOf(c.junkCount));
         } finally {
-            desyncLoadingForm = false;
+            smartTunLoadingForm = false;
         }
     }
 
-    private void selectDesyncMode(String mode) {
-        String m = mode == null ? "" : mode.trim().toLowerCase(Locale.ROOT);
-        if (DesyncConfig.MODE_SPLIT.equals(m)) {
-            desyncModeSplit.setChecked(true);
-        } else if (DesyncConfig.MODE_DISORDER.equals(m)) {
-            desyncModeDisorder.setChecked(true);
-        } else if (DesyncConfig.MODE_FAKE.equals(m)) {
-            desyncModeFake.setChecked(true);
-        } else if (DesyncConfig.MODE_OFF.equals(m)) {
-            desyncModeOff.setChecked(true);
+    private void selectSmartTunStrategy(String strategy) {
+        String m = strategy == null ? "" : strategy.trim().toLowerCase(Locale.ROOT);
+        if (SmartTunConfig.STRATEGY_SPLIT.equals(m)) {
+            smartTunStrategySplit.setChecked(true);
+        } else if (SmartTunConfig.STRATEGY_DISORDER.equals(m)) {
+            smartTunStrategyDisorder.setChecked(true);
+        } else if (SmartTunConfig.STRATEGY_FAKE.equals(m)) {
+            smartTunStrategyFake.setChecked(true);
+        } else if (SmartTunConfig.STRATEGY_JUNK.equals(m)) {
+            smartTunStrategyJunk.setChecked(true);
+        } else if (SmartTunConfig.STRATEGY_OFF.equals(m)) {
+            smartTunStrategyOff.setChecked(true);
         } else {
-            desyncModeAuto.setChecked(true);
+            smartTunStrategyAuto.setChecked(true);
         }
     }
 
-    /** The Desync mode picked in the form. */
-    private String selectedDesyncMode() {
-        int id = desyncModeGroup.getCheckedRadioButtonId();
-        if (id == R.id.desyncModeSplit) {
-            return DesyncConfig.MODE_SPLIT;
+    /** The Smart TUN strategy picked in the form. */
+    private String selectedSmartTunStrategy() {
+        int id = smartTunStrategyGroup.getCheckedRadioButtonId();
+        if (id == R.id.smartTunStrategySplit) {
+            return SmartTunConfig.STRATEGY_SPLIT;
         }
-        if (id == R.id.desyncModeDisorder) {
-            return DesyncConfig.MODE_DISORDER;
+        if (id == R.id.smartTunStrategyDisorder) {
+            return SmartTunConfig.STRATEGY_DISORDER;
         }
-        if (id == R.id.desyncModeFake) {
-            return DesyncConfig.MODE_FAKE;
+        if (id == R.id.smartTunStrategyFake) {
+            return SmartTunConfig.STRATEGY_FAKE;
         }
-        if (id == R.id.desyncModeOff) {
-            return DesyncConfig.MODE_OFF;
+        if (id == R.id.smartTunStrategyJunk) {
+            return SmartTunConfig.STRATEGY_JUNK;
         }
-        return DesyncConfig.MODE_AUTO;
+        if (id == R.id.smartTunStrategyOff) {
+            return SmartTunConfig.STRATEGY_OFF;
+        }
+        return SmartTunConfig.STRATEGY_AUTO;
     }
 
-    private void selectDesyncSplit(String choice) {
-        if (DesyncConfig.SPLIT_RANDOM.equals(choice)) {
-            desyncSplitRandom.setChecked(true);
-        } else if (DesyncSettingsForm.SPLIT_CHOICE_CHUNK.equals(choice)) {
-            desyncSplitChunk.setChecked(true);
-        } else if (DesyncConfig.SPLIT_FIRST_BYTE.equals(choice)) {
-            desyncSplitFirstByte.setChecked(true);
-        } else if (DesyncConfig.SPLIT_NONE.equals(choice)) {
-            desyncSplitNone.setChecked(true);
-        } else {
-            desyncSplitSni.setChecked(true);
-        }
+    private SmartTunSettingsForm.Result readSmartTunForm() {
+        return SmartTunSettingsForm.build(
+                selectedSmartTunStrategy(),
+                smartTunMtuInput.getText().toString(),
+                smartTunTtlInput.getText().toString(),
+                smartTunJunkInput.getText().toString());
     }
 
-    /** The split mode radio picked in the form ("chunk" when the Chunk radio is on). */
-    private String selectedDesyncSplitChoice() {
-        int id = desyncSplitGroup.getCheckedRadioButtonId();
-        if (id == R.id.desyncSplitRandom) {
-            return DesyncConfig.SPLIT_RANDOM;
-        }
-        if (id == R.id.desyncSplitChunk) {
-            return DesyncSettingsForm.SPLIT_CHOICE_CHUNK;
-        }
-        if (id == R.id.desyncSplitFirstByte) {
-            return DesyncConfig.SPLIT_FIRST_BYTE;
-        }
-        if (id == R.id.desyncSplitNone) {
-            return DesyncConfig.SPLIT_NONE;
-        }
-        return DesyncConfig.SPLIT_SNI;
-    }
-
-    /** The chunk size only matters for the Chunk split mode. */
-    private void updateDesyncFieldState() {
-        if (desyncChunkSizeInput == null) {
+    private void showSmartTunFeedback(String message, boolean success) {
+        if (smartTunFeedback == null) {
             return;
         }
-        boolean chunk = DesyncSettingsForm.SPLIT_CHOICE_CHUNK.equals(selectedDesyncSplitChoice());
-        desyncChunkSizeInput.setEnabled(chunk);
-        desyncChunkSizeInput.setAlpha(chunk ? 1f : 0.45f);
-    }
-
-    private DesyncSettingsForm.Result readDesyncForm() {
-        return DesyncSettingsForm.build(
-                selectedDesyncMode(),
-                selectedDesyncSplitChoice(),
-                desyncChunkSizeInput.getText().toString(),
-                desyncFakeSniInput.getText().toString(),
-                desyncTtlInput.getText().toString(),
-                desyncDnsInput.getText().toString());
-    }
-
-    private void showDesyncFeedback(String message, boolean success) {
-        if (desyncFeedback == null) {
-            return;
-        }
-        desyncFeedback.setText(message);
-        desyncFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
-        desyncFeedback.setVisibility(View.VISIBLE);
+        smartTunFeedback.setText(message);
+        smartTunFeedback.setTextColor(color(success ? R.color.status_success : R.color.status_error));
+        smartTunFeedback.setVisibility(View.VISIBLE);
     }
 
     /**
-     * Validates the Desync form (TTL, DNS, fake SNI, split mode) and stores it
-     * only after the Go core normalised it. Invalid input shows an inline error
-     * and leaves the stored settings untouched. The "Save" button next to the
-     * fake SNI field runs the same save, so a new SNI is stored the same way.
+     * Validates the Smart TUN form (strategy, handshake MTU, fake TTL, junk
+     * count) and stores it only after the Go core normalised it. Invalid input
+     * shows an inline error and leaves the stored settings untouched. The
+     * saved settings apply on the next Smart TUN connect.
      */
-    private void onDesyncSaveClicked() {
-        if (desyncSaving) {
+    private void onSmartTunSaveClicked() {
+        if (smartTunSaving) {
             return;
         }
-        DesyncSettingsForm.Result result = readDesyncForm();
+        SmartTunSettingsForm.Result result = readSmartTunForm();
         if (!result.isValid()) {
-            showDesyncFeedback(result.error, false);
+            showSmartTunFeedback(result.error, false);
             return;
         }
         final String candidate = result.config.toJson();
-        final DesyncPrefs prefs = new DesyncPrefs(this);
-        desyncSaving = true;
-        desyncSaveButton.setEnabled(false);
-        desyncSaveButton.setAlpha(0.6f);
-        desyncFakeSniSaveButton.setEnabled(false);
-        desyncFakeSniSaveButton.setAlpha(0.6f);
-        showDesyncFeedback("Validating Desync settings…", true);
+        final SmartTunPrefs prefs = new SmartTunPrefs(this);
+        smartTunSaving = true;
+        smartTunSaveButton.setEnabled(false);
+        smartTunSaveButton.setAlpha(0.6f);
+        showSmartTunFeedback("Validating Smart TUN settings…", true);
         new Thread(() -> {
             try {
-                final String normalized = prefs.save(candidate, WebrtcBridge::normalizeDesyncConfigJson);
-                final DesyncConfig saved = DesyncConfig.fromJson(normalized);
+                final String normalized = prefs.save(candidate, WebrtcBridge::normalizeSmartTunConfigJson);
+                final SmartTunConfig saved = SmartTunConfig.fromJson(normalized);
                 runOnUiThread(() -> {
-                    finishDesyncSave();
+                    finishSmartTunSave();
                     if (isFinishing() || isDestroyed()) {
                         return;
                     }
-                    loadDesyncForm(saved);
+                    loadSmartTunForm(saved);
                     boolean active = TunnelState.isActive(TunnelState.get().status);
-                    showDesyncFeedback(active
+                    showSmartTunFeedback(active
                             ? "Saved. Disconnect and reconnect to apply."
-                            : "Saved. Applies on the next Desync connect.", true);
+                            : "Saved. Applies on the next Smart TUN connect.", true);
                 });
-            } catch (final DesyncPrefs.InvalidConfigException e) {
+            } catch (final SmartTunPrefs.InvalidConfigException e) {
                 runOnUiThread(() -> {
-                    finishDesyncSave();
+                    finishSmartTunSave();
                     if (!isFinishing() && !isDestroyed()) {
-                        showDesyncFeedback(e.getMessage(), false);
+                        showSmartTunFeedback(e.getMessage(), false);
                     }
                 });
             } catch (final Throwable t) {
                 runOnUiThread(() -> {
-                    finishDesyncSave();
+                    finishSmartTunSave();
                     if (!isFinishing() && !isDestroyed()) {
-                        showDesyncFeedback("Could not save Desync settings: " + t.getMessage(), false);
+                        showSmartTunFeedback("Could not save Smart TUN settings: " + t.getMessage(), false);
                     }
                 });
             }
-        }, "upn-desync-save").start();
+        }, "upn-smarttun-save").start();
     }
 
-    private void finishDesyncSave() {
-        desyncSaving = false;
-        desyncSaveButton.setEnabled(true);
-        desyncSaveButton.setAlpha(1f);
-        desyncFakeSniSaveButton.setEnabled(true);
-        desyncFakeSniSaveButton.setAlpha(1f);
+    private void finishSmartTunSave() {
+        smartTunSaving = false;
+        smartTunSaveButton.setEnabled(true);
+        smartTunSaveButton.setAlpha(1f);
     }
 
     /**
-     * "Test": runs a real TLS handshake to www.google.com:443 through the Go
-     * core's desync dialer and shows the round-trip time or the failure detail.
-     * It dials outside the VPN interface, so it is blocked while the VPN is
-     * connected (the socket would otherwise loop back into the tunnel).
+     * "Test": opens a real WebRTC session to the active profile's server with
+     * the Smart TUN settings of the form (the Go core's Mobile.testSmartTun),
+     * proves the data plane with the in-tunnel probe and shows the round-trip
+     * time or the failure detail. The test's outer socket is not protected, so
+     * it is blocked while the VPN is connected (it would loop into the tunnel).
      */
-    private void onDesyncTestClicked() {
-        if (desyncTestRunning) {
+    private void onSmartTunTestClicked() {
+        if (smartTunTestRunning) {
             return;
         }
         TunnelState.Snapshot snapshot = TunnelState.get();
         if (TunnelState.isActive(snapshot.status)) {
-            showDesyncFeedback("Disconnect first: Test dials outside the VPN interface and cannot run while the tunnel is up.", false);
+            showSmartTunFeedback("Disconnect first: Test opens its own WebRTC session and cannot run while the tunnel is up.", false);
             return;
         }
-        DesyncSettingsForm.Result result = readDesyncForm();
+        SmartTunSettingsForm.Result result = readSmartTunForm();
         if (!result.isValid()) {
-            showDesyncFeedback(result.error, false);
+            showSmartTunFeedback(result.error, false);
+            return;
+        }
+        Profile profile = store.active();
+        if (profile == null) {
+            showSmartTunFeedback("Import a upn://v2 configuration first.", false);
+            selectTab(1);
             return;
         }
         final String json = result.config.toJson();
-        desyncTestRunning = true;
-        desyncBlockedHintShown = false;
-        updateDesyncTestButton(snapshot);
-        desyncTestResult.setVisibility(View.GONE);
-        showDesyncFeedback("Testing a TLS handshake to www.google.com:443 through the desync dialer…", true);
+        final String profileJson = profile.webrtcProfileJson;
+        smartTunTestRunning = true;
+        smartTunBlockedHintShown = false;
+        updateSmartTunTestButton(snapshot);
+        smartTunTestResult.setVisibility(View.GONE);
+        showSmartTunFeedback("Testing a Smart TUN WebRTC handshake to " + profile.endpoint + "…", true);
         new Thread(() -> {
             String raw = null;
             String failure = null;
             try {
-                raw = WebrtcBridge.testDesync(json, "www.google.com", 443, 5000L);
+                raw = WebrtcBridge.testSmartTun(profileJson, json, 5000L);
             } catch (Throwable t) {
                 failure = t.getMessage() == null ? String.valueOf(t) : t.getMessage();
             }
-            final DesyncTestResult outcome = raw != null
-                    ? DesyncTestResult.parse(raw)
-                    : DesyncTestResult.fromFailure(failure);
+            final SmartTunTestResult outcome = raw != null
+                    ? SmartTunTestResult.parse(raw)
+                    : SmartTunTestResult.fromFailure(failure);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                desyncTestRunning = false;
-                desyncBlockedHintShown = false;
-                updateDesyncTestButton(TunnelState.get());
-                desyncFeedback.setVisibility(View.GONE);
-                desyncTestResult.setVisibility(View.VISIBLE);
-                desyncTestResult.setTextColor(color(outcome.ok ? R.color.status_success : R.color.status_error));
-                desyncTestResult.setText(outcome.summary());
+                smartTunTestRunning = false;
+                smartTunBlockedHintShown = false;
+                updateSmartTunTestButton(TunnelState.get());
+                smartTunFeedback.setVisibility(View.GONE);
+                smartTunTestResult.setVisibility(View.VISIBLE);
+                smartTunTestResult.setTextColor(color(outcome.ok ? R.color.status_success : R.color.status_error));
+                smartTunTestResult.setText(outcome.summary());
             });
-        }, "upn-desync-test").start();
+        }, "upn-smarttun-test").start();
     }
 
     /**
      * Test needs an unprotected socket, so the button is disabled (with a note)
      * while the VPN is connected and only enabled again after a disconnect.
      */
-    private void updateDesyncTestButton(TunnelState.Snapshot snapshot) {
-        if (desyncTestButton == null) {
+    private void updateSmartTunTestButton(TunnelState.Snapshot snapshot) {
+        if (smartTunTestButton == null) {
             return;
         }
         boolean blocked = snapshot != null && TunnelState.isActive(snapshot.status);
-        boolean enabled = !blocked && !desyncTestRunning;
-        desyncTestButton.setEnabled(enabled);
-        desyncTestButton.setAlpha(enabled ? 1f : 0.5f);
-        if (desyncTestRunning) {
+        boolean enabled = !blocked && !smartTunTestRunning;
+        smartTunTestButton.setEnabled(enabled);
+        smartTunTestButton.setAlpha(enabled ? 1f : 0.5f);
+        if (smartTunTestRunning) {
             return;
         }
         if (blocked) {
-            desyncBlockedHintShown = true;
-            desyncTestResult.setVisibility(View.VISIBLE);
-            desyncTestResult.setTextColor(color(R.color.text_muted));
-            desyncTestResult.setText("Test is disabled while the VPN is connected. Disconnect, then press Test.");
-        } else if (desyncBlockedHintShown) {
-            desyncBlockedHintShown = false;
-            desyncTestResult.setVisibility(View.GONE);
-            desyncTestResult.setText("");
+            smartTunBlockedHintShown = true;
+            smartTunTestResult.setVisibility(View.VISIBLE);
+            smartTunTestResult.setTextColor(color(R.color.text_muted));
+            smartTunTestResult.setText("Test is disabled while the VPN is connected. Disconnect, then press Test.");
+        } else if (smartTunBlockedHintShown) {
+            smartTunBlockedHintShown = false;
+            smartTunTestResult.setVisibility(View.GONE);
+            smartTunTestResult.setText("");
         }
     }
 
@@ -1441,11 +1355,6 @@ public class MainActivity extends Activity implements TunnelState.Listener {
         TunnelState.Snapshot snapshot = TunnelState.get();
         if (TunnelState.isActive(snapshot.status)) {
             startService(new Intent(this, UpnVpnService.class).setAction(UpnVpnService.ACTION_DISCONNECT));
-            return;
-        }
-        if (ConnectionModes.isDesync(tunnelPrefs.getConnectionMode())) {
-            // Desync (UPN 2.0 DPI bypass) needs no profile and no server.
-            maybeRequestNotificationsThenConnect();
             return;
         }
         Profile profile = store.active();

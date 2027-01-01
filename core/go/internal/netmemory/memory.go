@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/upn-network/upn/core/go/internal/desync"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 )
 
 // Environment variables that configure the memory.
@@ -92,11 +92,15 @@ type networkState struct {
 	Candidates map[string]*Candidate `json:"candidates,omitempty"`
 }
 
-// DesyncSettings is the Desync configuration persisted next to the endpoint
-// lock (mode, split mode, fake SNI, TTL) so the daemon keeps it across
-// restarts. It is desync.Config: the JSON field names are the ones the IPC
-// get_desync/set_desync operations use.
-type DesyncSettings = desync.Config
+// SmartTunSettings is the Smart TUN configuration persisted next to the
+// endpoint lock (strategy, handshake MTU, fake TTL, junk count) so the daemon
+// keeps it across restarts. It is smarttun.Config: the JSON field names are
+// the ones the IPC get_smarttun/set_smarttun operations use.
+type SmartTunSettings = smarttun.Config
+
+// ModeSmartTun is the wire name of the Smart TUN connection mode. Stored mode
+// "desync" (UPN 2.0 before Smart TUN) is migrated to it wherever it is read.
+const ModeSmartTun = "smart_tun"
 
 // memoryFile is the on-disk layout. The top-level Candidates/LastWinner
 // fields only exist so an older single-network file still loads (they are
@@ -110,10 +114,10 @@ type memoryFile struct {
 	// daemon keeps it across restarts. Empty means "auto".
 	ClientHello string `json:"clienthello,omitempty"`
 	// Mode is the connection mode the user last chose ("system_proxy", "tun"
-	// or "desync"). Empty means the platform default.
+	// or "smart_tun"). Empty means the platform default.
 	Mode string `json:"mode,omitempty"`
-	// Desync is the Desync configuration. Nil means the defaults.
-	Desync     *DesyncSettings          `json:"desync,omitempty"`
+	// SmartTun is the Smart TUN configuration. Nil means the defaults.
+	SmartTun   *SmartTunSettings        `json:"smart_tun,omitempty"`
 	LastWinner string                   `json:"last_winner,omitempty"`
 	Candidates map[string]*Candidate    `json:"candidates,omitempty"`
 	Networks   map[string]*networkState `json:"networks,omitempty"`
@@ -150,7 +154,7 @@ type Memory struct {
 	lock        string
 	clientHello string
 	mode        string
-	desyncCfg   *DesyncSettings
+	smartTunCfg *SmartTunSettings
 	networks    map[string]*networkState
 	now         func() time.Time
 }
@@ -197,10 +201,10 @@ func Open(path string) *Memory {
 		m.lock = f.Lock
 	}
 	m.clientHello = f.ClientHello
-	m.mode = strings.TrimSpace(f.Mode)
-	if f.Desync != nil {
-		cfg := *f.Desync
-		m.desyncCfg = &cfg
+	m.mode = NormalizeStoredMode(f.Mode)
+	if f.SmartTun != nil {
+		cfg := *f.SmartTun
+		m.smartTunCfg = &cfg
 	}
 	if len(f.Candidates) > 0 {
 		def := m.networkLocked(DefaultNetworkKey)
@@ -647,36 +651,49 @@ func (m *Memory) SetMode(mode string) error {
 	return nil
 }
 
-// Desync returns the persisted Desync configuration, or nil when none is
+// SmartTun returns the persisted Smart TUN configuration, or nil when none is
 // stored (the defaults apply).
-func (m *Memory) Desync() *DesyncSettings {
+func (m *Memory) SmartTun() *SmartTunSettings {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.desyncCfg == nil {
+	if m.smartTunCfg == nil {
 		return nil
 	}
-	cfg := *m.desyncCfg
+	cfg := *m.smartTunCfg
 	return &cfg
 }
 
-// SetDesync stores the Desync configuration; nil clears it.
-func (m *Memory) SetDesync(cfg *DesyncSettings) error {
+// SetSmartTun stores the Smart TUN configuration; nil clears it.
+func (m *Memory) SetSmartTun(cfg *SmartTunSettings) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cfg == nil {
-		m.desyncCfg = nil
+		m.smartTunCfg = nil
 	} else {
 		c := *cfg
-		m.desyncCfg = &c
+		m.smartTunCfg = &c
 	}
 	m.saveLocked()
 	return nil
+}
+
+// NormalizeStoredMode maps a connection mode read from an older settings file
+// to the current wire name: the standalone Desync mode of UPN 2.0 was replaced
+// by Smart TUN, so a stored "desync" becomes "smart_tun". Every other value is
+// returned trimmed and unchanged (an unknown value is left for the caller to
+// ignore).
+func NormalizeStoredMode(mode string) string {
+	m := strings.TrimSpace(mode)
+	if strings.EqualFold(m, "desync") {
+		return ModeSmartTun
+	}
+	return m
 }
 
 // NormalizeLock validates an endpoint lock: empty, "auto" and "none" (any
@@ -731,7 +748,7 @@ func (m *Memory) saveLocked() {
 		Lock:        m.lock,
 		ClientHello: m.clientHello,
 		Mode:        m.mode,
-		Desync:      m.desyncCfg,
+		SmartTun:    m.smartTunCfg,
 		Networks:    m.networks,
 	}
 	b, err := json.MarshalIndent(f, "", "  ")

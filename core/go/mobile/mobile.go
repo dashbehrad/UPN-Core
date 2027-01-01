@@ -60,6 +60,9 @@ const (
 	StageConnectFailed = "connect_failed"
 	StageAuthFailed    = "auth_failed"
 	StageProbeFailed   = "probe_failed"
+	// StageProfileInvalid is the stage TestSmartTun reports when the stored
+	// profile is missing, malformed or not a upn://v2 profile.
+	StageProfileInvalid = "profile_invalid"
 )
 
 // Protector is implemented by the Android app. Protect must mark the socket
@@ -123,6 +126,14 @@ type Config struct {
 	// "chrome", "firefox" or "off" (plain pion hello). Empty means "auto".
 	// An invalid value is logged and ignored.
 	ClientHelloProfile string
+	// SmartTunConfig is the Smart TUN settings JSON ({"strategy",
+	// "handshake_mtu", "fake_ttl", "junk_count"}; see
+	// DefaultSmartTunConfigJSON / NormalizeSmartTunConfigJSON). Non-empty
+	// turns the session into Smart TUN: the same WebRTC TUN tunnel to the
+	// profile's server, with the DTLS handshake fragmented/reshaped on the
+	// outer UDP socket. Empty is plain TUN. An invalid value is logged and
+	// the Android defaults are used.
+	SmartTunConfig string
 
 	// Test hooks (not visible to gomobile).
 	includeLoopback bool

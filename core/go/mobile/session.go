@@ -17,6 +17,7 @@ import (
 	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 	"github.com/upn-network/upn/core/go/internal/webrtc"
 )
@@ -206,6 +207,21 @@ func Connect(profileJSON string, cfgIn *Config) (*Session, error) {
 	}
 	s.transport.Dial.ClientHelloProfile = s.transport.ClientHelloProfile
 	s.transport.Dial.DTLSMimicry = s.transport.ClientHelloProfile != clienthello.Off
+	// Smart TUN: the same WebRTC TUN session, with the DTLS handshake reshaped
+	// on the outer UDP socket (no raw socket, no root). An empty or "off"
+	// setting keeps plain TUN; an invalid value is logged and the Android
+	// defaults are used, so a corrupted setting never silently disables the
+	// shaping the user chose.
+	if raw := strings.TrimSpace(cfg.SmartTunConfig); raw != "" {
+		sc, err := parseSmartTunConfig(raw)
+		if err != nil {
+			log.Printf("mobile: ignoring smart tun settings: %v; using defaults", err)
+			sc = smarttun.DefaultConfigForGOOS(smartTunPlatform)
+		}
+		if sc.Strategy != smarttun.StrategyOff {
+			s.transport.SmartTun = &sc
+		}
+	}
 	if cfg.Protector != nil {
 		protector := cfg.Protector
 		s.protectFn = func(fd int) error {

@@ -90,9 +90,9 @@ public final class TunnelPrefs {
     }
 
     /**
-     * The connection mode the user chose: {@link ConnectionModes#MODE_DESYNC}
+     * The connection mode the user chose: {@link ConnectionModes#MODE_SMART_TUN}
      * or {@link ConnectionModes#MODE_TUN}. When nothing was ever saved the
-     * Android default is returned (Desync); a saved choice is returned as it
+     * Android default is returned (Smart TUN); a saved choice is returned as it
      * is and this getter never writes, so the default can never overwrite it.
      */
     public String getConnectionMode() {
@@ -105,7 +105,7 @@ public final class TunnelPrefs {
         return stored != null && !stored.trim().isEmpty();
     }
 
-    /** Stores the user's explicit connection mode choice ("desync" or "tun"). */
+    /** Stores the user's explicit connection mode choice ("smart_tun" or "tun"). */
     public void setConnectionMode(String mode) {
         prefs.edit().putString(KEY_CONNECTION_MODE, ConnectionModes.normalize(mode)).apply();
     }

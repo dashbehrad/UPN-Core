@@ -342,6 +342,56 @@ ensure_runtime_tools() {
   ensure_udp_socket_buffers
 }
 
+# Smart TUN: server.json may carry "handshake_mtu", the DTLS handshake MTU of
+# the WebRTC listeners (32..1200). A new configuration written by the setup
+# wizard includes "handshake_mtu": 64; a config written by hand should carry
+# the same line (unset keeps pion's 1200 default, which works with every
+# client but does not fragment the server's handshake flight as much).
+# An existing server.json without the key (for example from a release before
+# Smart TUN) gets it added here once, on install and on update. A value that
+# is already present is never overwritten, and the file keeps its owner and
+# mode (root:upn 0640).
+ensure_handshake_mtu() {
+  local cfg="/etc/upn/server.json" tmp
+  [[ -f "${cfg}" ]] || return 0
+  if grep -q '"handshake_mtu"' "${cfg}" 2>/dev/null; then
+    return 0
+  fi
+  tmp="${cfg}.upn-new.$$"
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "${cfg}" "${tmp}" <<'PY'
+import json
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+data["handshake_mtu"] = 64
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    then
+      rm -f "${tmp}"
+      echo "Warning: could not add handshake_mtu to ${cfg}; the server keeps the default (1200)." >&2
+      return 0
+    fi
+  else
+    if ! sed 's/^{/{\n  "handshake_mtu": 64,/' "${cfg}" > "${tmp}"; then
+      rm -f "${tmp}"
+      echo "Warning: could not add handshake_mtu to ${cfg}; the server keeps the default (1200)." >&2
+      return 0
+    fi
+  fi
+  chown root:upn "${tmp}" 2>/dev/null || true
+  chmod 0640 "${tmp}"
+  mv -f "${tmp}" "${cfg}"
+  echo "Enabled Smart TUN handshake fragmentation on the server (handshake_mtu 64 in ${cfg})."
+  return 0
+}
+
 install_native_release() {
   WORK_DIR="$(mktemp -d /tmp/upn-core-install.XXXXXX)"
   local manifest="${WORK_DIR}/checksums.txt"
@@ -391,6 +441,7 @@ install_native_release() {
   install_file_atomic "${WORK_DIR}/upn" "${INSTALL_BIN_DIR}/upn" 0755
   install_service_unit "${WORK_DIR}/upn-server.service"
   ensure_runtime_tools
+  ensure_handshake_mtu
   if systemctl is-active --quiet upn-server 2>/dev/null; then
     systemctl restart upn-server || true
   fi
@@ -448,6 +499,7 @@ install_from_source() {
     install_service_unit "${WORK_DIR}/src/server/service/upn-server.service"
   fi
   ensure_runtime_tools
+  ensure_handshake_mtu
 }
 
 install_native_release

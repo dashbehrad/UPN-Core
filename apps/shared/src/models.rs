@@ -47,129 +47,116 @@ impl ConnectionState {
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode {
     SystemProxy,
+    /// Plain WebRTC tunnel: a local TUN adapter forwards every packet into
+    /// the WebRTC session to the user's own server.
     Tun,
-    /// UPN 2.0 DPI bypass: a local TUN adapter relays traffic through the
-    /// user-space stack and the Desync dialer splits or disguises each TLS
-    /// ClientHello. It needs no profile.
+    /// UPN 2.0 default on Windows and Android: the same WebRTC TUN tunnel
+    /// to the user's own server, with the DTLS handshake fragmented and
+    /// reshaped (see [`SmartTunSettings`]). Needs a profile like TUN.
     ///
-    /// This is the default of the desktop app when nothing is known yet (the
-    /// core's own default on Windows). A mode the core reports is always
-    /// displayed instead, so a saved user choice is never overwritten.
+    /// This is the default of the desktop app when nothing is known yet.
+    /// A mode the core reports is always displayed instead, so a saved
+    /// user choice is never overwritten. The legacy wire name `desync` is
+    /// accepted and maps to Smart TUN.
     #[default]
-    Desync,
+    #[serde(alias = "desync")]
+    SmartTun,
 }
-
 impl ConnectionMode {
     /// Wire name used by the Go core (`get_mode` / `set_mode`).
     pub fn as_str(self) -> &'static str {
         match self {
             ConnectionMode::SystemProxy => "system_proxy",
             ConnectionMode::Tun => "tun",
-            ConnectionMode::Desync => "desync",
+            ConnectionMode::SmartTun => "smart_tun",
         }
     }
 }
-
 /// Upstream transport used by the core to reach the UPN server. Since M8
 /// WebRTC Direct over UDP is the only transport; the legacy `tcp`/`wss`
-/// variants were removed. While Desync mode is operational the core reports
-/// `desync`: its data plane is the user-space TUN stack and the Desync
-/// dialer, not a WebRTC session.
+/// variants were removed. Smart TUN is still a WebRTC session: the core
+/// reports `webrtc` for it as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
     #[default]
     Webrtc,
-    Desync,
 }
-
 impl TransportMode {
     /// Wire name used by the Go core.
     pub fn as_str(self) -> &'static str {
         match self {
             TransportMode::Webrtc => "webrtc",
-            TransportMode::Desync => "desync",
         }
     }
 }
-
-/// Values accepted by the core for [`DesyncSettings::mode`], in UI order.
-pub const DESYNC_MODES: [&str; 5] = ["auto", "split", "disorder", "fake", "off"];
-/// Preset values offered for [`DesyncSettings::split_mode`]; the core also
-/// accepts `chunk` and `chunk:N` (N 1..255), which the UI keeps as a custom
-/// value if the stored configuration already uses one.
-pub const DESYNC_SPLIT_MODES: [&str; 4] = ["sni", "random", "first-byte", "none"];
-
-fn default_desync_mode() -> String {
+/// Values accepted by the core for [`SmartTunSettings::strategy`], in UI
+/// order (`smarttun.Strategy`).
+pub const SMARTTUN_STRATEGIES: [&str; 6] = ["auto", "split", "disorder", "fake", "junk", "off"];
+/// Bounds of [`SmartTunSettings::handshake_mtu`].
+pub const SMARTTUN_MIN_HANDSHAKE_MTU: i64 = 32;
+pub const SMARTTUN_MAX_HANDSHAKE_MTU: i64 = 1200;
+/// Bounds of [`SmartTunSettings::fake_ttl`].
+pub const SMARTTUN_MIN_FAKE_TTL: i64 = 1;
+pub const SMARTTUN_MAX_FAKE_TTL: i64 = 64;
+/// Bounds of [`SmartTunSettings::junk_count`].
+pub const SMARTTUN_MIN_JUNK_COUNT: i64 = 0;
+pub const SMARTTUN_MAX_JUNK_COUNT: i64 = 16;
+fn default_smarttun_strategy() -> String {
     "auto".to_string()
 }
-
-fn default_desync_split_mode() -> String {
-    "sni".to_string()
+fn default_smarttun_handshake_mtu() -> i64 {
+    64
 }
-
-fn default_desync_fake_sni() -> String {
-    "www.google.com".to_string()
+fn default_smarttun_fake_ttl() -> i64 {
+    4
 }
-
-fn default_desync_ttl() -> u8 {
-    3
-}
-
-fn default_desync_dns() -> String {
-    "1.1.1.1".to_string()
-}
-
-/// `get_desync` / `set_desync` payload: the Desync (DPI bypass) configuration
-/// of the Go core (`desync.Config`). Defaults mirror `desync.DefaultConfig`:
-/// mode "auto", split mode "sni", fake SNI "www.google.com", TTL 3, DNS
-/// "1.1.1.1".
+/// `get_smarttun` / `set_smarttun` payload: the Smart TUN handshake shaping
+/// configuration of the Go core (`smarttun.Config`). Defaults mirror
+/// `smarttun.DefaultConfig`: strategy "auto", handshake MTU 64, fake TTL 4,
+/// junk count 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesyncSettings {
-    /// What happens to the ClientHello: "auto", "split", "disorder", "fake"
-    /// or "off".
-    #[serde(default = "default_desync_mode")]
-    pub mode: String,
-    /// Where the ClientHello is cut: "sni", "random", "chunk", "chunk:N",
-    /// "first-byte" or "none".
-    #[serde(default = "default_desync_split_mode")]
-    pub split_mode: String,
-    /// Server name of the fake ClientHello (Auto and Fake modes).
-    #[serde(default = "default_desync_fake_sni")]
-    pub fake_sni: String,
-    /// TTL of the fake prefix and of the disorder segments (1..=255).
-    #[serde(default = "default_desync_ttl")]
-    pub ttl: u8,
-    /// IPv4 resolver handed to the TUN adapter in Desync mode.
-    #[serde(default = "default_desync_dns")]
-    pub dns: String,
+pub struct SmartTunSettings {
+    /// What happens to the DTLS handshake: "auto", "split", "disorder",
+    /// "fake", "junk" or "off".
+    #[serde(default = "default_smarttun_strategy")]
+    pub strategy: String,
+    /// DTLS handshake MTU (32..=1200): handshake messages are fragmented
+    /// into DTLS records no larger than this.
+    #[serde(default = "default_smarttun_handshake_mtu")]
+    pub handshake_mtu: i64,
+    /// IP TTL of the fake ClientHello (1..=64, fake strategy).
+    #[serde(default = "default_smarttun_fake_ttl")]
+    pub fake_ttl: i64,
+    /// Random datagrams sent before the first handshake datagram
+    /// (0..=16, junk strategy; 0 uses 3).
+    #[serde(default)]
+    pub junk_count: i64,
 }
-
-impl Default for DesyncSettings {
+impl Default for SmartTunSettings {
     fn default() -> Self {
         Self {
-            mode: default_desync_mode(),
-            split_mode: default_desync_split_mode(),
-            fake_sni: default_desync_fake_sni(),
-            ttl: default_desync_ttl(),
-            dns: default_desync_dns(),
+            strategy: default_smarttun_strategy(),
+            handshake_mtu: default_smarttun_handshake_mtu(),
+            fake_ttl: default_smarttun_fake_ttl(),
+            junk_count: 0,
         }
     }
 }
-
-/// `test_desync` payload: outcome of a real TLS handshake through the Desync
-/// dialer with the controller's current settings. Every failure comes back as
-/// `ok: false` with a `detail`, not as an IPC error.
+/// `test_smarttun` payload: outcome of a real WebRTC handshake to the active
+/// profile through the Smart TUN shaper. Every failure comes back as
+/// `ok: false` with a `stage` and `detail`, not as an IPC error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct DesyncTestResult {
+pub struct SmartTunTestResult {
     #[serde(default)]
     pub ok: bool,
     #[serde(default)]
     pub rtt_ms: i64,
     #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
     pub detail: String,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DnsConfig {
     pub mode: String, // "auto" | "custom"
@@ -546,25 +533,17 @@ mod tests {
         let t: TransportMode = serde_json::from_str("\"webrtc\"").unwrap();
         assert_eq!(t, TransportMode::Webrtc);
         assert_eq!(t.as_str(), "webrtc");
-        // Desync mode reports transport "desync" while it is operational.
-        let d: TransportMode = serde_json::from_str("\"desync\"").unwrap();
-        assert_eq!(d, TransportMode::Desync);
-        assert_eq!(d.as_str(), "desync");
-        assert_eq!(
-            serde_json::to_string(&TransportMode::Desync).unwrap(),
-            "\"desync\""
-        );
-        // Legacy transport names are no longer accepted.
+        // Legacy and Desync transport names are no longer accepted.
         assert!(serde_json::from_str::<TransportMode>("\"wss\"").is_err());
         assert!(serde_json::from_str::<TransportMode>("\"tcp\"").is_err());
+        assert!(serde_json::from_str::<TransportMode>("\"desync\"").is_err());
     }
-
     #[test]
-    fn connection_mode_round_trips_desync_and_keeps_snake_case() {
+    fn connection_mode_round_trips_smart_tun_and_keeps_snake_case() {
         for (name, mode) in [
             ("system_proxy", ConnectionMode::SystemProxy),
             ("tun", ConnectionMode::Tun),
-            ("desync", ConnectionMode::Desync),
+            ("smart_tun", ConnectionMode::SmartTun),
         ] {
             let json = format!("\"{name}\"");
             let parsed: ConnectionMode = serde_json::from_str(&json).expect(name);
@@ -572,96 +551,112 @@ mod tests {
             assert_eq!(parsed.as_str(), name);
             assert_eq!(serde_json::to_string(&mode).unwrap(), json);
         }
-        // set_mode("desync") is the request the core accepts for Desync.
+        // Smart TUN is the default of the desktop app.
+        assert_eq!(ConnectionMode::default(), ConnectionMode::SmartTun);
+        // set_mode("smart_tun") is what the core expects.
         assert_eq!(
-            serde_json::to_string(&ConnectionMode::Desync).unwrap(),
-            "\"desync\""
+            serde_json::to_string(&ConnectionMode::SmartTun).unwrap(),
+            "\"smart_tun\""
         );
     }
-
     #[test]
-    fn desync_status_deserializes_without_webrtc_transport() {
-        // Shape of the core's get_status while Desync mode is operational.
+    fn legacy_desync_mode_parses_as_smart_tun() {
+        // A stored or reported "desync" is read as Smart TUN and written
+        // back as "smart_tun".
+        let parsed: ConnectionMode = serde_json::from_str("\"desync\"").expect("desync alias");
+        assert_eq!(parsed, ConnectionMode::SmartTun);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"smart_tun\"");
+    }
+    #[test]
+    fn smart_tun_status_deserializes_as_webrtc_transport() {
+        // Shape of the core's get_status while Smart TUN is operational:
+        // mode "smart_tun", transport "webrtc".
         let raw = r#"{
             "state": "DataPlaneOperational",
-            "stage": "desync",
-            "active_profile_id": "",
-            "mode": "desync",
-            "transport": "desync",
+            "stage": "connected",
+            "active_profile_id": "p1",
+            "mode": "smart_tun",
+            "transport": "webrtc",
             "split_mode": "all",
-            "active_transport": "desync",
+            "active_transport": "webrtc",
             "exit_node": "",
             "session_started_at": 0,
             "local_proxy_addr": "",
             "last_error": ""
         }"#;
-        let s: StatusSnapshot = serde_json::from_str(raw).expect("desync status");
-        assert_eq!(s.mode, ConnectionMode::Desync);
-        assert_eq!(s.transport, TransportMode::Desync);
-        assert_eq!(s.active_transport, "desync");
+        let s: StatusSnapshot = serde_json::from_str(raw).expect("smart tun status");
+        assert_eq!(s.mode, ConnectionMode::SmartTun);
+        assert_eq!(s.transport, TransportMode::Webrtc);
+        assert_eq!(s.active_transport, "webrtc");
         assert!(s.state.is_operational());
-        assert_eq!(s.transport.as_str(), "desync");
+        assert_eq!(s.transport.as_str(), "webrtc");
+        // A status still reporting the legacy mode name is read as Smart TUN.
+        let legacy = raw.replace("\"smart_tun\"", "\"desync\"");
+        let s: StatusSnapshot = serde_json::from_str(&legacy).expect("legacy desync status");
+        assert_eq!(s.mode, ConnectionMode::SmartTun);
     }
-
     #[test]
-    fn desync_settings_default_to_the_core_defaults() {
-        let d = DesyncSettings::default();
-        assert_eq!(d.mode, "auto");
-        assert_eq!(d.split_mode, "sni");
-        assert_eq!(d.fake_sni, "www.google.com");
-        assert_eq!(d.ttl, 3);
-        assert_eq!(d.dns, "1.1.1.1");
-        // The serialized shape is what set_desync expects.
+    fn smart_tun_settings_default_to_the_core_defaults() {
+        let d = SmartTunSettings::default();
+        assert_eq!(d.strategy, "auto");
+        assert_eq!(d.handshake_mtu, 64);
+        assert_eq!(d.fake_ttl, 4);
+        assert_eq!(d.junk_count, 0);
+        // The serialized shape is what set_smarttun expects.
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
-                "mode": "auto",
-                "split_mode": "sni",
-                "fake_sni": "www.google.com",
-                "ttl": 3,
-                "dns": "1.1.1.1"
+                "strategy": "auto",
+                "handshake_mtu": 64,
+                "fake_ttl": 4,
+                "junk_count": 0
             })
         );
-        // A get_desync response with every field present decodes to the same.
-        let back: DesyncSettings = serde_json::from_value(json).expect("desync settings");
+        // A get_smarttun response with every field present decodes to the same.
+        let back: SmartTunSettings = serde_json::from_value(json).expect("smart tun settings");
         assert_eq!(back, d);
+        assert_eq!(
+            SMARTTUN_STRATEGIES,
+            ["auto", "split", "disorder", "fake", "junk", "off"]
+        );
     }
-
     #[test]
-    fn desync_settings_fill_missing_fields_with_defaults() {
-        // A core that omits `dns` (omitempty) or a partial object still decodes.
-        let partial: DesyncSettings =
-            serde_json::from_str(r#"{"mode":"fake","ttl":7}"#).expect("partial desync");
-        assert_eq!(partial.mode, "fake");
-        assert_eq!(partial.ttl, 7);
-        assert_eq!(partial.split_mode, "sni");
-        assert_eq!(partial.fake_sni, "www.google.com");
-        assert_eq!(partial.dns, "1.1.1.1");
-        let empty: DesyncSettings = serde_json::from_str("{}").expect("empty desync");
-        assert_eq!(empty, DesyncSettings::default());
+    fn smart_tun_settings_fill_missing_fields_with_defaults() {
+        // A partial object still decodes; missing fields take the core defaults.
+        let partial: SmartTunSettings =
+            serde_json::from_str(r#"{"strategy":"fake","fake_ttl":7}"#).expect("partial smart tun");
+        assert_eq!(partial.strategy, "fake");
+        assert_eq!(partial.fake_ttl, 7);
+        assert_eq!(partial.handshake_mtu, 64);
+        assert_eq!(partial.junk_count, 0);
+        let empty: SmartTunSettings = serde_json::from_str("{}").expect("empty smart tun");
+        assert_eq!(empty, SmartTunSettings::default());
     }
-
     #[test]
-    fn desync_test_result_deserializes_go_success_and_failure() {
-        let ok: DesyncTestResult =
-            serde_json::from_str(r#"{"ok":true,"rtt_ms":128,"detail":"tls handshake ok"}"#)
-                .expect("desync test success");
+    fn smart_tun_test_result_deserializes_go_success_and_failure() {
+        let ok: SmartTunTestResult = serde_json::from_str(
+            r#"{"ok":true,"rtt_ms":128,"stage":"data_plane_operational","detail":"smart tun handshake ok"}"#,
+        )
+        .expect("smart tun test success");
         assert!(ok.ok);
         assert_eq!(ok.rtt_ms, 128);
-        assert_eq!(ok.detail, "tls handshake ok");
-        let fail: DesyncTestResult =
-            serde_json::from_str(r#"{"ok":false,"rtt_ms":0,"detail":"dial tcp: i/o timeout"}"#)
-                .expect("desync test failure");
+        assert_eq!(ok.stage, "data_plane_operational");
+        assert_eq!(ok.detail, "smart tun handshake ok");
+        let fail: SmartTunTestResult = serde_json::from_str(
+            r#"{"ok":false,"rtt_ms":0,"stage":"timeout","detail":"probe timeout"}"#,
+        )
+        .expect("smart tun test failure");
         assert!(!fail.ok);
         assert_eq!(fail.rtt_ms, 0);
-        assert_eq!(fail.detail, "dial tcp: i/o timeout");
-        let bare: DesyncTestResult = serde_json::from_str("{}").expect("bare result");
+        assert_eq!(fail.stage, "timeout");
+        assert_eq!(fail.detail, "probe timeout");
+        let bare: SmartTunTestResult = serde_json::from_str("{}").expect("bare result");
         assert!(!bare.ok);
         assert_eq!(bare.rtt_ms, 0);
+        assert!(bare.stage.is_empty());
         assert!(bare.detail.is_empty());
     }
-
     #[test]
     fn profile_summary_carries_v2_format_and_fingerprint() {
         let raw = r#"{

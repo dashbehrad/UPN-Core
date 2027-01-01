@@ -37,6 +37,11 @@ pub const DEFAULT_WEBRTC_ALT_PORTS: [u16; 2] = [8443, 2053];
 /// data plane packets of at most 1280 bytes. A profile or server config may ask
 /// for up to 1500 (standard Ethernet, MSS clamp 1460).
 pub const DEFAULT_WEBRTC_MTU: u16 = 1280;
+/// Server-side DTLS handshake MTU of the WebRTC listeners (server.json
+/// `handshake_mtu`), the Smart TUN default: the server's handshake flight is
+/// fragmented into DTLS records of at most 64 bytes, matching the Smart TUN
+/// clients (32..=1200; unset keeps pion's 1200, which older servers used).
+pub const DEFAULT_WEBRTC_HANDSHAKE_MTU: u16 = 64;
 /// System account that owns the server state and runs the systemd unit
 /// (`User=upn`, `Group=upn`).
 pub const SERVICE_GROUP: &str = "upn";
@@ -191,6 +196,11 @@ pub struct ServerConfig {
     pub webrtc_dtls_cert_path: String,
     #[serde(default)]
     pub webrtc_dtls_key_path: String,
+    /// DTLS handshake MTU of the WebRTC listeners (Smart TUN). `None` leaves
+    /// the key out of server.json (upnd then uses pion's 1200); the wizard
+    /// writes `DEFAULT_WEBRTC_HANDSHAKE_MTU` (64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_mtu: Option<u16>,
     #[serde(default)]
     pub domain: String,
     pub ipv4_subnet: String,
@@ -486,6 +496,7 @@ pub fn run_install_wizard() -> Result<(), String> {
         webrtc_alt_ports: webrtc_alt,
         webrtc_dtls_cert_path: "/etc/upn/certs/webrtc_dtls_cert.pem".to_string(),
         webrtc_dtls_key_path: "/etc/upn/certs/webrtc_dtls_key.pem".to_string(),
+        handshake_mtu: Some(DEFAULT_WEBRTC_HANDSHAKE_MTU),
         domain: public_endpoint,
         ipv4_subnet: DEFAULT_TUNNEL_SUBNET.to_string(),
         ipv6_subnet: format!("{DEFAULT_TUNNEL_IPV6_PREFIX}/64"),

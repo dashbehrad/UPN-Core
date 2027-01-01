@@ -14,20 +14,20 @@ use iced_wgpu::glass::{GlassSpec, Spring};
 use upn_shared::configuration::{is_v2_uri, validate_v2_uri};
 use upn_shared::ipc::IpcClient;
 use upn_shared::{
-    ConnectionMode, ConnectionState, DesyncSettings, DesyncTestResult, Language, Localizer,
-    MetricsSnapshot, ProfileSummary, StatsSnapshot, StatusSnapshot,
+    ConnectionMode, ConnectionState, Language, Localizer, MetricsSnapshot, ProfileSummary,
+    SmartTunSettings, SmartTunTestResult, StatsSnapshot, StatusSnapshot, SMARTTUN_MAX_FAKE_TTL,
+    SMARTTUN_MAX_HANDSHAKE_MTU, SMARTTUN_MAX_JUNK_COUNT, SMARTTUN_MIN_FAKE_TTL,
+    SMARTTUN_MIN_HANDSHAKE_MTU, SMARTTUN_MIN_JUNK_COUNT,
 };
 
 use crate::ui::home::{HomeCallbacks, HomeView, PingDisplay, PingOutcome};
-use crate::ui::settings::{AppPreferences, DesyncFeedback, DesyncTestOutcome};
+use crate::ui::settings::{AppPreferences, SmartTunFeedback, SmartTunTestOutcome};
 use crate::ui::Page;
 
-/// Target of the Desync "Test" button: a real TLS handshake through the Desync
-/// dialer to a well-known host. The core applies the same defaults for empty
-/// values and clamps the timeout to 1000..15000 ms.
-const DESYNC_TEST_HOST: &str = "www.google.com";
-const DESYNC_TEST_PORT: u16 = 443;
-const DESYNC_TEST_TIMEOUT_MS: u32 = 5000;
+/// Timeout of the Smart TUN "Test" button: a real WebRTC handshake to the
+/// active profile's server through the Smart TUN shaper. The core clamps the
+/// timeout to 1000..15000 ms.
+const SMARTTUN_TEST_TIMEOUT_MS: u32 = 5000;
 
 fn preferences_path() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
@@ -90,11 +90,28 @@ fn parse_split_selected(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses the TTL input of the Desync card: a whole number in 1..=255, the
-/// range the core accepts (`desync.ErrInvalidTTL`).
-fn parse_desync_ttl(input: &str) -> Option<u8> {
-    match input.trim().parse::<u8>() {
-        Ok(ttl) if ttl >= 1 => Some(ttl),
+/// Parses the Handshake MTU input of the Smart TUN card: a whole number in
+/// 32..=1200, the range the core accepts (`smarttun.MinHandshakeMTU`..
+/// `smarttun.MaxHandshakeMTU`).
+fn parse_smarttun_mtu(input: &str) -> Option<i64> {
+    match input.trim().parse::<i64>() {
+        Ok(v) if (SMARTTUN_MIN_HANDSHAKE_MTU..=SMARTTUN_MAX_HANDSHAKE_MTU).contains(&v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Parses the Fake TTL input of the Smart TUN card: a whole number in 1..=64.
+fn parse_smarttun_ttl(input: &str) -> Option<i64> {
+    match input.trim().parse::<i64>() {
+        Ok(v) if (SMARTTUN_MIN_FAKE_TTL..=SMARTTUN_MAX_FAKE_TTL).contains(&v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Parses the Junk count input of the Smart TUN card: a whole number in 0..=16.
+fn parse_smarttun_junk(input: &str) -> Option<i64> {
+    match input.trim().parse::<i64>() {
+        Ok(v) if (SMARTTUN_MIN_JUNK_COUNT..=SMARTTUN_MAX_JUNK_COUNT).contains(&v) => Some(v),
         _ => None,
     }
 }
@@ -299,16 +316,18 @@ struct UpnDesktopApp {
     split_selected_input: String,
     split_input_touched: bool,
     clienthello: String,
-    /// Desync (DPI bypass) form state, loaded from `get_desync` and edited in
-    /// the Desync card. `desync_dirty` is set by any edit so the one-second
+    /// Smart TUN form state, loaded from `get_smarttun` and edited in the
+    /// Smart TUN card. `smarttun_dirty` is set by any edit so the one-second
     /// poll does not overwrite what the user is typing.
-    desync: DesyncSettings,
-    desync_ttl_input: String,
-    desync_dirty: bool,
-    desync_saving: bool,
-    desync_testing: bool,
-    desync_test: Option<DesyncTestOutcome>,
-    desync_feedback: Option<DesyncFeedback>,
+    smarttun: SmartTunSettings,
+    smarttun_mtu_input: String,
+    smarttun_ttl_input: String,
+    smarttun_junk_input: String,
+    smarttun_dirty: bool,
+    smarttun_saving: bool,
+    smarttun_testing: bool,
+    smarttun_test: Option<SmartTunTestOutcome>,
+    smarttun_feedback: Option<SmartTunFeedback>,
     retry_requested: bool,
     retry_pending: bool,
     retry_attempts: u32,
@@ -347,15 +366,14 @@ enum Message {
     SaveSplit,
     SelectClientHello(String),
     ClientHelloResult(Result<upn_shared::ClientHelloState, String>),
-    DesyncModeChanged(String),
-    DesyncSplitModeChanged(String),
-    DesyncFakeSniChanged(String),
-    DesyncTtlChanged(String),
-    DesyncDnsChanged(String),
-    SaveDesync,
-    DesyncSaved(Result<DesyncSettings, String>),
-    TestDesync,
-    DesyncTested(Result<DesyncTestResult, String>),
+    SmartTunStrategyChanged(String),
+    SmartTunMtuChanged(String),
+    SmartTunTtlChanged(String),
+    SmartTunJunkChanged(String),
+    SaveSmartTun,
+    SmartTunSaved(Result<SmartTunSettings, String>),
+    TestSmartTun,
+    SmartTunTested(Result<SmartTunTestResult, String>),
     Ping,
     PingFinished(Result<upn_shared::PingResult, String>),
     SearchChanged(String),
@@ -376,7 +394,7 @@ enum Message {
         Result<Vec<ProfileSummary>, String>,
         Result<StatsSnapshot, String>,
         Option<upn_shared::ClientHelloState>,
-        Option<DesyncSettings>,
+        Option<SmartTunSettings>,
     ),
     ModeResult(ConnectionMode, Result<StatusSnapshot, String>),
     ActionResult(Result<(), String>),
@@ -408,13 +426,15 @@ impl UpnDesktopApp {
             split_selected_input: String::new(),
             split_input_touched: false,
             clienthello: "auto".to_string(),
-            desync: DesyncSettings::default(),
-            desync_ttl_input: DesyncSettings::default().ttl.to_string(),
-            desync_dirty: false,
-            desync_saving: false,
-            desync_testing: false,
-            desync_test: None,
-            desync_feedback: None,
+            smarttun: SmartTunSettings::default(),
+            smarttun_mtu_input: SmartTunSettings::default().handshake_mtu.to_string(),
+            smarttun_ttl_input: SmartTunSettings::default().fake_ttl.to_string(),
+            smarttun_junk_input: SmartTunSettings::default().junk_count.to_string(),
+            smarttun_dirty: false,
+            smarttun_saving: false,
+            smarttun_testing: false,
+            smarttun_test: None,
+            smarttun_feedback: None,
             retry_requested: false,
             retry_pending: false,
             retry_attempts: 0,
@@ -522,7 +542,7 @@ impl UpnDesktopApp {
                         let pr = ipc.list_profiles().await.map_err(|e| e.to_string());
                         let stt = ipc.get_stats().await.map_err(|e| e.to_string());
                         let ch = ipc.get_clienthello().await.ok();
-                        let ds = ipc.get_desync().await.ok();
+                        let ds = ipc.get_smarttun().await.ok();
                         (st, mt, pr, stt, ch, ds)
                     },
                     |(st, mt, pr, stt, ch, ds)| Message::Polled(st, mt, pr, stt, ch, ds),
@@ -583,11 +603,13 @@ impl UpnDesktopApp {
                     }
                 }
                 if let Some(d) = ds {
-                    // Load the Desync settings on start (and follow changes made
-                    // elsewhere) unless the user is editing the card.
-                    if !self.desync_dirty {
-                        self.desync_ttl_input = d.ttl.to_string();
-                        self.desync = d;
+                    // Load the Smart TUN settings on start (and follow changes
+                    // made elsewhere) unless the user is editing the card.
+                    if !self.smarttun_dirty {
+                        self.smarttun_mtu_input = d.handshake_mtu.to_string();
+                        self.smarttun_ttl_input = d.fake_ttl.to_string();
+                        self.smarttun_junk_input = d.junk_count.to_string();
+                        self.smarttun = d;
                     }
                 }
                 if core_ok {
@@ -806,97 +828,127 @@ impl UpnDesktopApp {
                     Message::ActionResult,
                 );
             }
-            Message::DesyncModeChanged(mode) => {
-                self.desync.mode = mode;
-                self.desync_edited();
+            Message::SmartTunStrategyChanged(strategy) => {
+                self.smarttun.strategy = strategy;
+                self.smarttun_edited();
             }
-            Message::DesyncSplitModeChanged(mode) => {
-                self.desync.split_mode = mode;
-                self.desync_edited();
+            Message::SmartTunMtuChanged(value) => {
+                self.smarttun_mtu_input = value;
+                self.smarttun_edited();
             }
-            Message::DesyncFakeSniChanged(value) => {
-                self.desync.fake_sni = value;
-                self.desync_edited();
+            Message::SmartTunTtlChanged(value) => {
+                self.smarttun_ttl_input = value;
+                self.smarttun_edited();
             }
-            Message::DesyncTtlChanged(value) => {
-                self.desync_ttl_input = value;
-                self.desync_edited();
+            Message::SmartTunJunkChanged(value) => {
+                self.smarttun_junk_input = value;
+                self.smarttun_edited();
             }
-            Message::DesyncDnsChanged(value) => {
-                self.desync.dns = value;
-                self.desync_edited();
-            }
-            Message::SaveDesync => {
-                if self.desync_saving || self.desync_testing {
+            Message::SaveSmartTun => {
+                if self.smarttun_saving || self.smarttun_testing {
                     return Task::none();
                 }
-                // The TTL input is free text while editing; validate it here so
-                // the core never sees a value it would only reject.
-                let ttl = match parse_desync_ttl(&self.desync_ttl_input) {
-                    Some(ttl) => ttl,
+                // The numeric inputs are free text while editing; validate
+                // them here so the core never sees a value it would only
+                // clamp or reject.
+                let loc = Localizer::new(self.lang);
+                let mtu = match parse_smarttun_mtu(&self.smarttun_mtu_input) {
+                    Some(v) => v,
                     None => {
-                        self.desync_feedback = Some(DesyncFeedback::Error(
-                            Localizer::new(self.lang)
-                                .t("settings.desync_ttl_invalid")
-                                .to_string(),
+                        self.smarttun_feedback = Some(SmartTunFeedback::Error(
+                            loc.t("settings.smarttun_mtu_invalid").to_string(),
                         ));
                         return Task::none();
                     }
                 };
-                self.desync.ttl = ttl;
-                self.desync_saving = true;
-                self.desync_feedback = None;
-                let settings = self.desync.clone();
+                let ttl = match parse_smarttun_ttl(&self.smarttun_ttl_input) {
+                    Some(v) => v,
+                    None => {
+                        self.smarttun_feedback = Some(SmartTunFeedback::Error(
+                            loc.t("settings.smarttun_ttl_invalid").to_string(),
+                        ));
+                        return Task::none();
+                    }
+                };
+                let junk = match parse_smarttun_junk(&self.smarttun_junk_input) {
+                    Some(v) => v,
+                    None => {
+                        self.smarttun_feedback = Some(SmartTunFeedback::Error(
+                            loc.t("settings.smarttun_junk_invalid").to_string(),
+                        ));
+                        return Task::none();
+                    }
+                };
+                self.smarttun.handshake_mtu = mtu;
+                self.smarttun.fake_ttl = ttl;
+                self.smarttun.junk_count = junk;
+                self.smarttun_saving = true;
+                self.smarttun_feedback = None;
+                let settings = self.smarttun.clone();
                 let ipc = self.ipc.clone();
                 return Task::perform(
-                    async move { ipc.set_desync(&settings).await.map_err(|e| e.to_string()) },
-                    Message::DesyncSaved,
+                    async move { ipc.set_smarttun(&settings).await.map_err(|e| e.to_string()) },
+                    Message::SmartTunSaved,
                 );
             }
-            Message::DesyncSaved(result) => {
-                self.desync_saving = false;
+            Message::SmartTunSaved(result) => {
+                self.smarttun_saving = false;
                 match result {
                     Ok(saved) => {
                         // The core answers with the stored (normalized) config.
-                        self.desync_ttl_input = saved.ttl.to_string();
-                        self.desync = saved;
-                        self.desync_dirty = false;
-                        self.desync_feedback = Some(DesyncFeedback::Saved);
+                        self.smarttun_mtu_input = saved.handshake_mtu.to_string();
+                        self.smarttun_ttl_input = saved.fake_ttl.to_string();
+                        self.smarttun_junk_input = saved.junk_count.to_string();
+                        self.smarttun = saved;
+                        self.smarttun_dirty = false;
+                        self.smarttun_feedback = Some(SmartTunFeedback::Saved);
                     }
-                    Err(err) => self.desync_feedback = Some(DesyncFeedback::Error(err)),
+                    Err(err) => self.smarttun_feedback = Some(SmartTunFeedback::Error(err)),
                 }
             }
-            Message::TestDesync => {
-                if self.desync_saving || self.desync_testing || self.desync_test_blocked() {
+            Message::TestSmartTun => {
+                if self.smarttun_saving || self.smarttun_testing || self.smarttun_test_blocked() {
                     return Task::none();
                 }
-                self.desync_testing = true;
-                self.desync_test = None;
+                // Test what is in the form right now: a half-typed number
+                // falls back to the stored value, the strategy is always valid.
+                let mut candidate = self.smarttun.clone();
+                if let Some(v) = parse_smarttun_mtu(&self.smarttun_mtu_input) {
+                    candidate.handshake_mtu = v;
+                }
+                if let Some(v) = parse_smarttun_ttl(&self.smarttun_ttl_input) {
+                    candidate.fake_ttl = v;
+                }
+                if let Some(v) = parse_smarttun_junk(&self.smarttun_junk_input) {
+                    candidate.junk_count = v;
+                }
+                self.smarttun_testing = true;
+                self.smarttun_test = None;
                 let ipc = self.ipc.clone();
                 return Task::perform(
                     async move {
-                        ipc.test_desync(DESYNC_TEST_HOST, DESYNC_TEST_PORT, DESYNC_TEST_TIMEOUT_MS)
+                        ipc.test_smarttun(&candidate, SMARTTUN_TEST_TIMEOUT_MS)
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::DesyncTested,
+                    Message::SmartTunTested,
                 );
             }
-            Message::DesyncTested(result) => {
-                self.desync_testing = false;
-                self.desync_test = Some(match result {
-                    Ok(r) if r.ok => DesyncTestOutcome::Success {
+            Message::SmartTunTested(result) => {
+                self.smarttun_testing = false;
+                self.smarttun_test = Some(match result {
+                    Ok(r) if r.ok => SmartTunTestOutcome::Success {
                         rtt_ms: r.rtt_ms,
                         detail: r.detail,
                     },
-                    Ok(r) => DesyncTestOutcome::Failure {
+                    Ok(r) => SmartTunTestOutcome::Failure {
                         detail: if r.detail.is_empty() {
                             "test failed".to_string()
                         } else {
                             r.detail
                         },
                     },
-                    Err(err) => DesyncTestOutcome::Failure { detail: err },
+                    Err(err) => SmartTunTestOutcome::Failure { detail: err },
                 });
             }
             Message::SearchChanged(q) => self.search_query = q,
@@ -1058,13 +1110,15 @@ impl UpnDesktopApp {
                     split_mode: &self.status.split_mode,
                     split_selected_input: &self.split_selected_input,
                     clienthello: &self.clienthello,
-                    desync: &self.desync,
-                    desync_ttl_input: &self.desync_ttl_input,
-                    desync_saving: self.desync_saving,
-                    desync_testing: self.desync_testing,
-                    desync_test_blocked: self.desync_test_blocked(),
-                    desync_test: self.desync_test.as_ref(),
-                    desync_feedback: self.desync_feedback.as_ref(),
+                    smarttun: &self.smarttun,
+                    smarttun_mtu_input: &self.smarttun_mtu_input,
+                    smarttun_ttl_input: &self.smarttun_ttl_input,
+                    smarttun_junk_input: &self.smarttun_junk_input,
+                    smarttun_saving: self.smarttun_saving,
+                    smarttun_testing: self.smarttun_testing,
+                    smarttun_test_blocked: self.smarttun_test_blocked(),
+                    smarttun_test: self.smarttun_test.as_ref(),
+                    smarttun_feedback: self.smarttun_feedback.as_ref(),
                     prefs: &self.prefs,
                     feedback: self.feedback.as_deref(),
                 },
@@ -1076,13 +1130,12 @@ impl UpnDesktopApp {
                     on_toggle_tray: Box::new(Message::ToggleTray),
                     on_toggle_reconnect: Box::new(Message::ToggleReconnect),
                     on_select_clienthello: Box::new(Message::SelectClientHello),
-                    on_desync_mode: Box::new(Message::DesyncModeChanged),
-                    on_desync_split_mode: Box::new(Message::DesyncSplitModeChanged),
-                    on_desync_fake_sni: Box::new(Message::DesyncFakeSniChanged),
-                    on_desync_ttl: Box::new(Message::DesyncTtlChanged),
-                    on_desync_dns: Box::new(Message::DesyncDnsChanged),
-                    on_desync_test: Message::TestDesync,
-                    on_desync_save: Message::SaveDesync,
+                    on_smarttun_strategy: Box::new(Message::SmartTunStrategyChanged),
+                    on_smarttun_mtu: Box::new(Message::SmartTunMtuChanged),
+                    on_smarttun_ttl: Box::new(Message::SmartTunTtlChanged),
+                    on_smarttun_junk: Box::new(Message::SmartTunJunkChanged),
+                    on_smarttun_test: Message::TestSmartTun,
+                    on_smarttun_save: Message::SaveSmartTun,
                 },
             ),
         };
@@ -1114,25 +1167,23 @@ impl UpnDesktopApp {
 
     fn connect_material(&self) -> ui::glass::GlassMaterial {
         let has_profile = self.profiles.iter().any(|p| p.active);
-        // Desync needs no profile, so its Connect toggle is actionable without one.
-        let can_connect = has_profile || self.status.mode == ConnectionMode::Desync;
-        ui::home::connect_material(self.status.state, can_connect)
+        ui::home::connect_material(self.status.state, has_profile)
     }
 
-    /// Test is refused while a session is active or starting: `test_desync`
-    /// dials through an unprotected socket outside the tunnel.
-    fn desync_test_blocked(&self) -> bool {
+    /// Test is refused while a session is active or starting: `test_smarttun`
+    /// starts its own WebRTC session to the server next to the running one.
+    fn smarttun_test_blocked(&self) -> bool {
         self.status.state.is_operational()
             || self.status.state.is_in_progress()
             || self.status.state == ConnectionState::Disconnecting
     }
 
-    /// Any edit of the Desync card: keep the poll from overwriting the form and
-    /// drop the now stale Test / Saved feedback.
-    fn desync_edited(&mut self) {
-        self.desync_dirty = true;
-        self.desync_feedback = None;
-        self.desync_test = None;
+    /// Any edit of the Smart TUN card: keep the poll from overwriting the form
+    /// and drop the now stale Test / Saved feedback.
+    fn smarttun_edited(&mut self) {
+        self.smarttun_dirty = true;
+        self.smarttun_feedback = None;
+        self.smarttun_test = None;
     }
 
     /// Expands the glass droplet out of the Connect toggle when it is pressed.
@@ -1175,7 +1226,7 @@ impl UpnDesktopApp {
             | ConnectionState::Authenticated
             | ConnectionState::Reconnecting => true,
             ConnectionState::Disconnected | ConnectionState::Error => {
-                self.profiles.iter().any(|p| p.active) || self.status.mode == ConnectionMode::Desync
+                self.profiles.iter().any(|p| p.active)
             }
             ConnectionState::Disconnecting => false,
         }
@@ -1260,16 +1311,26 @@ mod startup_tests {
     }
 
     #[test]
-    fn desync_ttl_accepts_only_the_range_the_core_allows() {
-        assert_eq!(parse_desync_ttl("3"), Some(3));
-        assert_eq!(parse_desync_ttl(" 255 "), Some(255));
-        assert_eq!(parse_desync_ttl("1"), Some(1));
-        // 0 and 256 are outside 1..=255 (ErrInvalidTTL in the core).
-        assert_eq!(parse_desync_ttl("0"), None);
-        assert_eq!(parse_desync_ttl("256"), None);
-        assert_eq!(parse_desync_ttl("-3"), None);
-        assert_eq!(parse_desync_ttl(""), None);
-        assert_eq!(parse_desync_ttl("abc"), None);
-        assert_eq!(parse_desync_ttl("3.5"), None);
+    fn smarttun_inputs_accept_only_the_range_the_core_allows() {
+        assert_eq!(parse_smarttun_mtu("64"), Some(64));
+        assert_eq!(parse_smarttun_mtu(" 32 "), Some(32));
+        assert_eq!(parse_smarttun_mtu("1200"), Some(1200));
+        assert_eq!(parse_smarttun_mtu("31"), None);
+        assert_eq!(parse_smarttun_mtu("1201"), None);
+        assert_eq!(parse_smarttun_mtu(""), None);
+        assert_eq!(parse_smarttun_mtu("abc"), None);
+        assert_eq!(parse_smarttun_mtu("64.5"), None);
+        assert_eq!(parse_smarttun_ttl("4"), Some(4));
+        assert_eq!(parse_smarttun_ttl("1"), Some(1));
+        assert_eq!(parse_smarttun_ttl("64"), Some(64));
+        assert_eq!(parse_smarttun_ttl("0"), None);
+        assert_eq!(parse_smarttun_ttl("65"), None);
+        assert_eq!(parse_smarttun_ttl("-3"), None);
+        assert_eq!(parse_smarttun_ttl(""), None);
+        assert_eq!(parse_smarttun_junk("0"), Some(0));
+        assert_eq!(parse_smarttun_junk("16"), Some(16));
+        assert_eq!(parse_smarttun_junk("-1"), None);
+        assert_eq!(parse_smarttun_junk("17"), None);
+        assert_eq!(parse_smarttun_junk(""), None);
     }
 }

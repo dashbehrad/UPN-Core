@@ -166,9 +166,8 @@ func ipDefaultRoute(skipIface string) (gw, dev string, ok bool) {
 
 // PhysicalDefaultRoute returns the gateway ("" for an on-link default) and the
 // device of the host's IPv4 default route, skipping excludeAdapter and
-// loopback: the physical uplink. Desync mode uses it to bind its upstream
-// sockets to the uplink with SO_BINDTODEVICE, so they do not loop back into
-// the TUN adapter that now carries the default route.
+// loopback: the physical uplink, the interface the WebRTC outer socket has to
+// use while the TUN adapter carries the default route.
 func PhysicalDefaultRoute(excludeAdapter string) (gateway, device string, ok bool) {
 	return ipDefaultRoute(excludeAdapter)
 }

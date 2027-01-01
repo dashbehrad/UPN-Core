@@ -8,9 +8,9 @@ use tokio::time::timeout;
 
 use crate::error::{Result, UpnError};
 use crate::models::{
-    ClientHelloState, ConnectionMode, CoreVersionInfo, DesyncSettings, DesyncTestResult,
-    DiagnosticCheck, DnsConfig, DnsState, EndpointMemorySnapshot, MetricsSnapshot, ModeInfo,
-    PingResult, ProfileSummary, StatsSnapshot, StatusSnapshot,
+    ClientHelloState, ConnectionMode, CoreVersionInfo, DiagnosticCheck, DnsConfig, DnsState,
+    EndpointMemorySnapshot, MetricsSnapshot, ModeInfo, PingResult, ProfileSummary,
+    SmartTunSettings, SmartTunTestResult, StatsSnapshot, StatusSnapshot,
 };
 
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -18,22 +18,19 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The daemon's `ping` does three control-channel probes with 2s timeouts
 /// each, so it can take up to ~6 seconds before it answers.
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
-/// `test_desync` runs a real TLS handshake and the core clamps its own timeout
-/// to 15 s, so the IPC deadline has to sit above that.
-const DESYNC_TEST_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Request body of `set_desync`: the core unmarshals it straight into
-/// `desync.Config`, so the field names are the struct's own.
-fn desync_payload(settings: &DesyncSettings) -> Value {
+/// `test_smarttun` runs a real WebRTC handshake and the core clamps its own
+/// timeout to 15 s, so the IPC deadline has to sit above that.
+const SMARTTUN_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Request body of `set_smarttun`: the core unmarshals it straight into
+/// `smarttun.Config`, so the field names are the struct's own.
+fn smarttun_payload(settings: &SmartTunSettings) -> Value {
     serde_json::to_value(settings).unwrap_or_else(|_| json!({}))
 }
-
-/// Request body of `test_desync`. The core fills in defaults for empty host,
-/// zero port and zero timeout and clamps the timeout to 1000..15000 ms.
-fn desync_test_payload(host: &str, port: u16, timeout_ms: u32) -> Value {
-    json!({ "host": host, "port": port, "timeout_ms": timeout_ms })
+/// Request body of `test_smarttun`: the candidate configuration nested under
+/// `config` and a timeout the core clamps to 1000..15000 ms (default 5 s).
+fn smarttun_test_payload(settings: &SmartTunSettings, timeout_ms: u32) -> Value {
+    json!({ "config": smarttun_payload(settings), "timeout_ms": timeout_ms })
 }
-
 async fn exchange<S>(mut stream: S, encoded: &[u8]) -> Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -435,39 +432,35 @@ impl IpcClient {
         self.call("get_mode", json!({})).await
     }
 
-    /// The Desync (DPI bypass) configuration (`get_desync`): strategy, split
-    /// mode, fake SNI, TTL and the TUN DNS. The core always answers with a
-    /// complete, valid configuration.
-    pub async fn get_desync(&self) -> Result<DesyncSettings> {
-        self.call("get_desync", json!({})).await
+    /// The Smart TUN handshake shaping configuration (`get_smarttun`):
+    /// strategy, handshake MTU, fake TTL and junk count. The core always
+    /// answers with a complete, valid configuration.
+    pub async fn get_smarttun(&self) -> Result<SmartTunSettings> {
+        self.call("get_smarttun", json!({})).await
     }
-
-    /// Store the Desync configuration (`set_desync`). The core validates it
-    /// (an invalid value comes back as an IPC error with a message) and
+    /// Store the Smart TUN configuration (`set_smarttun`). The core validates
+    /// it (an invalid value comes back as an IPC error with a message) and
     /// refuses the change while a connection is active, so the running stack
     /// keeps the settings it started with. Returns the stored configuration.
-    pub async fn set_desync(&self, settings: &DesyncSettings) -> Result<DesyncSettings> {
-        self.call("set_desync", desync_payload(settings)).await
+    pub async fn set_smarttun(&self, settings: &SmartTunSettings) -> Result<SmartTunSettings> {
+        self.call("set_smarttun", smarttun_payload(settings)).await
     }
-
-    /// Try a real TLS handshake to `host:port` through the Desync dialer with
-    /// the controller's current Desync settings (`test_desync`). Success and
-    /// failure both come back as a result (`ok`, `rtt_ms`, `detail`); only a
-    /// broken IPC link is an `Err`.
-    pub async fn test_desync(
+    /// Try a real WebRTC handshake to the active profile's server through
+    /// the Smart TUN shaper with the candidate `settings` (`test_smarttun`).
+    /// Success and failure both come back as a result (`ok`, `rtt_ms`,
+    /// `stage`, `detail`); only a broken IPC link is an `Err`.
+    pub async fn test_smarttun(
         &self,
-        host: &str,
-        port: u16,
+        settings: &SmartTunSettings,
         timeout_ms: u32,
-    ) -> Result<DesyncTestResult> {
+    ) -> Result<SmartTunTestResult> {
         self.call_with_timeout(
-            "test_desync",
-            desync_test_payload(host, port, timeout_ms),
-            DESYNC_TEST_TIMEOUT,
+            "test_smarttun",
+            smarttun_test_payload(settings, timeout_ms),
+            SMARTTUN_TEST_TIMEOUT,
         )
         .await
     }
-
     pub async fn run_diagnostics(&self) -> Result<Vec<DiagnosticCheck>> {
         self.call("run_diagnostics", json!({})).await
     }
@@ -503,45 +496,54 @@ mod tests {
     }
 
     #[test]
-    fn desync_payload_uses_the_go_config_field_names() {
-        let settings = DesyncSettings {
-            mode: "disorder".into(),
-            split_mode: "chunk:20".into(),
-            fake_sni: "example.com".into(),
-            ttl: 5,
-            dns: "1.1.1.1".into(),
+    fn smarttun_payload_uses_the_go_config_field_names() {
+        let settings = SmartTunSettings {
+            strategy: "disorder".into(),
+            handshake_mtu: 80,
+            fake_ttl: 5,
+            junk_count: 3,
         };
         assert_eq!(
-            desync_payload(&settings),
+            smarttun_payload(&settings),
             json!({
-                "mode": "disorder",
-                "split_mode": "chunk:20",
-                "fake_sni": "example.com",
-                "ttl": 5,
-                "dns": "1.1.1.1"
+                "strategy": "disorder",
+                "handshake_mtu": 80,
+                "fake_ttl": 5,
+                "junk_count": 3
             })
         );
         // The default settings produce the core's default object.
         assert_eq!(
-            desync_payload(&DesyncSettings::default()),
+            smarttun_payload(&SmartTunSettings::default()),
             json!({
-                "mode": "auto",
-                "split_mode": "sni",
-                "fake_sni": "www.google.com",
-                "ttl": 3,
-                "dns": "1.1.1.1"
+                "strategy": "auto",
+                "handshake_mtu": 64,
+                "fake_ttl": 4,
+                "junk_count": 0
             })
         );
     }
-
     #[test]
-    fn desync_test_payload_carries_host_port_and_timeout() {
+    fn smarttun_test_payload_carries_candidate_config_and_timeout() {
+        let settings = SmartTunSettings {
+            strategy: "split".into(),
+            handshake_mtu: 64,
+            fake_ttl: 4,
+            junk_count: 0,
+        };
         assert_eq!(
-            desync_test_payload("www.google.com", 443, 5000),
-            json!({ "host": "www.google.com", "port": 443, "timeout_ms": 5000 })
+            smarttun_test_payload(&settings, 5000),
+            json!({
+                "config": {
+                    "strategy": "split",
+                    "handshake_mtu": 64,
+                    "fake_ttl": 4,
+                    "junk_count": 0
+                },
+                "timeout_ms": 5000
+            })
         );
     }
-
     /// A fake core on a loopback port. `allow` decides whether it proves
     /// knowledge of the token. Returns the port and the request line it saw
     /// after the handshake (None when the client stopped after a refusal).

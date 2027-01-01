@@ -157,33 +157,6 @@ func (c *Controller) SetClientHello(profile string) error {
 	return nil
 }
 
-// transportForDial returns the transport a connect attempt should use: a copy
-// of the WebRTC transport with the endpoint memory and the endpoint lock
-// attached, so the per-network learning applies to every dial.
-func (c *Controller) transportForDial() transportiface.Transport {
-	c.mu.RLock()
-	tr := c.webrtcTransport
-	mem := c.memory
-	lock := c.endpointLock
-	hello := c.clientHello
-	c.mu.RUnlock()
-	if tr == nil {
-		return nil
-	}
-	if wt, ok := tr.(*webrtc.Transport); ok {
-		cp := *wt
-		cp.Memory = mem
-		if lock != "" {
-			cp.EndpointLock = lock
-		}
-		if hello != "" {
-			cp.ClientHelloProfile = hello
-		}
-		return &cp
-	}
-	return tr
-}
-
 // lockedEndpointIn reports whether a strict endpoint lock is active and
 // matches one of the profile's endpoints (a lock that matches nothing is
 // ignored by the transport and automatic ordering is used).
@@ -441,11 +414,14 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 	var pump *tunPump
 	activeTransport := transportiface.TransportWebRTC
 	fallbackReason := ""
-	if mode == ModeTUN {
-		// TUN mode is the desktop default for upn://v2 profiles: bring up the
-		// OS adapter and feed it from the session's tun channel. No LocalProxy,
-		// no system proxy: every IP packet of the machine goes adapter -> tun
-		// channel -> server TUN (and back).
+	if mode == ModeTUN || mode == ModeSmartTun {
+		// TUN and Smart TUN modes bring up the OS adapter and feed it from the
+		// session's tun channel. No LocalProxy, no system proxy: every IP packet
+		// of the machine goes adapter -> tun channel -> server TUN (and back).
+		// Smart TUN differs only in the dial: transportForDial attached the
+		// Smart TUN settings, so the DTLS handshake of the outer UDP socket is
+		// fragmented/reshaped on its way out. The tunnel, the exit IP (the
+		// server's) and the data path are the same as TUN.
 		activeTransport = transportWebRCTTUN
 		pump, err = c.activateTUN(p, info)
 		if err != nil {
@@ -469,7 +445,7 @@ func (c *Controller) performConnectWebRTC(ctx context.Context, gen uint64, p con
 			pump.Start()
 		}
 	}
-	if mode != ModeTUN {
+	if mode != ModeTUN && mode != ModeSmartTun {
 		// The probe answered: the tun data path works end to end. Install the
 		// session as the LocalProxy stream source (s-N streams) and bring up
 		// the proxy.

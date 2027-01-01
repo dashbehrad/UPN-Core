@@ -12,6 +12,7 @@ import (
 
 	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/netmemory"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 	"github.com/upn-network/upn/core/go/internal/transportiface"
 )
 
@@ -68,6 +69,14 @@ type Transport struct {
 	// switch); the controller, mobile and tests set it from the user's
 	// setting. It is applied to Dial in Connect.
 	ClientHelloProfile string
+	// SmartTun, when non-nil and not resolved to "off", turns every dial of
+	// this transport into Smart TUN: the outer UDP socket is wrapped by the
+	// smarttun shaper (DTLS handshake fragmentation, optional reverse order,
+	// low-TTL fake ClientHello, junk datagrams) and the DTLS handshake MTU is
+	// set to SmartTun.HandshakeMTU. Nil is plain TUN mode. It is applied to
+	// Dial in Connect; the controller sets it from the user's Smart TUN
+	// settings while the connection mode is Smart TUN.
+	SmartTun *smarttun.Config
 }
 
 // NewTransport returns a Transport with the production defaults (loopback
@@ -202,6 +211,11 @@ func (t *Transport) Connect(ctx context.Context, cfg transportiface.SessionConfi
 			dcfg.LocalIP = localIP
 			dcfg.Net = fixedNet
 		}
+		// Smart TUN: the shaper and the DTLS handshake MTU are applied by
+		// Dial from DialConfig.SmartTun. The controller (and mobile) set it
+		// on the transport only while Smart TUN is the active mode; nil
+		// keeps the dial plain TUN.
+		dcfg.SmartTun = t.SmartTun
 		attempt := attemptTimeout
 		epKey := endpointKey(ep)
 		if t.Memory != nil {

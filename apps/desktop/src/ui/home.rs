@@ -3,7 +3,6 @@ use iced::widget::{button, column, container, row, text, Space};
 use iced::{Alignment, Color, Element, Length};
 use upn_shared::{
     ConnectionMode, ConnectionState, Localizer, MetricsSnapshot, ProfileSummary, StatusSnapshot,
-    TransportMode,
 };
 
 use crate::theme::{
@@ -50,7 +49,8 @@ pub struct HomeCallbacks<Message> {
 
 /// Tint of the Connect glass toggle for a given connection state: cyan when it can
 /// connect, amber while connecting, green when connected, muted while disconnecting.
-/// `can_connect` is true when an active profile exists or the mode needs none (Desync).
+/// `can_connect` is true when an active profile exists (every UPN mode tunnels
+/// to the server of a profile).
 pub fn connect_material(state: ConnectionState, can_connect: bool) -> GlassMaterial {
     match state {
         ConnectionState::Connected | ConnectionState::DataPlaneOperational => {
@@ -147,10 +147,7 @@ pub fn view<'a, Message: Clone + 'a>(
     // The Connect toggle: one glass capsule whose tint springs with the state and
     // whose glass swells while pressed (liquid-rust `interactive`), with a droplet that
     // grows out of it on press and shrinks back into it on release.
-    // Desync mode works without a profile, so it can connect like TUN does
-    // with one; the core's Desync data plane never asks for a profile.
-    let desync_mode = status.mode == ConnectionMode::Desync;
-    let can_connect = home.active_profile.is_some() || desync_mode;
+    let can_connect = home.active_profile.is_some();
     let (connect_label, connect_msg) = match status.state {
         ConnectionState::Connected | ConnectionState::DataPlaneOperational => (
             loc.t("action.disconnect").to_string(),
@@ -194,7 +191,6 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let hero_subtitle = match home.active_profile {
         Some(p) => p.profile_name.as_str(),
-        None if desync_mode => loc.t("settings.mode_desync"),
         None => loc.t("home.no_profile"),
     };
 
@@ -221,14 +217,10 @@ pub fn view<'a, Message: Clone + 'a>(
     let mode_label = match status.mode {
         ConnectionMode::SystemProxy => loc.t("settings.mode_proxy"),
         ConnectionMode::Tun => loc.t("settings.mode_tun"),
-        ConnectionMode::Desync => loc.t("settings.mode_desync"),
+        ConnectionMode::SmartTun => loc.t("settings.mode_smarttun"),
     };
 
-    // In Desync mode the core reports transport "desync" while operational and
-    // there is no WebRTC session at all, so never label the row with one.
-    let (transport_value, transport_color) = if status.transport == TransportMode::Desync {
-        (loc.t("settings.mode_desync").to_string(), TEXT_PRIMARY)
-    } else if status.active_transport.is_empty() {
+    let (transport_value, transport_color) = if status.active_transport.is_empty() {
         (loc.t("home.unavailable").to_string(), TEXT_MUTED)
     } else {
         (ltr_isolate(&status.active_transport), TEXT_PRIMARY)
@@ -275,13 +267,7 @@ pub fn view<'a, Message: Clone + 'a>(
                     text(loc.t("home.selected_profile"))
                         .size(12)
                         .color(TEXT_MUTED),
-                    text(if desync_mode {
-                        loc.t("home.desync_no_profile")
-                    } else {
-                        loc.t("home.no_profile")
-                    })
-                    .size(17)
-                    .color(TEXT_PRIMARY),
+                    text(loc.t("home.no_profile")).size(17).color(TEXT_PRIMARY),
                     Space::new().height(6),
                     button(text(loc.t("nav.configs")).size(14))
                         .padding([9, 18])

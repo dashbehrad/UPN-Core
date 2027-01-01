@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/upn-network/upn/core/go/internal/desync"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 )
 
 func candidateNamed(t *testing.T, s Summary, key string) CandidateSummary {
@@ -392,67 +392,107 @@ func TestClientHelloProfilePersistsAcrossOpen(t *testing.T) {
 	}
 }
 
-func TestModeAndDesyncPersistAcrossOpen(t *testing.T) {
+func TestModeAndSmartTunPersistAcrossOpen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "endpoint-memory.json")
 	m := Open(path)
 	if got := m.Mode(); got != "" {
 		t.Fatalf("fresh Mode = %q, want empty", got)
 	}
-	if got := m.Desync(); got != nil {
-		t.Fatalf("fresh Desync = %+v, want nil", got)
+	if got := m.SmartTun(); got != nil {
+		t.Fatalf("fresh SmartTun = %+v, want nil", got)
 	}
-	if err := m.SetMode(" desync "); err != nil {
+	if err := m.SetMode(" smart_tun "); err != nil {
 		t.Fatalf("SetMode: %v", err)
 	}
-	cfg := desync.Config{Mode: desync.ModeFake, SplitMode: "sni", FakeSNI: "example.com", TTL: 3}
-	if err := m.SetDesync(&cfg); err != nil {
-		t.Fatalf("SetDesync: %v", err)
+	cfg := smarttun.Config{Strategy: smarttun.StrategyFake, HandshakeMTU: 64, FakeTTL: 4, JunkCount: 2}
+	if err := m.SetSmartTun(&cfg); err != nil {
+		t.Fatalf("SetSmartTun: %v", err)
 	}
-
 	again := Open(path)
-	if got := again.Mode(); got != "desync" {
-		t.Fatalf("Mode after reopen = %q, want desync", got)
+	if got := again.Mode(); got != "smart_tun" {
+		t.Fatalf("Mode after reopen = %q, want smart_tun", got)
 	}
-	got := again.Desync()
+	got := again.SmartTun()
 	if got == nil || *got != cfg {
-		t.Fatalf("Desync after reopen = %+v, want %+v", got, cfg)
+		t.Fatalf("SmartTun after reopen = %+v, want %+v", got, cfg)
 	}
 	// The returned config is a copy: changing it does not change the memory.
-	got.TTL = 9
-	if got := again.Desync(); got == nil || got.TTL != 3 {
-		t.Fatalf("Desync after mutating the copy = %+v, want TTL 3", got)
+	got.FakeTTL = 9
+	if got := again.SmartTun(); got == nil || got.FakeTTL != 4 {
+		t.Fatalf("SmartTun after mutating the copy = %+v, want TTL 4", got)
 	}
-
-	// Mode and Desync survive unrelated writes, and each other.
+	// Mode and SmartTun survive unrelated writes, and each other.
 	if err := again.SetLock("8443"); err != nil {
 		t.Fatalf("SetLock: %v", err)
 	}
 	reopened := Open(path)
-	if reopened.Mode() != "desync" || reopened.Desync() == nil || *reopened.Desync() != cfg {
-		t.Fatalf("after SetLock: mode=%q desync=%+v", reopened.Mode(), reopened.Desync())
+	if reopened.Mode() != "smart_tun" || reopened.SmartTun() == nil || *reopened.SmartTun() != cfg {
+		t.Fatalf("after SetLock: mode=%q smart_tun=%+v", reopened.Mode(), reopened.SmartTun())
 	}
 	if err := reopened.SetMode("tun"); err != nil {
 		t.Fatalf("SetMode(tun): %v", err)
 	}
-	if got := Open(path).Desync(); got == nil || *got != cfg {
-		t.Fatalf("Desync after SetMode = %+v, want %+v", got, cfg)
+	if got := Open(path).SmartTun(); got == nil || *got != cfg {
+		t.Fatalf("SmartTun after SetMode = %+v, want %+v", got, cfg)
 	}
-	// nil clears the stored Desync config.
-	if err := reopened.SetDesync(nil); err != nil {
-		t.Fatalf("SetDesync(nil): %v", err)
+	// nil clears the stored Smart TUN config.
+	if err := reopened.SetSmartTun(nil); err != nil {
+		t.Fatalf("SetSmartTun(nil): %v", err)
 	}
-	if got := Open(path); got.Desync() != nil || got.Mode() != "tun" {
-		t.Fatalf("after SetDesync(nil): desync=%+v mode=%q", got.Desync(), got.Mode())
+	if got := Open(path); got.SmartTun() != nil || got.Mode() != "tun" {
+		t.Fatalf("after SetSmartTun(nil): smart_tun=%+v mode=%q", got.SmartTun(), got.Mode())
 	}
-
 	var nilMem *Memory
 	if err := nilMem.SetMode("tun"); err != nil {
 		t.Fatalf("nil SetMode: %v", err)
 	}
-	if err := nilMem.SetDesync(&cfg); err != nil {
-		t.Fatalf("nil SetDesync: %v", err)
+	if err := nilMem.SetSmartTun(&cfg); err != nil {
+		t.Fatalf("nil SetSmartTun: %v", err)
 	}
-	if nilMem.Mode() != "" || nilMem.Desync() != nil {
-		t.Fatalf("nil memory returned mode=%q desync=%+v", nilMem.Mode(), nilMem.Desync())
+	if nilMem.Mode() != "" || nilMem.SmartTun() != nil {
+		t.Fatalf("nil memory returned mode=%q smart_tun=%+v", nilMem.Mode(), nilMem.SmartTun())
+	}
+}
+
+// TestLegacyDesyncModeIsMigratedToSmartTun covers the settings file written
+// by UPN 2.0 before Smart TUN: the standalone "desync" mode was replaced by
+// Smart TUN, so the stored mode reads back as "smart_tun" (and the file is
+// rewritten with the new name on the next save). The old "desync" settings
+// block is ignored; Smart TUN settings come from the "smart_tun" key.
+func TestLegacyDesyncModeIsMigratedToSmartTun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "endpoint-memory.json")
+	legacy := `{"version":2,"mode":"desync","desync":{"mode":"fake","split_mode":"sni","fake_sni":"www.google.com","ttl":3,"dns":"1.1.1.1"},"smart_tun":{"strategy":"disorder","handshake_mtu":64,"fake_ttl":5,"junk_count":1}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := Open(path)
+	if got := m.Mode(); got != ModeSmartTun {
+		t.Fatalf("legacy mode = %q, want %q", got, ModeSmartTun)
+	}
+	got := m.SmartTun()
+	if got == nil || got.Strategy != smarttun.StrategyDisorder || got.HandshakeMTU != 64 || got.FakeTTL != 5 || got.JunkCount != 1 {
+		t.Fatalf("SmartTun from file = %+v", got)
+	}
+	if err := m.SetMode(ModeSmartTun); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"mode": "desync"`) || strings.Contains(string(raw), `"desync"`) {
+		t.Fatalf("saved file still carries desync: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"mode": "smart_tun"`) || !strings.Contains(string(raw), `"smart_tun"`) {
+		t.Fatalf("saved file is missing smart_tun: %s", raw)
+	}
+	// A legacy file with no smart_tun block reads the defaults (nil).
+	path2 := filepath.Join(t.TempDir(), "old.json")
+	if err := os.WriteFile(path2, []byte(`{"version":2,"mode":"desync","desync":{"mode":"fake"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m2 := Open(path2)
+	if m2.Mode() != ModeSmartTun || m2.SmartTun() != nil {
+		t.Fatalf("legacy-only file: mode=%q smart_tun=%+v", m2.Mode(), m2.SmartTun())
 	}
 }

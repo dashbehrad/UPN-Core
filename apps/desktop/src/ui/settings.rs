@@ -3,8 +3,7 @@ use iced::widget::{button, checkbox, column, container, row, scrollable, text, t
 use iced::{Alignment, Element, Length};
 use serde::{Deserialize, Serialize};
 use upn_shared::{
-    ConnectionMode, DesyncSettings, Localizer, StatsSnapshot, StatusSnapshot, DESYNC_MODES,
-    DESYNC_SPLIT_MODES,
+    ConnectionMode, Localizer, SmartTunSettings, StatsSnapshot, StatusSnapshot, SMARTTUN_STRATEGIES,
 };
 
 use crate::theme::{
@@ -28,18 +27,19 @@ impl Default for AppPreferences {
     }
 }
 
-/// Result of the last Desync "Test" run, as shown in the Desync card.
+/// Result of the last Smart TUN "Test" run, as shown in the Smart TUN card.
 #[derive(Debug, Clone)]
-pub enum DesyncTestOutcome {
-    /// The TLS handshake through the Desync dialer completed.
+pub enum SmartTunTestOutcome {
+    /// A real WebRTC handshake to the server through the Smart TUN shaper
+    /// completed.
     Success { rtt_ms: i64, detail: String },
     /// `ok: false` from the core, or the IPC call itself failed.
     Failure { detail: String },
 }
 
-/// Feedback of the Desync "Save" button, shown next to it.
+/// Feedback of the Smart TUN "Save" button, shown next to it.
 #[derive(Debug, Clone)]
-pub enum DesyncFeedback {
+pub enum SmartTunFeedback {
     Saved,
     Error(String),
 }
@@ -55,23 +55,25 @@ pub struct SettingsView<'a> {
     pub split_selected_input: &'a str,
     /// DTLS ClientHello mimicry profile: "auto", "chrome", "firefox" or "off".
     pub clienthello: &'a str,
-    /// Desync (DPI bypass) configuration, as loaded from `get_desync` and
-    /// edited in the Desync card.
-    pub desync: &'a DesyncSettings,
-    /// Raw text of the TTL input, so a half-typed or invalid value is kept
-    /// while the user edits it and validated on Save.
-    pub desync_ttl_input: &'a str,
-    /// A `set_desync` call is in flight.
-    pub desync_saving: bool,
-    /// A `test_desync` call is in flight.
-    pub desync_testing: bool,
-    /// The connection is active or starting, so Test is disabled: `test_desync`
-    /// dials through an unprotected socket outside the tunnel.
-    pub desync_test_blocked: bool,
-    /// Outcome of the last Desync test.
-    pub desync_test: Option<&'a DesyncTestOutcome>,
-    /// Feedback of the last Desync save.
-    pub desync_feedback: Option<&'a DesyncFeedback>,
+    /// Smart TUN configuration, as loaded from `get_smarttun` and edited in
+    /// the Smart TUN card.
+    pub smarttun: &'a SmartTunSettings,
+    /// Raw text of the numeric inputs, so a half-typed or invalid value is
+    /// kept while the user edits it and validated on Save.
+    pub smarttun_mtu_input: &'a str,
+    pub smarttun_ttl_input: &'a str,
+    pub smarttun_junk_input: &'a str,
+    /// A `set_smarttun` call is in flight.
+    pub smarttun_saving: bool,
+    /// A `test_smarttun` call is in flight.
+    pub smarttun_testing: bool,
+    /// The connection is active or starting, so Test is disabled: the test
+    /// starts its own session outside the running one.
+    pub smarttun_test_blocked: bool,
+    /// Outcome of the last Smart TUN test.
+    pub smarttun_test: Option<&'a SmartTunTestOutcome>,
+    /// Feedback of the last Smart TUN save.
+    pub smarttun_feedback: Option<&'a SmartTunFeedback>,
     pub prefs: &'a AppPreferences,
     pub feedback: Option<&'a str>,
 }
@@ -84,13 +86,12 @@ pub struct SettingsCallbacks<'a, Message> {
     pub on_toggle_tray: Box<dyn Fn(bool) -> Message + 'a>,
     pub on_toggle_reconnect: Box<dyn Fn(bool) -> Message + 'a>,
     pub on_select_clienthello: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_mode: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_split_mode: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_fake_sni: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_ttl: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_dns: Box<dyn Fn(String) -> Message + 'a>,
-    pub on_desync_test: Message,
-    pub on_desync_save: Message,
+    pub on_smarttun_strategy: Box<dyn Fn(String) -> Message + 'a>,
+    pub on_smarttun_mtu: Box<dyn Fn(String) -> Message + 'a>,
+    pub on_smarttun_ttl: Box<dyn Fn(String) -> Message + 'a>,
+    pub on_smarttun_junk: Box<dyn Fn(String) -> Message + 'a>,
+    pub on_smarttun_test: Message,
+    pub on_smarttun_save: Message,
 }
 
 fn kv_row<'a, Message: 'a>(label: &'a str, value: String) -> Element<'a, Message> {
@@ -128,7 +129,6 @@ fn session_rows<'a, Message: 'a>(
         ));
     }
     let mut transport = status.transport.as_str().to_string();
-    // Desync mode reports transport and active transport "desync"; show it once.
     if !status.active_transport.is_empty() && status.active_transport != transport {
         transport = format!("{transport} → {}", status.active_transport);
     }
@@ -220,7 +220,7 @@ pub fn view<'a, Message: Clone + 'a>(
             .size(12)
             .color(STATUS_WARNING)
             ._boxed(),
-        ConnectionMode::Desync => text(settings.loc.t("settings.mode_desync_note"))
+        ConnectionMode::SmartTun => text(settings.loc.t("settings.mode_smarttun_note"))
             .size(12)
             .color(TEXT_MUTED)
             ._boxed(),
@@ -234,7 +234,7 @@ pub fn view<'a, Message: Clone + 'a>(
             row![
                 mode_choice(ConnectionMode::SystemProxy, "settings.mode_proxy"),
                 mode_choice(ConnectionMode::Tun, "settings.mode_tun"),
-                mode_choice(ConnectionMode::Desync, "settings.mode_desync"),
+                mode_choice(ConnectionMode::SmartTun, "settings.mode_smarttun"),
             ]
             .spacing(10),
             mode_note,
@@ -352,146 +352,111 @@ pub fn view<'a, Message: Clone + 'a>(
     .width(Length::Fill)
     .style(row_style);
 
-    // Desync (DPI bypass) card: strategy, split point, fake SNI, TTL and TUN
-    // DNS, with Test and Save. Every control is disabled while a call is in
-    // flight, and the buttons say so.
-    let desync_busy = settings.desync_saving || settings.desync_testing;
-    let desync_mode_choice = |value: &'a str, key: &'a str| {
+    // Smart TUN card: strategy, handshake MTU, fake TTL and junk count, with
+    // Test and Save. Every control is disabled while a call is in flight, and
+    // the buttons say so.
+    let smarttun_busy = settings.smarttun_saving || settings.smarttun_testing;
+    let strategy_choice = |value: &'a str, key: &'a str| {
         button(text(settings.loc.t(key)).size(14))
             .padding([9, 18])
-            .style(if settings.desync.mode == value {
+            .style(if settings.smarttun.strategy == value {
                 primary_button_style
             } else {
                 secondary_button_style
             })
-            .on_press_maybe(if desync_busy {
+            .on_press_maybe(if smarttun_busy {
                 None
             } else {
-                Some((callbacks.on_desync_mode)(value.to_string()))
+                Some((callbacks.on_smarttun_strategy)(value.to_string()))
             })
     };
-    let mut desync_mode_row = row![].spacing(10);
-    for (value, key) in DESYNC_MODES.iter().zip([
-        "settings.desync_mode_auto",
-        "settings.desync_mode_split",
-        "settings.desync_mode_disorder",
-        "settings.desync_mode_fake",
-        "settings.desync_mode_off",
+    let mut strategy_row = row![].spacing(10);
+    for (value, key) in SMARTTUN_STRATEGIES.iter().zip([
+        "settings.smarttun_strategy_auto",
+        "settings.smarttun_strategy_split",
+        "settings.smarttun_strategy_disorder",
+        "settings.smarttun_strategy_fake",
+        "settings.smarttun_strategy_junk",
+        "settings.smarttun_strategy_off",
     ]) {
-        desync_mode_row = desync_mode_row.push(desync_mode_choice(value, key));
+        strategy_row = strategy_row.push(strategy_choice(value, key));
     }
-    let desync_split_choice = |value: &'a str, key: &'a str| {
-        button(text(settings.loc.t(key)).size(14))
-            .padding([9, 18])
-            .style(if settings.desync.split_mode == value {
-                primary_button_style
-            } else {
-                secondary_button_style
-            })
-            .on_press_maybe(if desync_busy {
-                None
-            } else {
-                Some((callbacks.on_desync_split_mode)(value.to_string()))
-            })
-    };
-    let mut desync_split_row = row![].spacing(10);
-    for (value, key) in DESYNC_SPLIT_MODES.iter().zip([
-        "settings.desync_split_sni",
-        "settings.desync_split_random",
-        "settings.desync_split_first_byte",
-        "settings.desync_split_none",
-    ]) {
-        desync_split_row = desync_split_row.push(desync_split_choice(value, key));
-    }
-    // The core also accepts "chunk" and "chunk:N"; a stored value outside the
-    // presets is kept as-is on Save and shown here so it is not silently lost.
-    let desync_split_note: Element<'a, Message> =
-        if DESYNC_SPLIT_MODES.contains(&settings.desync.split_mode.as_str()) {
-            text("").size(1)._boxed()
-        } else {
-            text(format!(
-                "{} {}",
-                settings.loc.t("settings.desync_split_current"),
-                settings.desync.split_mode
-            ))
-            .size(12)
-            .color(STATUS_WARNING)
-            ._boxed()
-        };
-    let fake_sni_input = text_input(
-        settings.loc.t("settings.desync_fake_sni_placeholder"),
-        &settings.desync.fake_sni,
+    let mtu_input = text_input(
+        settings
+            .loc
+            .t("settings.smarttun_handshake_mtu_placeholder"),
+        settings.smarttun_mtu_input,
     )
-    .on_input(callbacks.on_desync_fake_sni)
+    .on_input(callbacks.on_smarttun_mtu)
     .style(input_style)
     .padding(10);
     let ttl_input = text_input(
-        settings.loc.t("settings.desync_ttl_placeholder"),
-        settings.desync_ttl_input,
+        settings.loc.t("settings.smarttun_fake_ttl_placeholder"),
+        settings.smarttun_ttl_input,
     )
-    .on_input(callbacks.on_desync_ttl)
+    .on_input(callbacks.on_smarttun_ttl)
     .style(input_style)
     .padding(10);
-    let dns_input = text_input(
-        settings.loc.t("settings.desync_dns_placeholder"),
-        &settings.desync.dns,
+    let junk_input = text_input(
+        settings.loc.t("settings.smarttun_junk_count_placeholder"),
+        settings.smarttun_junk_input,
     )
-    .on_input(callbacks.on_desync_dns)
+    .on_input(callbacks.on_smarttun_junk)
     .style(input_style)
     .padding(10);
-    let test_label = if settings.desync_testing {
-        settings.loc.t("settings.desync_testing")
+    let test_label = if settings.smarttun_testing {
+        settings.loc.t("settings.smarttun_testing")
     } else {
-        settings.loc.t("settings.desync_test")
+        settings.loc.t("settings.smarttun_test")
     };
-    let desync_test_button = button(text(test_label).size(14))
+    let test_button = button(text(test_label).size(14))
         .padding([9, 18])
         .style(secondary_button_style)
-        .on_press_maybe(if desync_busy || settings.desync_test_blocked {
+        .on_press_maybe(if smarttun_busy || settings.smarttun_test_blocked {
             None
         } else {
-            Some(callbacks.on_desync_test)
+            Some(callbacks.on_smarttun_test)
         });
-    let save_label = if settings.desync_saving {
-        settings.loc.t("settings.desync_saving")
+    let save_label = if settings.smarttun_saving {
+        settings.loc.t("settings.smarttun_saving")
     } else {
         settings.loc.t("action.save")
     };
-    let desync_save_button = button(text(save_label).size(14))
+    let save_button = button(text(save_label).size(14))
         .padding([9, 18])
         .style(primary_button_style)
-        .on_press_maybe(if desync_busy {
+        .on_press_maybe(if smarttun_busy {
             None
         } else {
-            Some(callbacks.on_desync_save)
+            Some(callbacks.on_smarttun_save)
         });
-    let mut desync_lines: Vec<Element<'a, Message>> = Vec::new();
-    if settings.desync_test_blocked && !settings.desync_testing {
-        desync_lines.push(
-            text(settings.loc.t("settings.desync_test_blocked"))
+    let mut smarttun_lines: Vec<Element<'a, Message>> = Vec::new();
+    if settings.smarttun_test_blocked && !settings.smarttun_testing {
+        smarttun_lines.push(
+            text(settings.loc.t("settings.smarttun_test_blocked"))
                 .size(12)
                 .color(STATUS_WARNING)
                 ._boxed(),
         );
     }
-    if !settings.desync_testing {
-        match settings.desync_test {
-            Some(DesyncTestOutcome::Success { rtt_ms, detail }) => {
+    if !settings.smarttun_testing {
+        match settings.smarttun_test {
+            Some(SmartTunTestOutcome::Success { rtt_ms, detail }) => {
                 let mut line = format!(
                     "{} · {} ms",
-                    settings.loc.t("settings.desync_test_ok"),
+                    settings.loc.t("settings.smarttun_test_ok"),
                     rtt_ms
                 );
                 if !detail.is_empty() {
                     line = format!("{line} · {detail}");
                 }
-                desync_lines.push(text(line).size(13).color(STATUS_CONNECTED)._boxed());
+                smarttun_lines.push(text(line).size(13).color(STATUS_CONNECTED)._boxed());
             }
-            Some(DesyncTestOutcome::Failure { detail }) => {
-                desync_lines.push(
+            Some(SmartTunTestOutcome::Failure { detail }) => {
+                smarttun_lines.push(
                     text(format!(
                         "{}: {}",
-                        settings.loc.t("settings.desync_test_failed"),
+                        settings.loc.t("settings.smarttun_test_failed"),
                         detail
                     ))
                     .size(13)
@@ -502,53 +467,46 @@ pub fn view<'a, Message: Clone + 'a>(
             None => {}
         }
     }
-    match settings.desync_feedback {
-        Some(DesyncFeedback::Saved) => {
-            desync_lines.push(
-                text(settings.loc.t("settings.desync_saved"))
+    match settings.smarttun_feedback {
+        Some(SmartTunFeedback::Saved) => {
+            smarttun_lines.push(
+                text(settings.loc.t("settings.smarttun_saved"))
                     .size(13)
                     .color(STATUS_CONNECTED)
                     ._boxed(),
             );
         }
-        Some(DesyncFeedback::Error(err)) => {
-            desync_lines.push(text(err).size(13).color(STATUS_ERROR)._boxed());
+        Some(SmartTunFeedback::Error(err)) => {
+            smarttun_lines.push(text(err).size(13).color(STATUS_ERROR)._boxed());
         }
         None => {}
     }
-    let desync_card = container(
+    let smarttun_card = container(
         column![
-            text(settings.loc.t("settings.desync"))
+            text(settings.loc.t("settings.smarttun"))
                 .size(16)
                 .color(TEXT_PRIMARY),
-            text(settings.loc.t("settings.desync_note"))
+            text(settings.loc.t("settings.smarttun_note"))
                 .size(12)
                 .color(TEXT_MUTED),
-            text(settings.loc.t("settings.desync_strategy"))
+            text(settings.loc.t("settings.smarttun_strategy"))
                 .size(13)
                 .color(TEXT_MUTED),
-            desync_mode_row,
-            text(settings.loc.t("settings.desync_strategy_note"))
-                .size(12)
-                .color(TEXT_MUTED),
-            text(settings.loc.t("settings.desync_split_mode"))
-                .size(13)
-                .color(TEXT_MUTED),
-            desync_split_row,
-            desync_split_note,
-            text(settings.loc.t("settings.desync_split_note"))
-                .size(12)
-                .color(TEXT_MUTED),
-            text(settings.loc.t("settings.desync_fake_sni"))
-                .size(13)
-                .color(TEXT_MUTED),
-            fake_sni_input,
-            text(settings.loc.t("settings.desync_fake_sni_note"))
+            strategy_row,
+            text(settings.loc.t("settings.smarttun_strategy_note"))
                 .size(12)
                 .color(TEXT_MUTED),
             row![
                 column![
-                    text(settings.loc.t("settings.desync_ttl"))
+                    text(settings.loc.t("settings.smarttun_handshake_mtu"))
+                        .size(13)
+                        .color(TEXT_MUTED),
+                    mtu_input,
+                ]
+                .spacing(6)
+                .width(Length::Fixed(140.0)),
+                column![
+                    text(settings.loc.t("settings.smarttun_fake_ttl"))
                         .size(13)
                         .color(TEXT_MUTED),
                     ttl_input,
@@ -556,24 +514,27 @@ pub fn view<'a, Message: Clone + 'a>(
                 .spacing(6)
                 .width(Length::Fixed(140.0)),
                 column![
-                    text(settings.loc.t("settings.desync_dns"))
+                    text(settings.loc.t("settings.smarttun_junk_count"))
                         .size(13)
                         .color(TEXT_MUTED),
-                    dns_input,
+                    junk_input,
                 ]
                 .spacing(6)
-                .width(Length::Fill),
+                .width(Length::Fixed(140.0)),
             ]
             .spacing(16)
             .align_y(Alignment::Start),
-            text(settings.loc.t("settings.desync_ttl_note"))
+            text(settings.loc.t("settings.smarttun_handshake_mtu_note"))
                 .size(12)
                 .color(TEXT_MUTED),
-            text(settings.loc.t("settings.desync_dns_note"))
+            text(settings.loc.t("settings.smarttun_fake_ttl_note"))
                 .size(12)
                 .color(TEXT_MUTED),
-            row![desync_test_button, desync_save_button].spacing(10),
-            column(desync_lines).spacing(6).align_x(align),
+            text(settings.loc.t("settings.smarttun_junk_count_note"))
+                .size(12)
+                .color(TEXT_MUTED),
+            row![test_button, save_button].spacing(10),
+            column(smarttun_lines).spacing(6).align_x(align),
         ]
         .align_x(align)
         .spacing(8),
@@ -584,7 +545,7 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let dns_card = container(column![
         text(settings.loc.t("settings.dns")).size(16).color(TEXT_PRIMARY),
-        text("DNS settings apply to the Android VPN. Desktop apps use system DNS and the local proxy; the resolver of the Desync TUN adapter is set in the Desync card above.")
+        text("DNS settings apply to the Android VPN. Desktop apps use system DNS and the local proxy.")
             .size(13).color(TEXT_MUTED),
     ].align_x(align).spacing(8)).padding(16).width(Length::Fill).style(row_style);
 
@@ -609,7 +570,7 @@ pub fn view<'a, Message: Clone + 'a>(
             .size(22)
             .color(TEXT_PRIMARY),
         mode_card,
-        desync_card,
+        smarttun_card,
         session_card,
         split_card,
         clienthello_card,

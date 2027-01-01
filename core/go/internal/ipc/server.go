@@ -23,8 +23,8 @@ import (
 	"github.com/upn-network/upn/core/go/internal/clienthello"
 	"github.com/upn-network/upn/core/go/internal/config"
 	"github.com/upn-network/upn/core/go/internal/controller"
-	"github.com/upn-network/upn/core/go/internal/desync"
 	"github.com/upn-network/upn/core/go/internal/dns"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 )
 
 const ProtocolVersion = 1
@@ -413,19 +413,25 @@ func (s *Server) dispatch(req Request) Response {
 			"clienthello": s.ctrl.ClientHello(),
 			"profiles":    clienthello.Profiles(),
 		})
-	case "get_desync":
-		return okResp(s.ctrl.DesyncConfig())
-	case "test_desync":
-		return okResp(s.testDesync(req.Payload))
-	case "set_desync":
-		var cfg desync.Config
+	case "get_smarttun":
+		return okResp(s.ctrl.SmartTunConfig())
+	case "test_smarttun":
+		var payload smartTunTestPayload
+		if len(req.Payload) > 0 {
+			if err := json.Unmarshal(req.Payload, &payload); err != nil {
+				return errResp("InvalidRequest", "error.invalid_request", err.Error())
+			}
+		}
+		return okResp(s.testSmartTun(payload))
+	case "set_smarttun":
+		var cfg smarttun.Config
 		if err := json.Unmarshal(req.Payload, &cfg); err != nil {
 			return errResp("InvalidRequest", "error.invalid_request", err.Error())
 		}
-		if err := s.ctrl.SetDesyncConfig(cfg); err != nil {
+		if err := s.ctrl.SetSmartTunConfig(cfg); err != nil {
 			return errResp("InvalidRequest", "error.invalid_request", err.Error())
 		}
-		return okResp(s.ctrl.DesyncConfig())
+		return okResp(s.ctrl.SmartTunConfig())
 	case "connect":
 		var p struct {
 			ProfileID string `json:"profile_id"`

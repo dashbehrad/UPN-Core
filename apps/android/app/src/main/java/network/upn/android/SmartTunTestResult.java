@@ -1,62 +1,71 @@
 package network.upn.android;
 
 /**
- * Result of the "Test" button in the Desync settings.
+ * Result of the "Test" button in the Smart TUN settings.
  *
- * <p>The Go core's {@code Mobile.testDesync} runs a real TLS handshake through
- * the desync dialer and answers with JSON such as
- * {@code {"ok":true,"rtt_ms":182,"detail":"tls handshake ok"}} or
- * {@code {"ok":false,"rtt_ms":0,"detail":"i/o timeout"}}. This class reads that
- * answer with a small hand-written parser (no Android or org.json types) so the
- * parsing rules are unit tested on the host JVM and a malformed answer never
- * crashes the screen.
+ * <p>The Go core's {@code Mobile.testSmartTun} opens a real WebRTC session to
+ * the server of the active upn://v2 profile with the given Smart TUN settings
+ * and answers with JSON such as
+ * {@code {"ok":true,"rtt_ms":182,"stage":"ready","detail":"smart tun handshake ok"}}
+ * or {@code {"ok":false,"rtt_ms":0,"stage":"connect","detail":"i/o timeout"}}.
+ * This class reads that answer with a small hand-written parser (no Android or
+ * org.json types) so the parsing rules are unit tested on the host JVM and a
+ * malformed answer never crashes the screen.
  */
-final class DesyncTestResult {
-    /** True when the handshake completed. */
+final class SmartTunTestResult {
+    /** True when the Smart TUN handshake completed. */
     final boolean ok;
     /** Round-trip time of the handshake in milliseconds (0 when it failed). */
     final int rttMs;
-    /** The core's detail text ("tls handshake ok" or the failure reason). */
+    /** The phase that finished or failed ("connect", "handshake", "ready", …). */
+    final String stage;
+    /** The core's detail text (what succeeded or the failure reason). */
     final String detail;
 
-    private DesyncTestResult(boolean ok, int rttMs, String detail) {
+    private SmartTunTestResult(boolean ok, int rttMs, String stage, String detail) {
         this.ok = ok;
         this.rttMs = rttMs;
+        this.stage = stage;
         this.detail = detail;
     }
 
     /** Parses the core's JSON. Never throws; garbage reads back as a failed test. */
-    static DesyncTestResult parse(String json) {
+    static SmartTunTestResult parse(String json) {
         if (json == null || json.trim().isEmpty()) {
-            return new DesyncTestResult(false, 0, "The core returned no result.");
+            return new SmartTunTestResult(false, 0, "", "The core returned no result.");
         }
         boolean ok = boolField(json, "ok");
         int rtt = intField(json, "rtt_ms");
+        String stage = stringField(json, "stage");
         String detail = stringField(json, "detail");
+        if (stage == null) {
+            stage = "";
+        }
         if (detail == null || detail.trim().isEmpty()) {
-            detail = ok ? "tls handshake ok" : "The core returned no detail.";
+            detail = ok ? "smart tun handshake ok" : "The core returned no detail.";
         }
         if (!ok) {
             rtt = 0;
         }
-        return new DesyncTestResult(ok, Math.max(0, rtt), detail.trim());
+        return new SmartTunTestResult(ok, Math.max(0, rtt), stage.trim(), detail.trim());
     }
 
     /** The result when the call itself could not be made (missing core, exception). */
-    static DesyncTestResult fromFailure(String message) {
+    static SmartTunTestResult fromFailure(String message) {
         String text = message == null ? "" : message.trim();
         if (text.isEmpty()) {
             text = "The test could not be started.";
         }
-        return new DesyncTestResult(false, 0, text);
+        return new SmartTunTestResult(false, 0, "", text);
     }
 
-    /** One-line text shown under the Desync buttons. */
+    /** One-line text shown under the Smart TUN buttons. */
     String summary() {
         if (ok) {
-            return "Test passed — TLS handshake through the desync dialer took " + rttMs + " ms (" + detail + ").";
+            return "Test passed — Smart TUN WebRTC handshake took " + rttMs + " ms (" + detail + ").";
         }
-        return "Test failed — " + detail;
+        String where = stage.isEmpty() ? "" : " at " + stage;
+        return "Test failed" + where + " — " + detail;
     }
 
     private static boolean boolField(String json, String name) {

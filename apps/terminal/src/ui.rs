@@ -114,7 +114,7 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
     let mode_str = match app.status.mode {
         ConnectionMode::SystemProxy => loc.t("settings.mode_proxy"),
         ConnectionMode::Tun => loc.t("settings.mode_tun"),
-        ConnectionMode::Desync => loc.t("settings.mode_desync"),
+        ConnectionMode::SmartTun => loc.t("settings.mode_smarttun"),
     };
     let active_name = app
         .profiles
@@ -297,23 +297,22 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &TuiApp, loc: Localizer) {
             app.dns.effective.primary_v4,
             app.dns.effective.secondary_v4
         )),
-        Line::from(format!("{}: {}", loc.t("settings.desync"), app.desync.mode)),
+        Line::from(format!(
+            "{}: {}",
+            loc.t("settings.smarttun"),
+            app.smarttun.strategy
+        )),
         Line::from(format!(
             "  {}: {} | {}: {} | {}: {}",
-            loc.t("settings.desync_split_mode"),
-            app.desync.split_mode,
-            loc.t("settings.desync_fake_sni"),
-            app.desync.fake_sni,
-            loc.t("settings.desync_ttl"),
-            app.desync.ttl
-        )),
-        Line::from(format!(
-            "  {}: {}",
-            loc.t("settings.desync_dns"),
-            app.desync.dns
+            loc.t("settings.smarttun_handshake_mtu"),
+            app.smarttun.handshake_mtu,
+            loc.t("settings.smarttun_fake_ttl"),
+            app.smarttun.fake_ttl,
+            loc.t("settings.smarttun_junk_count"),
+            app.smarttun.junk_count
         )),
         Line::from(loc.t("settings.mode_transport_note")),
-        Line::from("Press M to switch mode (System Proxy / TUN / Desync)."),
+        Line::from("Press M to switch mode (System Proxy / TUN / Smart TUN)."),
     ];
     let p = Paragraph::new(lines).block(
         Block::default()

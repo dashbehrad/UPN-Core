@@ -175,6 +175,10 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 	// profiles, so both use the WebRTC data-plane range (1100-1500, default
 	// 1280, which makes the clamp MTU-40 = 1240).
 	mtu := webrtc.ClampProfileMTU(int(cfg.MTU))
+	hsMTU, hsNote := resolveHandshakeMTU(cfg)
+	if hsNote != "" {
+		log.Printf("%s", hsNote)
+	}
 
 	reg := webrtc.NewRegistry()
 	sync := &webrtcRegistrySync{}
@@ -202,15 +206,16 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 	var ls []*webrtc.Listener
 	for _, port := range ports {
 		lcfg := webrtc.ListenerConfig{
-			Addr:        fmt.Sprintf("0.0.0.0:%d", port),
-			Registry:    reg,
-			Identity:    ident,
-			MTU:         mtu,
-			DataPlane:   dp,
-			Streams:     streams,
-			Resolver:    resolver,
-			ResumeGrace: 30 * time.Second,
-			Shared:      shared,
+			Addr:         fmt.Sprintf("0.0.0.0:%d", port),
+			Registry:     reg,
+			Identity:     ident,
+			MTU:          mtu,
+			HandshakeMTU: hsMTU,
+			DataPlane:    dp,
+			Streams:      streams,
+			Resolver:     resolver,
+			ResumeGrace:  30 * time.Second,
+			Shared:       shared,
 			AllowSession: func(r netip.AddrPort) bool {
 				return limiter.allow(r.Addr().String())
 			},
@@ -227,7 +232,7 @@ func startWebrtcListeners(cfg serverFileConfig, cfgPath string, getRaw rawTunnel
 			continue
 		}
 		ls = append(ls, l)
-		log.Printf("upnd server listening WebRTC on udp %s (Direct-style: STUN-created sessions, DTLS fingerprint %s, mtu %d, max_peers=%d)", lcfg.Addr, ident.Fingerprint, mtu, maxPeers)
+		log.Printf("upnd server listening WebRTC on udp %s (Direct-style: STUN-created sessions, DTLS fingerprint %s, mtu %d, handshake_mtu %d, max_peers=%d)", lcfg.Addr, ident.Fingerprint, mtu, hsMTU, maxPeers)
 	}
 	if len(ls) == 0 {
 		log.Printf("error: no WebRTC listener could be started")

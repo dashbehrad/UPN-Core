@@ -4,20 +4,19 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 /**
- * Persists the UPN 2.0 Desync settings: whether Desync is enabled and the
- * validated settings JSON (mode, split mode, fake SNI, TTL, DNS).
+ * Persists the UPN 2.0 Smart TUN settings: the validated settings JSON
+ * (strategy, handshake MTU, fake TTL, junk count).
  *
  * <p>The stored JSON is always the one the Go core returned from
- * {@code Mobile.normalizeDesyncConfigJSON}: {@link #save(String, Normalizer)}
+ * {@code Mobile.normalizeSmartTunConfigJSON}: {@link #save(String, Normalizer)}
  * never writes a value the core rejected, so the connection can only ever read
  * settings the core accepts. A missing or corrupt stored value reads back as
- * the defaults (auto, split at the SNI bytes, www.google.com, TTL 3,
- * 1.1.1.1), the same values as {@code Mobile.defaultDesyncConfigJSON()}.
+ * the Android defaults (disorder, handshake MTU 64, fake TTL 4, junk count 0),
+ * the same values as {@code Mobile.defaultSmartTunConfigJSON()}.
  */
-public final class DesyncPrefs {
-    private static final String PREFS = "upn_desync_settings";
-    private static final String KEY_CONFIG = "desync_config";
-    private static final String KEY_ENABLED = "desync_enabled";
+public final class SmartTunPrefs {
+    private static final String PREFS = "upn_smarttun_settings";
+    private static final String KEY_CONFIG = "smart_tun_config";
 
     /** Validates and normalises candidate settings JSON (the Go core in the app). */
     public interface Normalizer {
@@ -33,50 +32,23 @@ public final class DesyncPrefs {
 
     private final SharedPreferences prefs;
 
-    public DesyncPrefs(Context context) {
+    public SmartTunPrefs(Context context) {
         this(context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE));
     }
 
     /** Test seam: the same logic over any SharedPreferences implementation. */
-    DesyncPrefs(SharedPreferences prefs) {
+    SmartTunPrefs(SharedPreferences prefs) {
         this.prefs = prefs;
     }
 
-    /** The saved settings, or the defaults when nothing (usable) is stored. */
-    public DesyncConfig getConfig() {
-        return DesyncConfig.fromJson(prefs.getString(KEY_CONFIG, ""));
+    /** The saved settings, or the Android defaults when nothing (usable) is stored. */
+    public SmartTunConfig getConfig() {
+        return SmartTunConfig.fromJson(prefs.getString(KEY_CONFIG, ""));
     }
 
     /** The saved settings as JSON, always with every field present. */
     public String getConfigJson() {
         return getConfig().toJson();
-    }
-
-    /** True when Desync is enabled. Default: true. */
-    public boolean isEnabled() {
-        return prefs.getBoolean(KEY_ENABLED, true);
-    }
-
-    public void setEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_ENABLED, enabled).apply();
-    }
-
-    /**
-     * The settings JSON a Desync connection uses: the saved settings, or the
-     * same settings with mode "off" (ClientHello untouched) when Desync is
-     * disabled.
-     */
-    public String connectConfigJson() {
-        return connectJson(getConfig(), isEnabled());
-    }
-
-    /** Pure-Java form of {@link #connectConfigJson()}. */
-    static String connectJson(DesyncConfig cfg, boolean enabled) {
-        DesyncConfig base = cfg == null ? DesyncConfig.defaults() : cfg;
-        if (enabled) {
-            return base.toJson();
-        }
-        return base.withMode(DesyncConfig.MODE_OFF).toJson();
     }
 
     /**
@@ -87,7 +59,7 @@ public final class DesyncPrefs {
      */
     public String save(String candidateJson, Normalizer normalizer) throws InvalidConfigException {
         if (normalizer == null) {
-            throw new InvalidConfigException("Desync settings could not be validated.");
+            throw new InvalidConfigException("Smart TUN settings could not be validated.");
         }
         String normalized;
         try {
@@ -95,14 +67,14 @@ public final class DesyncPrefs {
         } catch (Exception e) {
             String message = e.getMessage();
             if (message == null || message.trim().isEmpty()) {
-                message = "Invalid Desync settings.";
+                message = "Invalid Smart TUN settings.";
             }
             throw new InvalidConfigException(message.trim());
         }
         if (normalized == null || normalized.trim().isEmpty()) {
-            throw new InvalidConfigException("Invalid Desync settings.");
+            throw new InvalidConfigException("Invalid Smart TUN settings.");
         }
-        DesyncConfig check = DesyncConfig.fromJson(normalized);
+        SmartTunConfig check = SmartTunConfig.fromJson(normalized);
         String error = check.validate();
         if (error != null) {
             throw new InvalidConfigException(error);

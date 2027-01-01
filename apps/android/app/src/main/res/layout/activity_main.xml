@@ -630,7 +630,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
-                            android:text="Desync — DPI bypass"
+                            android:text="Smart TUN — WebRTC + DPI bypass"
                             android:textColor="@color/text_primary"
                             android:textSize="17sp"
                             android:textStyle="bold" />
@@ -643,11 +643,11 @@
                             android:orientation="vertical">
 
                             <RadioButton
-                                android:id="@+id/connectionModeDesync"
+                                android:id="@+id/connectionModeSmartTun"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
-                                android:text="Desync (default — no server needed)"
+                                android:text="Smart TUN (default — WebRTC + DPI bypass)"
                                 android:textColor="@color/text_primary"
                                 android:textSize="14sp" />
 
@@ -656,7 +656,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
-                                android:text="WebRTC TUN (needs a upn://v2 profile)"
+                                android:text="WebRTC TUN (plain WebRTC, needs a upn://v2 profile)"
                                 android:textColor="@color/text_primary"
                                 android:textSize="14sp" />
                         </RadioGroup>
@@ -667,7 +667,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
                             android:lineSpacingMultiplier="1.3"
-                            android:text="Desync splits the TLS ClientHello so DPI cannot block the connection. It works without a server or a profile. WebRTC TUN sends all IPv4 traffic to your UPN server over WebRTC (UDP) and needs an imported upn://v2 profile. Android captures all device IPv4 traffic with its VPN service in both modes; old upn://v1 profiles are no longer supported."
+                            android:text="Both modes tunnel all IPv4 traffic to your UPN server over WebRTC (UDP) and need an imported upn://v2 profile. Smart TUN splits and reshapes the DTLS handshake so DPI cannot block it, then keeps the full-speed tunnel. WebRTC TUN sends the handshake untouched. Old upn://v1 profiles are no longer supported."
                             android:textColor="@color/text_muted"
                             android:textSize="13sp" />
 
@@ -677,13 +677,13 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
                             android:fontFamily="monospace"
-                            android:text="Selected mode: Desync (DPI bypass, no server)"
+                            android:text="Selected mode: Smart TUN (WebRTC + DPI bypass)"
                             android:textColor="@color/accent_cyan"
                             android:textSize="12sp" />
                     </LinearLayout>
                 </com.example.liquidglass.LiquidGlassView>
 
-                <!-- UPN 2.0 Desync (spoofdpi-style DPI bypass) settings -->
+                <!-- UPN 2.0 Smart TUN (WebRTC tunnel + DPI-bypass handshake) settings -->
                 <com.example.liquidglass.LiquidGlassView
                     style="@style/GlassCard"
                     android:layout_width="match_parent"
@@ -700,18 +700,17 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:letterSpacing="0.1"
-                            android:text="Desync"
+                            android:text="Smart TUN"
                             android:textColor="@color/text_muted"
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <CheckBox
-                            android:id="@+id/desyncEnable"
+                        <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="4dp"
-                            android:buttonTint="@color/accent_cyan"
-                            android:text="Enable Desync (DPI bypass without a server)"
+                            android:lineSpacingMultiplier="1.3"
+                            android:text="Smart TUN connects to your own server over WebRTC (UDP) like WebRTC TUN, but splits and reshapes the DTLS handshake on the way in so DPI cannot block it. Only the handshake is shaped; the data path keeps full speed."
                             android:textColor="@color/text_primary"
                             android:textSize="13sp" />
 
@@ -719,19 +718,19 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
-                            android:text="Mode"
+                            android:text="Strategy"
                             android:textColor="@color/text_muted"
                             android:textSize="13sp" />
 
                         <RadioGroup
-                            android:id="@+id/desyncModeGroup"
+                            android:id="@+id/smartTunStrategyGroup"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
                             android:orientation="vertical">
 
                             <RadioButton
-                                android:id="@+id/desyncModeAuto"
+                                android:id="@+id/smartTunStrategyAuto"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
@@ -740,7 +739,7 @@
                                 android:textSize="14sp" />
 
                             <RadioButton
-                                android:id="@+id/desyncModeSplit"
+                                android:id="@+id/smartTunStrategySplit"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
@@ -749,7 +748,7 @@
                                 android:textSize="14sp" />
 
                             <RadioButton
-                                android:id="@+id/desyncModeDisorder"
+                                android:id="@+id/smartTunStrategyDisorder"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
@@ -758,7 +757,7 @@
                                 android:textSize="14sp" />
 
                             <RadioButton
-                                android:id="@+id/desyncModeFake"
+                                android:id="@+id/smartTunStrategyFake"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
@@ -767,72 +766,20 @@
                                 android:textSize="14sp" />
 
                             <RadioButton
-                                android:id="@+id/desyncModeOff"
+                                android:id="@+id/smartTunStrategyJunk"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
-                                android:text="Off (no bypass)"
-                                android:textColor="@color/text_primary"
-                                android:textSize="14sp" />
-                        </RadioGroup>
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:text="Split mode"
-                            android:textColor="@color/text_muted"
-                            android:textSize="13sp" />
-
-                        <RadioGroup
-                            android:id="@+id/desyncSplitGroup"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:orientation="vertical">
-
-                            <RadioButton
-                                android:id="@+id/desyncSplitSni"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:buttonTint="@color/accent_cyan"
-                                android:text="SNI (cut at the server name)"
+                                android:text="Junk"
                                 android:textColor="@color/text_primary"
                                 android:textSize="14sp" />
 
                             <RadioButton
-                                android:id="@+id/desyncSplitRandom"
+                                android:id="@+id/smartTunStrategyOff"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:buttonTint="@color/accent_cyan"
-                                android:text="Random"
-                                android:textColor="@color/text_primary"
-                                android:textSize="14sp" />
-
-                            <RadioButton
-                                android:id="@+id/desyncSplitChunk"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:buttonTint="@color/accent_cyan"
-                                android:text="Chunk"
-                                android:textColor="@color/text_primary"
-                                android:textSize="14sp" />
-
-                            <RadioButton
-                                android:id="@+id/desyncSplitFirstByte"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:buttonTint="@color/accent_cyan"
-                                android:text="First byte"
-                                android:textColor="@color/text_primary"
-                                android:textSize="14sp" />
-
-                            <RadioButton
-                                android:id="@+id/desyncSplitNone"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:buttonTint="@color/accent_cyan"
-                                android:text="None"
+                                android:text="Off (plain TUN, no shaping)"
                                 android:textColor="@color/text_primary"
                                 android:textSize="14sp" />
                         </RadioGroup>
@@ -840,19 +787,19 @@
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="10dp"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="Chunk size"
+                                android:text="Handshake MTU"
                                 android:textColor="@color/text_muted"
                                 android:textSize="13sp" />
 
                             <EditText
-                                android:id="@+id/desyncChunkSizeInput"
+                                android:id="@+id/smartTunMtuInput"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_marginStart="10dp"
@@ -861,10 +808,10 @@
                                 android:background="@drawable/bg_input"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:hint="35"
+                                android:hint="64"
                                 android:importantForAutofill="no"
                                 android:inputType="number"
-                                android:maxLength="3"
+                                android:maxLength="4"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="6dp"
                                 android:singleLine="true"
@@ -883,12 +830,12 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="Fake SNI"
+                                android:text="Fake TTL"
                                 android:textColor="@color/text_muted"
                                 android:textSize="13sp" />
 
                             <EditText
-                                android:id="@+id/desyncFakeSniInput"
+                                android:id="@+id/smartTunTtlInput"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_marginStart="10dp"
@@ -897,56 +844,10 @@
                                 android:background="@drawable/bg_input"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:hint="www.google.com"
-                                android:importantForAutofill="no"
-                                android:inputType="textNoSuggestions|textUri"
-                                android:maxLength="253"
-                                android:paddingHorizontal="10dp"
-                                android:paddingVertical="6dp"
-                                android:singleLine="true"
-                                android:textColor="@color/text_primary"
-                                android:textColorHint="@color/text_muted"
-                                android:textSize="13sp" />
-
-                            <com.example.liquidglass.LiquidGlassButton
-                                android:id="@+id/desyncFakeSniSaveButton"
-                                style="@style/GlassButton"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
-                                android:text="Save"
-                                android:textColor="@color/text_primary"
-                                android:textSize="13sp" />
-                        </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:text="TTL"
-                                android:textColor="@color/text_muted"
-                                android:textSize="13sp" />
-
-                            <EditText
-                                android:id="@+id/desyncTtlInput"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="10dp"
-                                android:layout_weight="1"
-                                android:autofillHints=""
-                                android:background="@drawable/bg_input"
-                                android:fontFamily="monospace"
-                                android:gravity="end"
-                                android:hint="3"
+                                android:hint="4"
                                 android:importantForAutofill="no"
                                 android:inputType="number"
-                                android:maxLength="3"
+                                android:maxLength="2"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="6dp"
                                 android:singleLine="true"
@@ -965,12 +866,12 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="DNS"
+                                android:text="Junk count"
                                 android:textColor="@color/text_muted"
                                 android:textSize="13sp" />
 
                             <EditText
-                                android:id="@+id/desyncDnsInput"
+                                android:id="@+id/smartTunJunkInput"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_marginStart="10dp"
@@ -979,10 +880,10 @@
                                 android:background="@drawable/bg_input"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:hint="1.1.1.1"
+                                android:hint="0"
                                 android:importantForAutofill="no"
-                                android:inputType="textNoSuggestions|textVisiblePassword"
-                                android:maxLength="15"
+                                android:inputType="number"
+                                android:maxLength="2"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="6dp"
                                 android:singleLine="true"
@@ -996,7 +897,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
                             android:lineSpacingMultiplier="1.3"
-                            android:text="Desync splits the first TLS ClientHello of every connection so DPI cannot recognise it, and works without a UPN server. Auto picks the best strategy for this device, Split only cuts the hello, Disorder sends some segments late, Fake sends a fake hello for the Fake SNI first, and Off sends the hello untouched. Fake SNI is the name put in the fake hello (for example www.google.com); TTL 1-255 is how far the fake segments may travel; DNS is the IPv4 resolver written to the VPN interface (default 1.1.1.1, for example 8.8.8.8). Press Save to validate and store the settings; they apply on the next connect. Test runs a real TLS handshake through the desync dialer and is only available while the VPN is disconnected."
+                            android:text="Auto picks the best strategy for this device; Split cuts the hello into pieces, Disorder sends some pieces late, Fake sends a decoy hello with the Fake TTL first, Junk adds throwaway packets, and Off sends the hello untouched. Handshake MTU 32-1200 is the piece size (the server default is 64), Fake TTL 1-64 is how far the decoy may travel, Junk count 0-16 is how many throwaway packets are sent. Press Save to validate and store; the settings apply on the next Smart TUN connect. Test opens a real Smart TUN WebRTC session to your active profile's server and is only available while the VPN is disconnected."
                             android:textColor="@color/text_muted"
                             android:textSize="12sp" />
 
@@ -1007,17 +908,17 @@
                             android:orientation="horizontal">
 
                             <com.example.liquidglass.LiquidGlassButton
-                                android:id="@+id/desyncSaveButton"
+                                android:id="@+id/smartTunSaveButton"
                                 style="@style/GlassPrimaryButton"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="Save Desync settings"
+                                android:text="Save Smart TUN settings"
                                 android:textColor="@color/button_text_dark"
                                 android:textSize="14sp" />
 
                             <com.example.liquidglass.LiquidGlassButton
-                                android:id="@+id/desyncTestButton"
+                                android:id="@+id/smartTunTestButton"
                                 style="@style/GlassButton"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
@@ -1028,7 +929,7 @@
                         </LinearLayout>
 
                         <TextView
-                            android:id="@+id/desyncTestResult"
+                            android:id="@+id/smartTunTestResult"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
@@ -1038,7 +939,7 @@
                             android:visibility="gone" />
 
                         <TextView
-                            android:id="@+id/desyncFeedback"
+                            android:id="@+id/smartTunFeedback"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
@@ -1660,7 +1561,7 @@
                                 android:layout_weight="1"
                                 android:fontFamily="monospace"
                                 android:gravity="end"
-                                android:text="Desync (DPI bypass) + WebRTC TUN"
+                                android:text="Smart TUN + WebRTC TUN"
                                 android:textColor="@color/text_primary"
                                 android:textSize="13sp" />
                         </LinearLayout>

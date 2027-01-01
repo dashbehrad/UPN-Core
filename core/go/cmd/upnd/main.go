@@ -54,6 +54,12 @@ type serverFileConfig struct {
 	WebrtcAltPorts     []uint16 `json:"webrtc_alt_ports"`
 	WebrtcDTLSCertPath string   `json:"webrtc_dtls_cert_path"`
 	WebrtcDTLSKeyPath  string   `json:"webrtc_dtls_key_path"`
+	// HandshakeMTU (optional) is the DTLS handshake MTU of the WebRTC
+	// listeners: the server's handshake flight is fragmented into DTLS
+	// records no larger than this, matching the Smart TUN client setting of
+	// the same name. Unset keeps pion's default (1200), which every client
+	// handles unchanged; the installer writes 64 (the Smart TUN default).
+	HandshakeMTU *int `json:"handshake_mtu,omitempty"`
 }
 
 // legacyServerConfigKeys lists the server.json keys that only configured the

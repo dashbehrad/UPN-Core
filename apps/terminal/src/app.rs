@@ -1,6 +1,6 @@
 use upn_shared::{
-    ConnectionMode, DesyncSettings, DiagnosticCheck, DnsState, Language, MetricsSnapshot,
-    ProfileSummary, StatsSnapshot, StatusSnapshot,
+    ConnectionMode, DiagnosticCheck, DnsState, Language, MetricsSnapshot, ProfileSummary,
+    SmartTunSettings, StatsSnapshot, StatusSnapshot,
 };
 
 use crate::server_mgmt::{
@@ -33,8 +33,8 @@ pub struct TuiApp {
     pub profiles: Vec<ProfileSummary>,
     pub selected_profile_idx: usize,
     pub dns: DnsState,
-    /// Desync (DPI bypass) configuration as reported by `get_desync`.
-    pub desync: DesyncSettings,
+    /// Smart TUN configuration as reported by `get_smarttun`.
+    pub smarttun: SmartTunSettings,
     pub diagnostics: Vec<DiagnosticCheck>,
     pub server_cfg: Option<ServerConfig>,
     pub server_clients: Vec<ClientRecord>,
@@ -74,7 +74,7 @@ impl TuiApp {
             profiles: Vec::new(),
             selected_profile_idx: 0,
             dns: DnsState::default(),
-            desync: DesyncSettings::default(),
+            smarttun: SmartTunSettings::default(),
             diagnostics: Vec::new(),
             server_cfg,
             server_clients,
@@ -93,8 +93,8 @@ impl TuiApp {
     pub fn next_mode(&self) -> ConnectionMode {
         match self.status.mode {
             ConnectionMode::SystemProxy => ConnectionMode::Tun,
-            ConnectionMode::Tun => ConnectionMode::Desync,
-            ConnectionMode::Desync => ConnectionMode::SystemProxy,
+            ConnectionMode::Tun => ConnectionMode::SmartTun,
+            ConnectionMode::SmartTun => ConnectionMode::SystemProxy,
         }
     }
 }
