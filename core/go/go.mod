@@ -40,3 +40,5 @@ require (
 replace github.com/wlynxg/anet => ./third_party/anet
 
 tool golang.org/x/mobile/cmd/gobind
+
+replace github.com/pion/webrtc/v4 => ./third_party/pion-webrtc

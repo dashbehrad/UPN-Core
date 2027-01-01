@@ -75,6 +75,13 @@ type ListenerConfig struct {
 	// (review H3).
 	MaxSessionsPerClient int
 
+	// HandshakeMTU, when > 0, is the DTLS handshake MTU of every session
+	// this listener creates (SettingEngine.SetDTLSHandshakeMTU): the
+	// server's handshake flight is fragmented into DTLS records no larger
+	// than this. It is independent of the tunnel MTU. Zero keeps pion's
+	// default (1200), which existing clients handle unchanged; the server
+	// configuration (server.json webrtc.handshake_mtu) sets it for Smart TUN.
+	HandshakeMTU int
 	// Hooks (all optional), called from the listener's goroutines.
 	OnAuth       func(*ServerSession)
 	OnTun        func(*ServerSession)
@@ -339,6 +346,7 @@ func (l *Listener) createSession(e entry) error {
 		IncludeLoopback: l.cfg.IncludeLoopback,
 		InterfaceFilter: l.cfg.InterfaceFilter,
 		UDPMux:          mux,
+		HandshakeMTU:    l.cfg.HandshakeMTU,
 	}, true)
 	api := pion.NewAPI(pion.WithSettingEngine(se))
 	pc, err := api.NewPeerConnection(pion.Configuration{

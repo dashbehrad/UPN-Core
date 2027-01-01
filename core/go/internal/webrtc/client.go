@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/pion/transport/v5"
 	pion "github.com/pion/webrtc/v4"
 	"github.com/upn-network/upn/core/go/internal/clienthello"
+	"github.com/upn-network/upn/core/go/internal/smarttun"
 )
 
 // AuthOK is the server's answer to a successful AUTH.
@@ -91,6 +93,12 @@ type DialConfig struct {
 	// it is sent. DTLSMimicry sets it; tests and experiments can set it
 	// directly.
 	ClientHelloHook func(handshake.MessageClientHello) handshake.Message
+	// SmartTun, when non-nil and not resolved to "off", turns on Smart TUN
+	// shaping for this session: the outer UDP socket is wrapped by the
+	// smarttun shaper (DTLS handshake fragments, optional reverse order,
+	// fake low-TTL ClientHello, junk datagrams) and the DTLS handshake MTU
+	// is set from SmartTun.HandshakeMTU. Nil or "off" is plain TUN.
+	SmartTun *smarttun.Config
 	// OnStage, when set, is called as the session progresses with the
 	// transportiface.Stage* values: endpoint_reachable (UDP socket bound and
 	// local description installed), session_establishing (STUN/DTLS in
@@ -231,7 +239,22 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	}
 	_ = udpConn.SetReadBuffer(socketReadBuffer)
 	_ = udpConn.SetWriteBuffer(socketWriteBuffer)
-	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: udpConn, Net: cfg.Net})
+	// Smart TUN: wrap the outer UDP socket so the DTLS handshake written to
+	// it is fragmented, optionally reordered, and preceded by junk and/or a
+	// low-TTL fake ClientHello. Reads and non-handshake writes pass through.
+	var outer net.PacketConn = udpConn
+	var handshakeMTU int
+	if cfg.SmartTun != nil {
+		eff := cfg.SmartTun.Effective(runtime.GOOS)
+		if eff.Strategy != smarttun.StrategyOff {
+			shaped, _ := smarttun.New(udpConn, eff, runtime.GOOS, smarttun.Options{
+				Fake: smartFakeProvider(cfg.ClientHelloProfile),
+			})
+			outer = shaped
+			handshakeMTU = eff.HandshakeMTU
+		}
+	}
+	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: outer, Net: cfg.Net})
 	se := newSettingEngine(creds.ClientUfrag, creds.ClientPwd, EngineConfig{
 		MTU:             cfg.MTU,
 		Timeouts:        cfg.Timeouts,
@@ -240,6 +263,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 		UDPMux:          mux,
 		Net:             cfg.Net,
 		ClientHelloHook: cfg.ClientHelloHook,
+		HandshakeMTU:    handshakeMTU,
 	}, false)
 	api := pion.NewAPI(pion.WithSettingEngine(se))
 	pc, err := api.NewPeerConnection(pion.Configuration{

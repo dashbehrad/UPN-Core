@@ -272,6 +272,14 @@ type EngineConfig struct {
 	// covert-dtls ClientHello mimicry plugs in here (see mimicry_covert.go);
 	// the server ignores it.
 	ClientHelloHook func(handshake.MessageClientHello) handshake.Message
+	// HandshakeMTU, when > 0, is the DTLS handshake MTU of this session
+	// (SettingEngine.SetDTLSHandshakeMTU, a UPN patch on the local
+	// pion/webrtc fork): handshake messages are fragmented into DTLS
+	// records no larger than this, so each flight leaves as several small
+	// datagrams. Zero keeps pion's default (1200). Smart TUN sets it on
+	// both the client (from the user's Smart TUN settings) and the server
+	// (from the server's WebRTC configuration).
+	HandshakeMTU int
 }
 
 func (c EngineConfig) mtu() int {
@@ -313,6 +321,9 @@ func newSettingEngine(ufrag, pwd string, cfg EngineConfig, server bool) pion.Set
 	}
 	if !server && cfg.ClientHelloHook != nil {
 		se.SetDTLSClientHelloMessageHook(cfg.ClientHelloHook)
+	}
+	if cfg.HandshakeMTU > 0 {
+		se.SetDTLSHandshakeMTU(cfg.HandshakeMTU)
 	}
 	if server {
 		se.DisableCertificateFingerprintVerification(true)
